@@ -10,6 +10,9 @@ YELLOW='\033[0;33m'
 ROOT_COLOR='\033[1;36m'
 
 function cron_users() {
+  local context_directory="${1:-$PWD}"
+  context_directory="${context_directory%/}/"
+
   while true; do
     clear
     echo -e "${WHITE}CRON для пользователей (/home/*) и root:${WHITE}"
@@ -22,6 +25,9 @@ function cron_users() {
 
     local users=("root")
     local home_users=()
+    local menu_items=("Выход" "Вывести все cron-задания всех пользователей")
+    local menu_users=()
+    local default_index=0
     local user
     local size
     local columns
@@ -44,6 +50,12 @@ function cron_users() {
     local any_jobs=0
     for user in "${users[@]}"; do
       if [ -n "$user" ] && (id "$user" >/dev/null 2>&1); then
+        if [[ "$context_directory" == "/var/www/${user}/"* || "$context_directory" == "/home/${user}/"* ]]; then
+          default_index=${#menu_items[@]}
+        fi
+        menu_items+=("Создать/отредактировать CRON для ${user}")
+        menu_users+=("$user")
+
         if cron_content="$(LC_ALL=C crontab -l -u "$user" 2>&1)"; then
           :
         elif [[ "$cron_content" == "no crontab for ${user}" ]]; then
@@ -100,13 +112,7 @@ function cron_users() {
     fi
 
     echo -e "${WHITE}Выберите действие:${WHITE}"
-    local menu_items=("Выход" "Вывести все cron-задания всех пользователей")
-    for user in "${users[@]}"; do
-      if [ -n "$user" ] && (id "$user" >/dev/null 2>&1); then
-        menu_items+=("Создать/отредактировать CRON для ${user}")
-      fi
-    done
-    vertical_menu "current" 2 0 5 "${menu_items[@]}"
+    vertical_menu "current" 2 0 5 "default=$default_index" "${menu_items[@]}"
     local choice=$?
     if ((choice == 255)) || ((choice == 0)); then
       break
@@ -116,7 +122,7 @@ function cron_users() {
     fi
 
     local idx=$((choice - 2))
-    local target_user="${users[$idx]}"
+    local target_user="${menu_users[$idx]}"
     if [ -n "$target_user" ]; then
       clear
       echo -e "${WHITE}Сейчас откроется редактор crontab для пользователя ${YELLOW}${target_user}${WHITE}."
@@ -155,5 +161,5 @@ function cron_users() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-  cron_users
+  cron_users "$@"
 fi

@@ -14,6 +14,9 @@ fail() {
   exit 1
 }
 
+source /root/rish/scripts/mariadb_grants.sh ||
+  fail "Не удалось подключить ${YELLOW}/root/rish/scripts/mariadb_grants.sh${WHITE}. Удаление сайта прервано."
+
 site_display_name() {
   local name="$1"
   local decoded_name
@@ -361,13 +364,22 @@ else
   echo -e "Логи сайта ${RED}удалены не были${WHITE}."
 fi
 
-if [[ -n "$(mariadb -uroot -qfsBe "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='${site_name}'" 2>&1)" ]]; then
+database_status=0
+rish_database_exists "$site_name" -u root || database_status=$?
+if ((database_status == 0)); then
   echo "У сайта есть база данных"
   if mariadb-admin -f -u root drop "$site_name"; then
     echo -e "База данных ${GREEN}${site_label}${WHITE} удалена"
+    if ! rish_database_cleanup_dropped_grants "$site_name" -u root; then
+      delete_site_status=1
+    fi
   else
     echo -e "При удалении базы данных ${RED}${site_label}${WHITE} произошли ${RED}ошибки${WHITE}"
+    delete_site_status=1
   fi
+elif ((database_status != 1)); then
+  echo -e "Не удалось проверить наличие базы данных ${YELLOW}${site_label}${WHITE}."
+  delete_site_status=1
 fi
 
 local_ssl_key="/etc/pki/tls/private/${site_name}.key"

@@ -40,19 +40,27 @@ rish_server_management_refresh() {
 
 rish_server_management_open_module() {
   local module_path="${RISH_HOME}/scripts/$1"
+  shift
+
+  local pause_on_error=0
+  if [[ "${1:-}" == "pause-on-error" ]]; then
+    pause_on_error=1
+    shift
+  fi
 
   RemoveRim
   clear
   if [[ ! -r "$module_path" ]]; then
     printf 'Модуль не найден или недоступен: %s\n' "$module_path" >&2
     vertical_menu "current" 2 0 5 "Нажмите Enter"
-  elif ! bash "$module_path" && [[ "${2:-}" == "pause-on-error" ]]; then
+  elif ! bash "$module_path" "$@" && ((pause_on_error)); then
     vertical_menu "current" 2 0 5 "Нажмите Enter"
   fi
   rish_server_management_refresh
 }
 
 ServerManagementMenu() {
+  local context_directory="$1"
   local choice=0
   local -a options=("Статус и перезапуск Apache"
     "TCP-соединения и перегрузка портов"
@@ -90,7 +98,7 @@ ServerManagementMenu() {
       rish_server_management_open_module https_compatibility.sh || return 1
       ;;
     5)
-      rish_server_management_open_module cron_users.sh || return 1
+      rish_server_management_open_module cron_users.sh "$context_directory" || return 1
       ;;
     6)
       echo -e "Выбор и установка нужных версий ${GREEN}PHP${WHITE}"
@@ -334,6 +342,7 @@ rish_server_management_cleanup() {
 }
 
 rish_server_management_main() {
+  local context_directory="$PWD"
   local config_file dns_migration_status
 
   RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
@@ -402,7 +411,7 @@ rish_server_management_main() {
   trap 'exit 143' TERM
   trap 'exit 129' HUP
   rish_server_management_refresh || return 1
-  ServerManagementMenu
+  ServerManagementMenu "$context_directory"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

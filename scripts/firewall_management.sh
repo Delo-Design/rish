@@ -2385,7 +2385,7 @@ rish_fw_temporary_coverage() (
   work=$(mktemp -d) || return 1
   trap 'rm -rf -- "$work"' EXIT
   : >"$work/entries"
-  rish_fw_zone_snapshot "$work/zones" || return 1
+  rish_fw_zone_snapshot "$work/zones" "" "" "$RISH_FW_ZONE" || return 1
   ids=$(rish_fw_list_ids) || return 1
   while IFS= read -r id; do
     [[ -n "$id" ]] || continue
@@ -2469,36 +2469,54 @@ rish_fw_clear_orphan_timer() {
   return 1
 }
 
+rish_fw_temporary_load_zone_rules() {
+  local zone="$1" output rule key
+  local -n loaded_ref="$2" rules_ref="$3"
+  [[ -z "${loaded_ref[$zone]:-}" ]] || return 0
+  output=$(rish_fw_cmd --zone="$zone" --list-rich-rules) || {
+    rish_fw_error "Не удалось прочитать действующие правила firewalld в зоне ${zone}."
+    return 1
+  }
+  while IFS= read -r rule; do
+    [[ -n "$rule" ]] || continue
+    key="$zone"$'\t'"$rule"
+    rules_ref["$key"]=1
+  done <<<"$output"
+  loaded_ref["$zone"]=1
+}
+
 # Keep inactive ledger rows as timer ownership, separately from proven live bans.
 # A reload may remove a timed rule before its GLib timer has been cancelled.
 rish_fw_temporary_snapshot() (
-  local target="$1" net zone expiry rule rc now
+  local target="$1" net zone expiry rule key now
+  local -A loaded_zones=() live_rules=()
   rish_fw_read_ledger >"$target" || return 1
   : >"${target}.active" || return 1
   now=$(rish_fw_now)
   while IFS=$'\t' read -r net zone expiry rule; do
     [[ -n "$net" ]] || continue
-    rish_fw_cmd --zone="$zone" --query-rich-rule="$rule" >/dev/null 2>&1; rc=$?
-    case "$rc" in
-      0)
-        ((expiry > now)) || {
-          rish_fw_error "Временное правило ${net} в зоне ${zone} действует с неподтверждённым сроком. Сначала снимите его через меню."
-          return 1
-        }
-        printf '%s\t%s\t%s\t%s\n' "$net" "$zone" "$expiry" "$rule" >>"${target}.active" || return 1 ;;
-      1) ;;
-      *) rish_fw_error "Не удалось проверить временную блокировку ${net} в зоне ${zone}."; return 1 ;;
-    esac
+    rish_fw_temporary_load_zone_rules "$zone" loaded_zones live_rules || return 1
+    key="$zone"$'\t'"$rule"
+    [[ -n "${live_rules[$key]:-}" ]] || continue
+    ((expiry > now)) || {
+      rish_fw_error "Временное правило ${net} в зоне ${zone} действует с неподтверждённым сроком. Сначала снимите его через меню."
+      return 1
+    }
+    printf '%s\t%s\t%s\t%s\n' "$net" "$zone" "$expiry" "$rule" >>"${target}.active" || return 1
   done <"$target"
 )
 
 # Both files form one snapshot: the ledger and its .active companion. Native
 # timeouts always use the remaining absolute deadline, including during rollback.
 rish_fw_temporary_reconcile() (
-  local desired="$1" work net zone expiry rule rc result remaining failed=0 rollback_failed=0 row
+  local desired="$1" checked_zone="${2:-}" work net zone expiry rule key rc result remaining failed=0 rollback_failed=0 row
   local RISH_FW_ZONE="$RISH_FW_ZONE"
   local -a removed=() attempted=()
-  rish_fw_active && rish_fw_lock || return 1
+  local -A loaded_zones=() live_rules=() desired_rules=()
+  if [[ -z "$checked_zone" || "$checked_zone" != "$RISH_FW_ZONE" || "$RISH_FW_LOCK_HELD" != 1 ]]; then
+    rish_fw_active || return 1
+  fi
+  rish_fw_lock || return 1
   [[ -f "$desired" && -f "${desired}.active" ]] || return 1
   work=$(mktemp -d) || return 1
   trap 'rm -rf -- "$work"' EXIT
@@ -2588,17 +2606,20 @@ PY
   if [[ "$failed" == 0 ]]; then
     while IFS=$'\t' read -r net zone expiry rule; do
       [[ -n "$net" ]] || continue
-      rish_fw_cmd --zone="$zone" --query-rich-rule="$rule" >/dev/null 2>&1; rc=$?
-      if [[ "$rc" != 0 && ( "$rc" != 1 || "$expiry" -gt "$(rish_fw_now)" ) ]]; then failed=1; break; fi
+      rish_fw_temporary_load_zone_rules "$zone" loaded_zones live_rules || { failed=1; break; }
+      key="$zone"$'\t'"$rule"
+      desired_rules["$key"]=1
+      if [[ -z "${live_rules[$key]:-}" && "$expiry" -gt "$(rish_fw_now)" ]]; then failed=1; break; fi
     done <"$work/desired.active"
   fi
   if [[ "$failed" == 0 ]]; then
     while IFS=$'\t' read -r net zone expiry rule; do
       [[ -n "$net" ]] || continue
       # The same identity may have just been re-added with an extended expiry.
-      if awk -F '\t' -v z="$zone" -v r="$rule" '$2==z && $4==r { found=1 } END { exit !found }' "$work/desired.active"; then continue; fi
-      rish_fw_cmd --zone="$zone" --query-rich-rule="$rule" >/dev/null 2>&1; rc=$?
-      [[ "$rc" == 1 ]] || { failed=1; break; }
+      key="$zone"$'\t'"$rule"
+      [[ -z "${desired_rules[$key]:-}" ]] || continue
+      rish_fw_temporary_load_zone_rules "$zone" loaded_zones live_rules || { failed=1; break; }
+      [[ -z "${live_rules[$key]:-}" ]] || { failed=1; break; }
     done <"$work/remove"
   fi
   if [[ "$failed" == 0 ]]; then
@@ -2744,10 +2765,12 @@ rish_fw_monitor_check_existing() {
 
 rish_fw_temporary_add() (
   local net seconds="$2" mode="${3:-}" work fragment zone expiry rule rc deadline old_net old_zone old_expiry old_rule key
+  local checked_zone
   local -A existing_expiry=() chosen=()
   net=$(rish_fw_network "$1") || return 1
   [[ "$seconds" =~ ^[0-9]+$ ]] && ((seconds >= 1 && seconds <= 31536000)) || { rish_fw_error "Срок: от 1 секунды до 365 дней."; return 1; }
   rish_fw_active && rish_fw_lock || return 1
+  checked_zone="$RISH_FW_ZONE"
   if [[ "$mode" == monitor ]]; then
     rish_fw_monitor_address "${net%/*}" >/dev/null || return 1
   fi
@@ -2798,7 +2821,7 @@ rish_fw_temporary_add() (
   done
   cat "$work/chosen" >>"$work/desired" || return 1
   cat "$work/chosen" >>"$work/desired.active" || return 1
-  rish_fw_temporary_reconcile "$work/desired" || return 1
+  rish_fw_temporary_reconcile "$work/desired" "$checked_zone" || return 1
   if [[ "$mode" == monitor ]]; then
     rule=$(rish_fw_temp_rule "$net") || return 1
     rish_fw_cmd --zone="$RISH_FW_ZONE" --query-rich-rule="$rule" >/dev/null 2>&1 || {
@@ -3315,27 +3338,35 @@ rish_fw_list_rename() (
 
 # One operation-local snapshot replaces per-list/per-family/per-zone queries.
 # Optional raw files let deletion reuse the zones already read for references.
+# With a selected zone, read only its rich rules in each configuration.
 rish_fw_zone_snapshot() (
-  local output="$1" runtime="${2:-}" permanent="${3:-}" work
+  local output="$1" runtime="${2:-}" permanent="${3:-}" selected_zone="${4:-}" work
   work=$(mktemp -d) || return 1
   trap 'rm -rf -- "$work"' EXIT
   if [[ -z "$runtime" && -z "$permanent" ]]; then
     runtime="$work/runtime"; permanent="$work/permanent"
-    rish_fw_cmd --list-all-zones >"$runtime" &&
-      rish_fw_cmd --permanent --list-all-zones >"$permanent" || return 1
+    if [[ -n "$selected_zone" ]]; then
+      rish_fw_cmd --zone="$selected_zone" --list-rich-rules >"$runtime" &&
+        rish_fw_cmd --permanent --zone="$selected_zone" --list-rich-rules >"$permanent" || return 1
+    else
+      rish_fw_cmd --list-all-zones >"$runtime" &&
+        rish_fw_cmd --permanent --list-all-zones >"$permanent" || return 1
+    fi
   fi
   [[ -f "$runtime" && -r "$runtime" && -f "$permanent" && -r "$permanent" ]] || return 1
-  python3 - "$runtime" "$permanent" >"$output" <<'PYZONE'
+  python3 - "$runtime" "$permanent" "$selected_zone" >"$output" <<'PYZONE'
 import re, shlex, sys
+runtime, permanent, selected_zone = sys.argv[1:]
 try:
-    for mode, path in zip(('runtime', 'permanent'), sys.argv[1:]):
-        zones, zone = {}, None
+    for mode, path in (('runtime', runtime), ('permanent', permanent)):
+        zone = selected_zone or None
+        zones = {zone: set()} if zone else {}
         with open(path, encoding='utf-8') as handle:
             for line in handle:
                 line = line.rstrip('\n')
                 if not line.strip():
                     continue
-                if not line[0].isspace():
+                if not selected_zone and not line[0].isspace():
                     match = re.fullmatch(r'([A-Za-z0-9_.-]+)(?: \(([^)]+)\))?', line)
                     if not match or match[2] and any(marker.strip() not in ('default', 'active') for marker in match[2].split(',')):
                         raise ValueError('неизвестный формат списка зон')
@@ -3357,6 +3388,8 @@ try:
                     expected = ['rule', 'priority=-100', 'family=ipv' + family, 'source', 'ipset=' + names[0], 'drop']
                     if sorted(tokens) == sorted(expected):
                         zones[zone].add((family, names[0]))
+                elif selected_zone:
+                    raise ValueError('неизвестный формат списка правил')
         if not zones:
             raise ValueError('список зон пуст')
         for zone, gates in sorted(zones.items()):

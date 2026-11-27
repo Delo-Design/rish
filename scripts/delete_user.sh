@@ -195,27 +195,30 @@ DeleteUser() {
   user_sql="${user_sql//\'/\\\'}"
   if ! database_output="$(
     mariadb -N -B -e "
-      SELECT DISTINCT granted_objects.DATABASE_NAME
+      SELECT DISTINCT existing_schemas.SCHEMA_NAME
       FROM (
-        SELECT TABLE_SCHEMA AS DATABASE_NAME
+        SELECT TABLE_SCHEMA AS DATABASE_NAME, 1 AS IS_SCHEMA_GRANT
         FROM INFORMATION_SCHEMA.SCHEMA_PRIVILEGES
         WHERE GRANTEE = CONCAT(CHAR(39), '${user_sql}', CHAR(39), '@', CHAR(39), 'localhost', CHAR(39))
         UNION ALL
-        SELECT TABLE_SCHEMA AS DATABASE_NAME
+        SELECT TABLE_SCHEMA, 0
         FROM INFORMATION_SCHEMA.TABLE_PRIVILEGES
         WHERE GRANTEE = CONCAT(CHAR(39), '${user_sql}', CHAR(39), '@', CHAR(39), 'localhost', CHAR(39))
         UNION ALL
-        SELECT TABLE_SCHEMA AS DATABASE_NAME
+        SELECT TABLE_SCHEMA, 0
         FROM INFORMATION_SCHEMA.COLUMN_PRIVILEGES
         WHERE GRANTEE = CONCAT(CHAR(39), '${user_sql}', CHAR(39), '@', CHAR(39), 'localhost', CHAR(39))
         UNION ALL
-        SELECT Db AS DATABASE_NAME
+        SELECT Db, 0
         FROM mysql.procs_priv
         WHERE User = '${user_sql}' AND Host = 'localhost'
       ) AS granted_objects
       INNER JOIN INFORMATION_SCHEMA.SCHEMATA AS existing_schemas
         ON existing_schemas.SCHEMA_NAME = granted_objects.DATABASE_NAME
-      ORDER BY granted_objects.DATABASE_NAME;
+        OR (granted_objects.IS_SCHEMA_GRANT = 1 AND BINARY granted_objects.DATABASE_NAME =
+          BINARY REPLACE(REPLACE(REPLACE(existing_schemas.SCHEMA_NAME, CHAR(92), CONCAT(CHAR(92), CHAR(92))),
+            '_', CONCAT(CHAR(92), '_')), '%', CONCAT(CHAR(92), '%')))
+      ORDER BY existing_schemas.SCHEMA_NAME;
     " 2>&1
   )"; then
     echo

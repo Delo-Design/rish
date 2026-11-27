@@ -73,6 +73,43 @@ select_compatible_language_package() {
   return 1
 }
 
+install_joomla_language_package() (
+  local package_url="$1" install_path="$2" site_user="$3" php_bin="$4"
+  local package_name="${package_url##*/}" package_dir package_path
+
+  if ! package_dir="$(mktemp -d -- /tmp/rish-joomla-lang.XXXXXX)"; then
+    echo "Не удалось создать временную папку для пакета локализации."
+    exit 1
+  fi
+  trap 'rm -rf -- "$package_dir"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+
+  # Joomla может удалить одноимённый файл в своём tmp_path.
+  package_path="$package_dir/${package_dir##*/}.zip"
+  printf 'Скачиваем пакет локализации %b%s%b...\n' "$GREEN" "$package_name" "$WHITE"
+  if ! curl -fsSL --connect-timeout 10 --max-time 60 --output "$package_path" -- "$package_url" ||
+    [[ ! -s "$package_path" ]]; then
+    printf 'Не удалось скачать пакет локализации %b%s%b.\n' "$RED" "$package_name" "$WHITE"
+    exit 1
+  fi
+
+  # Joomla распаковывает архив рядом с ним. Владелец временной папки остаётся root.
+  if ! chgrp -- "$site_user" "$package_path" "$package_dir" ||
+    ! chmod 0640 -- "$package_path" || ! chmod 0770 -- "$package_dir"; then
+    echo "Не удалось подготовить скачанный пакет локализации для Joomla."
+    exit 1
+  fi
+
+  printf 'Устанавливаем скачанный пакет %b%s%b...\n' "$GREEN" "$package_name" "$WHITE"
+  if ! runuser -u "$site_user" -- "$php_bin" "$install_path/cli/joomla.php" extension:install \
+    --path="$package_path"; then
+    printf 'Не удалось установить %bрусскую локализацию%b.\n' "$RED" "$WHITE"
+    exit 1
+  fi
+)
+
 joomla_public_install_available() {
   local root="${1:-$site_root_path}" public_path="${2:-$site_path}"
   local entry
@@ -253,6 +290,7 @@ joomla_install_prepared_package() {
 
 install_joomla() {
   local install_path="$site_path"
+  local canonical_site_root
   local -a downloads
   local -a joomlas
   local -a public_option=()
@@ -313,36 +351,58 @@ install_joomla() {
   joomla_minor_version=${joomla_full_version%.*}
   archive_name="${joomlas[${choice}]}"
 
-  if ((joomla_version >= 5)) && joomla_public_install_available; then
-    echo "Выберите способ установки Joomla:"
-    vertical_menu "current" 2 0 40 "Обычная установка" "Установка с отдельной публичной папкой"
-    case $? in
-      0) ;;
-      1)
-        source "${RISH_HOME}/scripts/site_manager.sh" || return 1
-        if [[ "$site_path" == "$site_root_path" ]]; then
+  if ((joomla_version >= 5)); then
+    if ! canonical_site_root="$(realpath -e -- "$site_root_path" 2>/dev/null)"; then
+      printf 'Не удалось определить корень сайта %b%s%b.\n' "$YELLOW" "$site_root_path" "$WHITE"
+      wait_for_enter
+      return 1
+    fi
+
+    if [[ "$site_path" != "$canonical_site_root" ]]; then
+      if [[ "${site_path%/*}" != "$canonical_site_root" ]]; then
+        printf 'Для установки Joomla DocumentRoot %b%s%b должен быть папкой первого уровня внутри сайта.\n' \
+          "$YELLOW" "$site_path" "$WHITE"
+        wait_for_enter
+        return 1
+      fi
+      if ! joomla_public_install_available; then
+        printf 'Для установки Joomla в корне сайта должен быть только пустой каталог DocumentRoot %b%s%b.\n' \
+          "$YELLOW" "$site_path" "$WHITE"
+        echo "Установка Joomla с отдельной публичной папкой не поддерживается, если корень сайта — симлинк."
+        wait_for_enter
+        return 1
+      fi
+      public_folder="${site_path##*/}"
+    elif joomla_public_install_available; then
+      echo "Выберите способ установки Joomla:"
+      vertical_menu "current" 2 0 40 "Обычная установка" "Установка с отдельной публичной папкой"
+      case $? in
+        0) ;;
+        1)
           cr=0
           IFS= read -r -e -i "public" \
             -p $'\001\033[0m\002Имя публичной папки: \001\033[0;32m\002' public_folder || cr=$?
           printf '%b' "$WHITE"
           [[ "$cr" == 0 && -n "$public_folder" ]] || return 0
-        else
-          public_folder="${site_path##*/}"
-        fi
-        # Joomla фильтрует значение --public-folder как HTML-строку.
-        if ! site_manager_document_root_name_ok "$public_folder" || [[ "$public_folder" == *[\&\<\>]* ]]; then
-          printf 'Имя %b%q%b нельзя использовать для публичной папки Joomla.\n' "$RED" "$public_folder" "$WHITE"
-          wait_for_enter
-          return 1
-        fi
-        install_path="$site_root_path"
-        printf 'Публичная папка Joomla: %b%s%b\n' "$GREEN" "$install_path/$public_folder" "$WHITE"
-        public_option=(--public-folder="$public_folder")
-        # PHP считает строку «0» пустой, а Joomla допускает завершающий слеш.
-        [[ "$public_folder" != 0 ]] || public_option=(--public-folder=0/)
-        ;;
-      *) return 0 ;;
-    esac
+          ;;
+        *) return 0 ;;
+      esac
+    fi
+  fi
+
+  if [[ -n "$public_folder" ]]; then
+    source "${RISH_HOME}/scripts/site_manager.sh" || return 1
+    # Joomla фильтрует значение --public-folder как HTML-строку.
+    if ! site_manager_document_root_name_ok "$public_folder" || [[ "$public_folder" == *[\&\<\>]* ]]; then
+      printf 'Имя %b%q%b нельзя использовать для публичной папки Joomla.\n' "$RED" "$public_folder" "$WHITE"
+      wait_for_enter
+      return 1
+    fi
+    install_path="$site_root_path"
+    printf 'Публичная папка Joomla: %b%s%b\n' "$GREEN" "$install_path/$public_folder" "$WHITE"
+    public_option=(--public-folder="$public_folder")
+    # PHP считает строку «0» пустой, а Joomla допускает завершающий слеш.
+    [[ "$public_folder" != 0 ]] || public_option=(--public-folder=0/)
   fi
 
   if [[ -z "$php_bin" ]]; then
@@ -519,14 +579,11 @@ install_joomla() {
         "${language_packages[@]}")
     fi
     if [[ -n "$language_package_url" ]]; then
-      echo -e "Будет установлен пакет локализации: ${GREEN}${language_package_url##*/}${WHITE}"
-      runuser -u "$user" -- "$php_bin" "${install_path}/cli/joomla.php" extension:install \
-        --url="$language_package_url" || {
-          echo -e "Не удалось установить ${RED}русскую локализацию${WHITE}."
-          echo "Основная установка Joomla завершена успешно."
-          wait_for_enter
-          return
-        }
+      if ! install_joomla_language_package "$language_package_url" "$install_path" "$user" "$php_bin"; then
+        echo "Основная установка Joomla завершена успешно."
+        wait_for_enter
+        return
+      fi
       echo -e "Русская локализация ${GREEN}установлена${WHITE}."
     else
       echo -e "Не найден пакет русской локализации для Joomla ${RED}${joomla_version}${WHITE}."

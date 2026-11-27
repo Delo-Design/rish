@@ -10,6 +10,7 @@ RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || exit 1
 source "${RISH_HOME}/windows.sh"
 source "${RISH_HOME}/scripts/user_credentials.sh"
 source "${RISH_HOME}/scripts/cms_database.sh"
+source "${RISH_HOME}/scripts/mariadb_grants.sh" || exit 1
 
 SITE_DATABASES_FILE="${RISH_HOME}/site_databases"
 CALL_DIRECTORY="${1:-}"
@@ -55,11 +56,12 @@ sql_escape_string() {
   printf '%s' "$value"
 }
 
-sql_escape_identifier() {
-  local value="$1"
+validate_database_grant_name() {
+  local grant_name="$1"
 
-  value="${value//\`/\`\`}"
-  printf '%s' "$value"
+  ((${#grant_name} <= 64)) && return 0
+  printf 'Имя базы после экранирования превышает лимит MariaDB в %b64 символа%b для выдачи прав.\n' "$YELLOW" "$WHITE"
+  return 1
 }
 
 is_system_database() {
@@ -74,31 +76,28 @@ is_system_database() {
   return 1
 }
 
-db_exists() {
-  local db_name="$1"
-  local db_name_sql
-  local found
-
-  db_name_sql="$(sql_escape_string "$db_name")"
-  found="$(mariadb -N -e "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='${db_name_sql}';" 2>/dev/null)"
-  [[ "$found" == "$db_name" ]]
-}
-
 get_database_grantees() {
   local db_name="$1"
-  local db_name_sql
+  local db_name_sql grant_name_sql
   local grantee
   local i
   local grantees=()
 
-  db_name_sql="$(sql_escape_string "$db_name")"
+  db_name_sql="${db_name//\'/\'\'}"
+  grant_name_sql="$(rish_database_grant_name "$db_name")"
+  grant_name_sql="${grant_name_sql//\'/\'\'}"
   while IFS= read -r grantee; do
     [[ -n "$grantee" ]] || continue
     grantee="${grantee#\'}"
     grantee="${grantee%%\'@*}"
     grantees+=("$grantee")
   done < <(
-    mariadb -N -B -e "SELECT DISTINCT GRANTEE FROM INFORMATION_SCHEMA.SCHEMA_PRIVILEGES WHERE TABLE_SCHEMA='${db_name_sql}' ORDER BY GRANTEE;" 2>/dev/null
+    mariadb -N -B --binary-mode --skip-reconnect -e "
+      SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+      SELECT DISTINCT GRANTEE
+      FROM INFORMATION_SCHEMA.SCHEMA_PRIVILEGES
+      WHERE BINARY TABLE_SCHEMA IN ('${db_name_sql}', '${grant_name_sql}')
+      ORDER BY GRANTEE;" 2>/dev/null
   )
 
   if ((${#grantees[@]} == 0)); then
@@ -176,7 +175,7 @@ show_database_info() {
   clear
   echo -e "База данных: ${GREEN}${db_name}${WHITE}"
   echo -e "Версия MariaDB: ${GREEN}$(get_database_server_version)${WHITE}"
-  echo -e "Пользователь с доступом: ${YELLOW}$(get_database_grantees "$db_name")${WHITE}"
+  echo -e "Пользователи с правами на базу: ${YELLOW}$(get_database_grantees "$db_name")${WHITE}"
   echo -e "Размер базы: ${GREEN}${total_mb:-неизвестно} MB${WHITE}"
   echo -e "Таблиц: ${GREEN}${table_count:-0}${WHITE}"
   echo -e "Данные: ${GREEN}${data_mb:-0} MB${WHITE}"
@@ -340,7 +339,7 @@ select_system_user() {
   local choice
   local default_index=0
   local i
-  local -a users=()
+  local -a users=() user_labels=()
 
   mapfile -t users < <(awk -F: '$6 ~ /^\/home\// { print $1 }' /etc/passwd | sort)
   if ((${#users[@]} == 0)); then
@@ -348,17 +347,13 @@ select_system_user() {
     return 1
   fi
 
-  if [[ -n "$default_user" ]]; then
-    for i in "${!users[@]}"; do
-      if [[ "${users[$i]}" == "$default_user" ]]; then
-        default_index="$i"
-        break
-      fi
-    done
-  fi
+  for i in "${!users[@]}"; do
+    user_labels+=("${users[$i]}@localhost")
+    [[ "${users[$i]}" == "$default_user" ]] && default_index="$i"
+  done
 
   echo "Выберите пользователя, которому будут выданы права:"
-  vertical_menu "current" 2 0 30 "default=${default_index}" "${users[@]}" "Выйти"
+  vertical_menu "current" 2 0 30 "default=${default_index}" "${user_labels[@]}" "Выйти"
   choice=$?
   if ((choice == 255 || choice == ${#users[@]})); then
     return 1
@@ -380,12 +375,53 @@ apply_site_db_mapping_after_create() {
   set_site_db_mapping "$DEFAULT_SITE_PATH" "$db_name"
 }
 
+with_database_write_lock() {
+  local lock_file="/run/lock/rish-database-manager.lock"
+
+  if [[ -L "$lock_file" || ( -e "$lock_file" && ! -f "$lock_file" ) ]]; then
+    printf '%bНевозможно%b заблокировать операции с базами данных.\n' "$RED" "$WHITE" >&2
+    return 1
+  fi
+  {
+    if ! flock -n 9; then
+      printf '%bНе удалось%b получить блокировку операций с базами данных.\n' "$YELLOW" "$WHITE" >&2
+      return 1
+    fi
+    "$@"
+  } 9>>"$lock_file"
+}
+
+get_conflicting_database_grantees() {
+  local db_name="$1" grant_name="$2" user_name="$3"
+  local grant_name_sql="${grant_name//\'/\'\'}"
+  local user_name_sql="${user_name//\'/\'\'}"
+
+  # Grant tables can still refer to a name after DROP DATABASE.
+  mariadb -N -B --binary-mode --skip-reconnect -e "
+    SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+    SET @rish_database_name = IF(@@lower_case_table_names, LOWER('${db_name}'), '${db_name}');
+    SET @rish_grant_name = IF(@@lower_case_table_names, LOWER('${grant_name_sql}'), '${grant_name_sql}');
+    SELECT DISTINCT BINARY CONCAT(QUOTE(User), '@', QUOTE(Host)) AS account
+    FROM (
+      SELECT User, Host FROM mysql.db
+      WHERE BINARY @rish_grant_name = BINARY IF(@@lower_case_table_names, LOWER(Db), Db)
+      UNION ALL
+      SELECT User, Host FROM mysql.tables_priv
+      WHERE BINARY @rish_database_name = BINARY IF(@@lower_case_table_names, LOWER(Db), Db)
+      UNION ALL
+      SELECT User, Host FROM mysql.columns_priv
+      WHERE BINARY @rish_database_name = BINARY IF(@@lower_case_table_names, LOWER(Db), Db)
+      UNION ALL
+      SELECT User, Host FROM mysql.procs_priv
+      WHERE BINARY @rish_database_name = BINARY IF(@@lower_case_table_names, LOWER(Db), Db)
+    ) AS previous_grants
+    WHERE BINARY User <> '${user_name_sql}' OR LOWER(Host) <> 'localhost'
+    ORDER BY account;"
+}
+
 create_database() {
   local db_name="$DEFAULT_DB_NAME"
-  local db_name_ident
-  local user_name
-  local user_name_sql
-  local choice
+  local grant_name user_name choice
 
   echo -e "${WHITE}Введите имя базы данных (пустая строка для выхода): ${GREEN}"
   read -r -e -i "$db_name" db_name
@@ -401,15 +437,16 @@ create_database() {
     return
   fi
 
-  if db_exists "$db_name"; then
+  if rish_database_exists "$db_name"; then
     echo -e "База данных ${GREEN}${db_name}${WHITE} уже существует."
     return
   fi
 
+  grant_name="$(rish_database_grant_name "$db_name")"
+  validate_database_grant_name "$grant_name" || return
+
   select_system_user "$DEFAULT_USER" || return
   user_name="$SELECTED_SYSTEM_USER"
-  db_name_ident="$(sql_escape_identifier "$db_name")"
-  user_name_sql="$(sql_escape_string "$user_name")"
 
   echo
   echo -e "Будет создана база: ${GREEN}${db_name}${WHITE}"
@@ -424,13 +461,35 @@ create_database() {
     return
   fi
 
+  with_database_write_lock create_database_and_grant "$db_name" "$grant_name" "$user_name"
+}
+
+create_database_and_grant() {
+  local db_name="$1" grant_name="$2" user_name="$3"
+  local db_name_ident grant_name_ident conflicting_grantees
+  local user_name_sql="${user_name//\'/\'\'}"
+
+  if ! conflicting_grantees="$(get_conflicting_database_grantees "$db_name" "$grant_name" "$user_name")"; then
+    printf '%bНе удалось%b проверить сохранённые права на имя базы %b%s%b.\n' "$RED" "$WHITE" "$GREEN" "$db_name" "$WHITE"
+    return 1
+  fi
+  if [[ -n "$conflicting_grantees" ]]; then
+    printf 'Создание базы %b%s%b остановлено. На её имя уже выданы права другим учётным записям.\n' "$YELLOW" "$db_name" "$WHITE"
+    printf '%s\n' "$conflicting_grantees"
+    return 1
+  fi
+
+  db_name_ident="$(rish_database_escape_identifier "$db_name")"
   if ! mariadb -e "CREATE DATABASE \`${db_name_ident}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"; then
     echo -e "Не удалось создать базу данных ${RED}${db_name}${WHITE}."
     return
   fi
   invalidate_database_cache
 
-  if ! mariadb -e "GRANT ALL PRIVILEGES ON \`${db_name_ident}\`.* TO '${user_name_sql}'@'localhost'; FLUSH PRIVILEGES;"; then
+  grant_name_ident="$(rish_database_escape_identifier "$grant_name")"
+  if ! mariadb -B --binary-mode --skip-reconnect -e "
+    SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES,NO_AUTO_CREATE_USER';
+    GRANT ALL PRIVILEGES ON \`${grant_name_ident}\`.* TO '${user_name_sql}'@'localhost';"; then
     echo -e "База создана, но права пользователю ${RED}${user_name}${WHITE} выдать не удалось."
     echo "Проверьте пользователя MariaDB или выдайте права вручную."
     return
@@ -474,10 +533,10 @@ select_database() {
 
 delete_database() {
   local db_name="$1"
-  local db_name_ident
   local choice
 
   echo -e "Вы хотите удалить базу данных ${LRED}${db_name}${WHITE}?"
+  echo 'Точные права локальных пользователей на эту базу также будут сняты.'
   vertical_menu "current" 2 0 5 "Нет" "Да"
   choice=$?
   if ((choice != 1)); then
@@ -485,19 +544,28 @@ delete_database() {
     return
   fi
 
-  db_name_ident="$(sql_escape_identifier "$db_name")"
-  if mariadb -e "DROP DATABASE \`${db_name_ident}\`;"; then
-    remove_db_mappings_by_db_name "$db_name"
-    invalidate_database_cache
-    if ((DATABASE_MENU_DEFAULT_INDEX > 1)); then
-      DATABASE_MENU_DEFAULT_INDEX=$((DATABASE_MENU_DEFAULT_INDEX - 1))
-    else
-      DATABASE_MENU_DEFAULT_INDEX=0
-    fi
-    echo -e "База данных ${GREEN}${db_name}${WHITE} удалена."
-  else
+  with_database_write_lock drop_database_and_cleanup "$db_name"
+}
+
+drop_database_and_cleanup() {
+  local db_name="$1"
+  local db_name_ident
+
+  db_name_ident="$(rish_database_escape_identifier "$db_name")"
+  if ! mariadb -e "DROP DATABASE \`${db_name_ident}\`;"; then
     echo -e "При удалении базы данных ${RED}${db_name}${WHITE} произошли ${RED}ошибки${WHITE}."
+    return 1
   fi
+
+  remove_db_mappings_by_db_name "$db_name"
+  invalidate_database_cache
+  if ((DATABASE_MENU_DEFAULT_INDEX > 1)); then
+    DATABASE_MENU_DEFAULT_INDEX=$((DATABASE_MENU_DEFAULT_INDEX - 1))
+  else
+    DATABASE_MENU_DEFAULT_INDEX=0
+  fi
+  echo -e "База данных ${GREEN}${db_name}${WHITE} удалена."
+  rish_database_cleanup_dropped_grants "$db_name"
 }
 
 draw_database_action_connector() {
@@ -514,6 +582,104 @@ draw_database_action_connector() {
   cursor_to "$row" "$from_x"
   printf "├"
   repl "─" "$((length - 1))"
+}
+
+change_database_access() {
+  local db_name="$1" action="$2"
+  local grant_name grant_name_sql results user exact_grant home
+  local choice default_index=0 button
+  local -a users=() user_labels=()
+  local -A system_users=()
+
+  clear
+  printf 'База данных: %b%s%b\n\n' "$GREEN" "$db_name" "$WHITE"
+  grant_name="$(rish_database_grant_name "$db_name")"
+  if [[ "$action" == 'grant' ]]; then
+    validate_database_grant_name "$grant_name" || return 1
+  fi
+  grant_name_sql="${grant_name//\'/\'\'}"
+  if ! results="$(mariadb -N -B --binary-mode --skip-reconnect -e "
+    SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+    SELECT u.User, COUNT(p.GRANTEE) > 0
+    FROM mysql.user AS u
+    LEFT JOIN INFORMATION_SCHEMA.SCHEMA_PRIVILEGES AS p
+      ON BINARY p.GRANTEE = CONCAT(CHAR(39), u.User, CHAR(39), '@', CHAR(39), u.Host, CHAR(39))
+      AND BINARY p.TABLE_SCHEMA = BINARY IF(@@lower_case_table_names, LOWER('${grant_name_sql}'), '${grant_name_sql}')
+    WHERE u.Host = 'localhost' AND u.User <> 'root'
+    GROUP BY u.User
+    ORDER BY u.User;")"; then
+    printf '%bНе удалось%b получить пользователей MariaDB.\n' "$RED" "$WHITE" >&2
+    return 1
+  fi
+
+  if [[ "$action" == 'grant' ]]; then
+    while IFS=: read -r user _ _ _ _ home _; do
+      [[ -n "$user" && "$home" == /home/* ]] && system_users["$user"]=1
+    done < /etc/passwd
+  fi
+  while IFS=$'\t' read -r user exact_grant; do
+    [[ "$user" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || continue
+    if [[ "$action" == 'grant' ]]; then
+      [[ -n "${system_users[$user]:-}" && "$exact_grant" == 0 ]] || continue
+    else
+      [[ "$exact_grant" == 1 ]] || continue
+    fi
+    [[ "$user" == "$DEFAULT_USER" ]] && default_index="${#users[@]}"
+    users+=("$user")
+    user_labels+=("$user@localhost")
+  done <<< "$results"
+
+  if ((${#users[@]} == 0)); then
+    if [[ "$action" == 'grant' ]]; then
+      echo 'Нет пользователей RISH с учётной записью @localhost, которым ещё можно выдать права на эту базу.'
+    else
+      echo 'У пользователей @localhost нет прав, выданных по точному имени этой базы.'
+    fi
+    return 0
+  fi
+
+  printf 'Выберите пользователя MariaDB (%blocalhost%b).\n' "$GREEN" "$WHITE"
+  vertical_menu "current" 2 15 30 "default=${default_index}" "${user_labels[@]}" "Отмена"
+  choice=$?
+  ((choice < ${#users[@]} && choice != 255)) || return 0
+  user="${users[$choice]}"
+
+  if [[ "$action" == 'grant' ]]; then
+    button='Выдать права'
+    printf '\nВыдать права на базу %b%s%b для %b%s@localhost%b?\n' "$GREEN" "$db_name" "$WHITE" "$GREEN" "$user" "$WHITE"
+  else
+    button='Удалить пользователя'
+    printf '\nСайт, использующий этот логин, может %bпотерять доступ к базе%b.\n' "$YELLOW" "$WHITE"
+    printf '\nУдалить пользователя %b%s@localhost%b из базы %b%s%b?\n' "$GREEN" "$user" "$WHITE" "$GREEN" "$db_name" "$WHITE"
+  fi
+  vertical_menu "current" 2 0 5 "default=1" "$button" "Отмена" || return 0
+
+  with_database_write_lock apply_database_access_change "$db_name" "$grant_name" "$user" "$action"
+}
+
+apply_database_access_change() {
+  local db_name="$1" grant_name="$2" user="$3" action="$4"
+  local grant_name_ident
+
+  invalidate_database_cache
+  if [[ "$action" == 'grant' ]]; then
+    grant_name_ident="$(rish_database_escape_identifier "$grant_name")"
+    if ! mariadb -B --binary-mode --skip-reconnect -e "
+      SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES,NO_AUTO_CREATE_USER';
+      USE \`$(rish_database_escape_identifier "$db_name")\`;
+      GRANT ALL PRIVILEGES ON \`${grant_name_ident}\`.* TO '${user}'@'localhost';"; then
+      printf '%bMariaDB не подтвердила выдачу прав%b для %s@localhost.\n' "$RED" "$WHITE" "$user" >&2
+      return 1
+    fi
+    printf 'Права на базу %b%s%b выданы пользователю %b%s@localhost%b.\n' "$GREEN" "$db_name" "$WHITE" "$GREEN" "$user" "$WHITE"
+  else
+    if ! rish_database_revoke_user_grant "$grant_name" "$user" localhost; then
+      printf '%bMariaDB не подтвердила снятие прав%b для %s@localhost.\n' "$RED" "$WHITE" "$user" >&2
+      return 1
+    fi
+    printf 'У пользователя %b%s@localhost%b удалены прямые права, выданные на базу %b%s%b по её точному имени.\n' \
+      "$GREEN" "$user" "$WHITE" "$GREEN" "$db_name" "$WHITE"
+  fi
 }
 
 database_password_is_valid() {
@@ -581,17 +747,19 @@ read_database_password() {
 }
 
 select_database_password_user() {
-  local db_name="$1" db_name_sql result user choice
+  local db_name="$1" db_name_sql grant_name_sql result user choice
   local default_index=0
-  local -a users=()
+  local -a users=() user_labels=()
 
   db_name_sql="${db_name//\'/\'\'}"
-  if ! result="$(mariadb -N -B -e "
+  grant_name_sql="$(rish_database_grant_name "$db_name")"
+  grant_name_sql="${grant_name_sql//\'/\'\'}"
+  if ! result="$(mariadb -N -B --binary-mode --skip-reconnect -e "
     SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
     SELECT DISTINCT u.User FROM mysql.user AS u
     JOIN INFORMATION_SCHEMA.SCHEMA_PRIVILEGES AS p
       ON p.GRANTEE = CONCAT(CHAR(39), u.User, CHAR(39), '@', CHAR(39), u.Host, CHAR(39))
-    WHERE p.TABLE_SCHEMA = '${db_name_sql}' AND u.Host = 'localhost'
+    WHERE BINARY p.TABLE_SCHEMA IN ('${db_name_sql}', '${grant_name_sql}') AND u.Host = 'localhost'
       AND u.plugin = 'mysql_native_password' AND u.User <> 'root'
     ORDER BY u.User;" 2>/dev/null)"; then
     printf '%bНе удалось%b получить учётные записи MariaDB.\n' "$RED" "$WHITE" >&2
@@ -602,6 +770,7 @@ select_database_password_user() {
     if validate_user_credentials "$user"; then
       [[ "$user" == "$DEFAULT_USER" ]] && default_index="${#users[@]}"
       users+=("$user")
+      user_labels+=("$user@localhost")
     fi
   done <<< "$result"
   if ((${#users[@]} == 0)); then
@@ -611,7 +780,7 @@ select_database_password_user() {
   fi
 
   printf 'Выберите пользователя MariaDB для смены пароля (%blocalhost%b):\n' "$GREEN" "$WHITE"
-  vertical_menu "current" 2 0 30 "default=${default_index}" "${users[@]}" "Отмена"
+  vertical_menu "current" 2 0 30 "default=${default_index}" "${user_labels[@]}" "Отмена"
   choice=$?
   ((choice >= 0 && choice < ${#users[@]})) || return 1
   SELECTED_DATABASE_PASSWORD_USER="${users[$choice]}"
@@ -661,11 +830,17 @@ change_database_password() (
   password="$NEW_DATABASE_PASSWORD"
   unset NEW_DATABASE_PASSWORD
   if ! databases="$(mariadb -N -B -e "
-    SELECT DISTINCT p.TABLE_SCHEMA
+    SELECT DISTINCT s.SCHEMA_NAME
     FROM INFORMATION_SCHEMA.SCHEMA_PRIVILEGES AS p
-    INNER JOIN INFORMATION_SCHEMA.SCHEMATA AS s ON s.SCHEMA_NAME = p.TABLE_SCHEMA
+    INNER JOIN INFORMATION_SCHEMA.SCHEMATA AS s
+      ON BINARY p.TABLE_SCHEMA IN (
+        BINARY s.SCHEMA_NAME,
+        BINARY REPLACE(REPLACE(REPLACE(s.SCHEMA_NAME,
+          CHAR(92), CONCAT(CHAR(92), CHAR(92))),
+          '_', CONCAT(CHAR(92), '_')), '%', CONCAT(CHAR(92), '%'))
+      )
     WHERE p.GRANTEE = CONCAT(CHAR(39), '${user}', CHAR(39), '@', CHAR(39), 'localhost', CHAR(39))
-    ORDER BY p.TABLE_SCHEMA;" 2>/dev/null)"; then
+    ORDER BY s.SCHEMA_NAME;" 2>/dev/null)"; then
     printf '\n%bНе удалось%b определить базы пользователя. Смена пароля %bотменена%b.\n' "$RED" "$WHITE" "$YELLOW" "$WHITE" >&2
     return 1
   fi
@@ -732,7 +907,9 @@ database_actions_menu() {
   while true; do
     action_menu_y=$((LAST_DATABASE_SELECTED_ROW - 1))
     draw_database_action_connector
-    vertical_menu "$action_menu_y" "$LAST_DATABASE_MENU_ACTION_X" 0 5 "Инфо о базе: ${size_label}" "Сменить пароль пользователя MariaDB" "Удалить базу данных" "Назад"
+    vertical_menu "$action_menu_y" "$LAST_DATABASE_MENU_ACTION_X" 0 5 \
+      "Инфо о базе: ${size_label}" "Сменить пароль пользователя MariaDB" \
+      "Добавить пользователя" "Удалить пользователя" "Удалить базу данных" "Назад"
     choice=$?
 
     case "$choice" in
@@ -746,15 +923,25 @@ database_actions_menu() {
         return
         ;;
       2)
+        change_database_access "$db_name" grant
+        wait_for_enter
+        return
+        ;;
+      3)
+        change_database_access "$db_name" revoke
+        wait_for_enter
+        return
+        ;;
+      4)
         clear
         echo
         echo -e "База данных: ${GREEN}${db_name}${WHITE}"
-        echo -e "Пользователь с доступом: ${YELLOW}$(get_database_grantees "$db_name")${WHITE}"
+        echo -e "Пользователи с правами на базу: ${YELLOW}$(get_database_grantees "$db_name")${WHITE}"
         delete_database "$db_name"
         wait_for_enter
         return
         ;;
-      3 | 255)
+      5 | 255)
         return
         ;;
     esac
