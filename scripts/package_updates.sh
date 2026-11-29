@@ -12,6 +12,19 @@ source "${RISH_HOME}/php_helpers.sh"
 
 PACKAGE_UPDATES_INSTALLED=0
 PACKAGE_UPDATES=()
+APACHE_UPDATE_PACKAGES=("httpd*" "mod_ssl" "mod_http2" "openssl" "openssl-libs")
+MARIADB_UPDATE_PACKAGES=("MariaDB-*" "galera" "galera-[0-9]*")
+
+PackageMatchesPattern() {
+  local package="$1" pattern
+  shift
+  for pattern in "$@"; do
+    # Правая часть сравнения должна работать как шаблон RPM.
+    # shellcheck disable=SC2053
+    [[ "$package" == $pattern ]] && return 0
+  done
+  return 1
+}
 
 PrintPackageUpdates() {
   local update_line
@@ -171,6 +184,27 @@ ReportRebootRequired() {
   return 0
 }
 
+ReportKernelBootSelection() {
+  local running_kernel default_kernel grub_environment next_entry
+
+  echo
+  running_kernel="$(uname -r 2>/dev/null)"
+  printf 'Запущенное ядро: %s\n' "${running_kernel:-не удалось определить}"
+
+  if default_kernel="$(grubby --default-kernel 2>/dev/null)" && [[ "$default_kernel" == /boot/vmlinuz-?* ]]; then
+    printf 'Ядро по умолчанию: %s\n' "${default_kernel#/boot/vmlinuz-}"
+  else
+    printf 'Ядро по умолчанию: %s\n' 'не удалось определить'
+  fi
+
+  if grub_environment="$(grub2-editenv - list 2>/dev/null)"; then
+    next_entry="$(sed -n 's/^next_entry=//p' <<< "$grub_environment")"
+    if [[ -n "$next_entry" ]]; then
+      printf 'Для следующей загрузки задана разовая запись GRUB: %s\n' "$next_entry"
+    fi
+  fi
+}
+
 FindPackageUpdates() {
   local title="$1"
   shift
@@ -283,29 +317,38 @@ PromptApacheRestart() {
   fi
 }
 
-CheckPhpUpdates() {
-  local -a packages=()
-  local php_version
+GetPhpUpdatePackages() {
+  local -n result_ref="$1"
+  local installed_packages php_version
+
+  if ! installed_packages="$(rpm -qa --qf '%{NAME}\n')"; then
+    echo "Не удалось получить список установленных пакетов PHP." >&2
+    return 1
+  fi
 
   while IFS= read -r php_version; do
-    packages+=("${php_version}-*")
+    result_ref+=("${php_version}-*")
   done < <(get_installed_php_versions)
 
-  if rpm -qa | grep -qE '^php[0-9]{2}-php-pecl-imagick-im7'; then
-    packages+=("ImageMagick7-*")
+  if grep -qE '^php[0-9]{2}-php-pecl-imagick-im7' <<< "$installed_packages"; then
+    result_ref+=("ImageMagick7-*")
   fi
-  if rpm -qa | grep -qE '^php[0-9]{2}-php-pecl-imagick-im6'; then
-    packages+=("ImageMagick6-*")
+  if grep -qE '^php[0-9]{2}-php-pecl-imagick-im6' <<< "$installed_packages"; then
+    result_ref+=("ImageMagick6-*")
   fi
+}
 
+CheckPhpUpdates() {
+  local -a packages=()
+
+  GetPhpUpdatePackages packages || return "$?"
   CheckPackageUpdates "Проверка обновлений PHP" "${packages[@]}"
 }
 
 CheckApacheUpdates() {
   local restart_status=0
 
-  CheckPackageUpdates "Проверка обновлений Apache" \
-    "httpd*" "mod_ssl" "mod_http2" "openssl" "openssl-libs" || return 1
+  CheckPackageUpdates "Проверка обновлений Apache" "${APACHE_UPDATE_PACKAGES[@]}" || return 1
   if [[ "$PACKAGE_UPDATES_INSTALLED" -eq 1 ]]; then
     if ! PromptApacheRestart; then
       restart_status=1
@@ -314,6 +357,76 @@ CheckApacheUpdates() {
     ReportRebootRequired
     return "$restart_status"
   fi
+}
+
+ReportCriticalComponentUpdates() {
+  local menu_item="$1" critical_packages="$2" package
+  local -a matches=()
+  shift 2
+
+  while IFS= read -r package; do
+    if PackageMatchesPattern "$package" "$@"; then
+      matches+=("$package")
+    fi
+  done <<< "$critical_packages"
+
+  if ((${#matches[@]})); then
+    printf '\nУстановите эти критические обновления через пункт «%s».\n' "$menu_item"
+    printf '  %s\n' "${matches[@]}"
+  fi
+}
+
+ReadCriticalAdvisories() (
+  local transcript_file
+  local -a statuses
+
+  transcript_file="$(mktemp /tmp/rish-critical-advisories.XXXXXX)" || exit 1
+  trap 'rm -f -- "$transcript_file"' EXIT
+
+  LC_ALL=C LANGUAGE=C dnf --refresh --color=never --debuglevel=2 --errorlevel=3 \
+    --setopt=disable_excludes= updateinfo list --updates --sec-severity=Critical 2>&1 \
+    | tee -- "$transcript_file" >&2
+  statuses=("${PIPESTATUS[@]}")
+
+  if grep -Fq 'Ignoring repositories:' "$transcript_file"; then
+    echo "Проверка критических обновлений неполная. Подсказки по пропущенным репозиториям недоступны." >&2
+  fi
+  ((statuses[0] == 0)) || exit "${statuses[0]}"
+  ((statuses[1] == 0)) || exit "${statuses[1]}"
+  cat -- "$transcript_file"
+)
+
+CheckCriticalUpdates() {
+  local advisories critical_packages pattern
+  local -a php_packages=() exclusions=()
+
+  echo
+  echo "Проверяем бюллетени Critical в подключённых репозиториях..."
+  GetPhpUpdatePackages php_packages || return "$?"
+  advisories="$(ReadCriticalAdvisories)" || return "$?"
+  # Приглашение DNF может оказаться на той же строке, что и первый бюллетень.
+  critical_packages="$(awk 'NF >= 3 && $(NF - 1) == "Critical/Sec." {
+    package = $NF
+    if (sub(/-[^-]+-[^-]+$/, "", package) && !seen[package]++) print package
+  }' <<< "$advisories")" || return "$?"
+
+  ReportCriticalComponentUpdates "Проверка обновлений PHP" "$critical_packages" "${php_packages[@]}"
+  ReportCriticalComponentUpdates "Проверка обновлений Apache" "$critical_packages" "${APACHE_UPDATE_PACKAGES[@]}"
+  ReportCriticalComponentUpdates "Проверка обновлений MariaDB" "$critical_packages" "${MARIADB_UPDATE_PACKAGES[@]}"
+
+  for pattern in "${php_packages[@]}" "${APACHE_UPDATE_PACKAGES[@]}" "${MARIADB_UPDATE_PACKAGES[@]}"; do
+    exclusions+=("--exclude=$pattern")
+  done
+
+  echo
+  echo "Если DNF укажет на исключённую зависимость, обновите её через пункт PHP, Apache (включая OpenSSL) или MariaDB."
+  dnf upgrade-minimal --sec-severity=Critical \
+    --setopt=disable_excludes= --setopt=assumeyes=False --setopt=assumeno=False --setopt=defaultyes=False \
+    "${exclusions[@]}" || return "$?"
+
+  ReportServicesNeedingRestart
+  ReportRebootRequired
+  ReportKernelBootSelection
 }
 
 ReadMariaDbVersion() {
@@ -442,14 +555,12 @@ CheckMariaDbUpdates() (
     return 1
   fi
   while read -r package_name package_version; do
-    case "$package_name" in
-      MariaDB-*|galera.*|galera-[0-9]*.*)
-        packages+=("$package_name")
-        if [[ "$package_name" == MariaDB-server.* ]]; then
-          installed_version="$package_version"
-        fi
-        ;;
-    esac
+    if PackageMatchesPattern "${package_name%.*}" "${MARIADB_UPDATE_PACKAGES[@]}"; then
+      packages+=("$package_name")
+      if [[ "$package_name" == MariaDB-server.* ]]; then
+        installed_version="$package_version"
+      fi
+    fi
   done <<< "$installed_output"
 
   if [[ -z "$installed_version" ]]; then
@@ -468,15 +579,11 @@ CheckMariaDbUpdates() (
 
   for update_line in "${PACKAGE_UPDATES[@]}"; do
     read -r package_name package_version package_repo <<< "$update_line"
-    case "$package_name" in
-      MariaDB-*|galera.*|galera-[0-9]*.*)
-        CheckMariaDbPackageBranch "$installed_branch" "$package_name" "$package_version" || return 1
-        ;;
-      *)
-        echo "Обнаружен неожиданный пакет ${package_name}; обновление отменено."
-        return 1
-        ;;
-    esac
+    if ! PackageMatchesPattern "${package_name%.*}" "${MARIADB_UPDATE_PACKAGES[@]}"; then
+      echo "Обнаружен неожиданный пакет ${package_name}; обновление отменено."
+      return 1
+    fi
+    CheckMariaDbPackageBranch "$installed_branch" "$package_name" "$package_version" || return 1
     if [[ "$package_name" == MariaDB-server.* ]]; then
       target_version="${package_version#*:}"
       target_version="${target_version%-*}"
@@ -635,8 +742,11 @@ case "${1:-}" in
   mariadb)
     CheckMariaDbUpdates
     ;;
+  critical)
+    CheckCriticalUpdates
+    ;;
   *)
-    echo "Использование: $0 php|apache|mariadb"
+    echo "Использование: $0 php|apache|mariadb|critical"
     exit 1
     ;;
 esac
