@@ -592,7 +592,64 @@ install_joomla() {
   wait_for_enter
 }
 
-update_joomla() {
+cms_hotlist_sites_after() {
+  local current_site="$1" config_dir="${XDG_CONFIG_HOME:-$HOME/.config}"
+  local hotlist_file
+
+  if [[ -n "${MC_PROFILE_ROOT:-}" && "$MC_PROFILE_ROOT" != "$HOME" ]]; then
+    config_dir="${MC_PROFILE_ROOT%/}/.config"
+  fi
+  hotlist_file="$config_dir/mc/hotlist"
+  [[ -f "$hotlist_file" && -r "$hotlist_file" ]] || return 1
+
+  # Используем URL закладок в порядке файла. MC экранирует кавычки в подписях.
+  awk -v current_site="$current_site" '
+    /^[[:space:]]*GROUP[[:space:]]/ {
+      if (++depth == 1 && /^[[:space:]]*GROUP[[:space:]]+"Список сайтов"([[:space:]]|$)/) in_sites = 1
+      next
+    }
+    /^[[:space:]]*ENDGROUP([[:space:]]|$)/ {
+      if (in_sites && depth == 1) {
+        for (i = 1; i <= count; i++) print sites[i]
+        exit
+      }
+      if (depth > 0) depth--
+      next
+    }
+    in_sites && depth == 1 {
+      if (!sub(/^[[:space:]]*ENTRY[[:space:]]+"([^"\\]|\\.)*"[[:space:]]+URL[[:space:]]+"/, "") ||
+          !sub(/".*$/, "") || $0 !~ /^\/var\/www\/[a-zA-Z_][a-zA-Z0-9_-]*\/www\/[a-z0-9.-]+\/*$/) next
+      sub(/\/+$/, "")
+      if (seen[$0]++) next
+      if (found_current) sites[++count] = $0
+      else if ($0 == current_site) found_current = 1
+    }
+  ' "$hotlist_file" 2>/dev/null
+}
+
+cms_prepare_joomla_update_context() {
+  local path="$1" site_user
+
+  [[ "$(realpath -e -- "$path" 2>/dev/null)" == "$path" ]] &&
+    cms_prepare_context "${path%/*}" "${path##*/}" joomla_update &&
+    ((site_has_joomla_cli)) &&
+    site_user="$(get_site_user "$directory")" &&
+    [[ "$(id -u "$site_user")" =~ ^[1-9][0-9]*$ ]]
+}
+
+cms_next_joomla_site() (
+  local path
+
+  while IFS= read -r path; do
+    if cms_prepare_joomla_update_context "$path" >/dev/null 2>&1; then
+      printf '%s\n' "$path"
+      return 0
+    fi
+  done < <(cms_hotlist_sites_after "$directory/$folder")
+  return 1
+)
+
+update_joomla_site() {
   local user
   local cr
   local check_output
@@ -609,8 +666,7 @@ update_joomla() {
   cr=$?
   if (( cr != 0 )); then
     echo "Обновление Joomla отменено."
-    wait_for_enter
-    return
+    return 1
   fi
 
   echo "Проверяем наличие обновлений Joomla..."
@@ -623,17 +679,14 @@ update_joomla() {
   if (( cr == 124 )); then
     echo -e "Проверка обновлений Joomla ${RED}не завершилась за 30 секунд${WHITE}."
     echo "Проверьте доступ к серверу обновлений."
-    wait_for_enter
-    return
+    return 1
   elif (( cr != 0 )); then
     echo -e "Не удалось ${RED}проверить наличие обновлений Joomla${WHITE}."
-    wait_for_enter
-    return
+    return 1
   fi
 
   if [[ "$check_output" == *"You already have the latest Joomla version "* ]]; then
     echo "Обновления Joomla не требуются: установлена актуальная версия."
-    wait_for_enter
     return 0
   fi
 
@@ -643,11 +696,30 @@ update_joomla() {
       runuser -u "$user" -- "$php_bin" cli/joomla.php core:update
   ); then
     echo -e "Обновление Joomla ${RED}завершилось с ошибкой${WHITE}."
-    wait_for_enter
-    return
+    return 1
   fi
 
   echo -e "Обновление Joomla ${GREEN}завершено${WHITE}."
+}
+
+update_joomla() {
+  local next_site
+
+  while update_joomla_site; do
+    if ! next_site="$(cms_next_joomla_site)"; then
+      vertical_menu "current" 2 0 5 "Завершить"
+      return 0
+    fi
+
+    vertical_menu "current" 2 0 5 "Завершить" "Перейти к следующему сайту: ${next_site##*/}"
+    (($? == 1)) || return 0
+
+    if ! cms_prepare_joomla_update_context "$next_site" 2>/dev/null; then
+      printf 'Сайт %b%s%b больше недоступен для обновления Joomla.\n' "$YELLOW" "${next_site##*/}" "$WHITE"
+      break
+    fi
+    echo
+  done
   wait_for_enter
 }
 
@@ -1619,7 +1691,9 @@ cms_prepare_context() {
       site_supports_joomla_user_cli=1
     fi
   fi
-  detect_phpmyadmin_installations || true
+  if [[ "${3:-}" != joomla_update ]]; then
+    detect_phpmyadmin_installations || true
+  fi
   return 0
 }
 
