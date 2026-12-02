@@ -64,12 +64,25 @@ require_cmd() {
   fi
 }
 
-db_exists() {
-    local db_name="$1" schema_column=SCHEMA_NAME
+lookup_backup_database() {
+    local db_name_sql="${1//\'/\'\'}" schema_column=SCHEMA_NAME
     if [[ "${2:-}" == exact ]]; then
         schema_column='BINARY SCHEMA_NAME'
     fi
-    [ -n "$(mariadb -qfsBe "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE ${schema_column}='${db_name}'" 2>/dev/null)" ]
+    mariadb --batch --raw --skip-column-names --binary-mode --skip-reconnect --execute="
+        SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+        SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE ${schema_column}='${db_name_sql}';
+    " 2>/dev/null
+}
+
+db_exists() {
+    local found
+    found="$(lookup_backup_database "$@")" || return 2
+    [[ -n "$found" ]]
+}
+
+valid_backup_database_name() {
+    [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_\$.-]{0,63}$ ]]
 }
 
 is_site() {
@@ -212,6 +225,8 @@ fi
 
 # shellcheck source=scripts/backup_source.sh
 source "${SCRIPT_DIR}/scripts/backup_source.sh" || exit 1
+# shellcheck source=scripts/mariadb_grants.sh
+source "${SCRIPT_DIR}/scripts/mariadb_grants.sh" || exit 1
 if [[ "$BACKUP_NEW_SITE_MODE" == 0 ]]; then
     require_cmd rclone
 fi
@@ -611,7 +626,7 @@ current_backup_site_database() {
     local mapping_file="/root/rish/site_databases"
     if [[ -e "$mapping_file" || -L "$mapping_file" ]]; then
         if [[ ! -f "$mapping_file" || ! -r "$mapping_file" ]] ||
-           ! mapped_db="$(awk -F';' -v site_path="$site_path" '
+           ! mapped_db="$(awk -F';' -v site_path="${site_path//\\/\\\\}" '
                $1 == site_path {
                    if (NF != 2 || $2 == "" || (found && (db "") != ($2 ""))) {
                        invalid = 1
@@ -624,14 +639,14 @@ current_backup_site_database() {
                    if (found) print db
                }
            ' "$mapping_file")" ||
-           [[ -n "$mapped_db" && ! "$mapped_db" =~ ^[A-Za-z0-9_][A-Za-z0-9_\$.-]{0,63}$ ]]; then
+           { [[ -n "$mapped_db" ]] && ! valid_backup_database_name "$mapped_db"; }; then
             printf 'Не удалось прочитать однозначную привязку базы для %b%s%b из %b%s%b.\n' \
                 "$YELLOW" "$site_name" "$WHITE" "$YELLOW" "$mapping_file" "$WHITE" >&2
             return 1
         fi
     fi
     db_name="${mapped_db:-$site_name}"
-    if ! db="$(mariadb --batch --skip-column-names --execute="SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE BINARY SCHEMA_NAME='${db_name}'" 2>/dev/null)"; then
+    if ! db="$(lookup_backup_database "$db_name" exact)"; then
         printf 'Не удалось проверить базу %b%s%b в MariaDB.\n' "$YELLOW" "$db_name" "$WHITE" >&2
         return 1
     fi
@@ -649,6 +664,7 @@ new_site_backup_list_ready() {
 
 add_current_backup_site() (
     local list_file="${1:-$backupall2}" remote="${2-$rclone_remote}" expected_db="${3-}"
+    local future_db="${4-}"
     local site_record site_user site_name db tmp_list list_lock_fd list_remotes target_label
     local list_lock_file="/run/lock/rish-backup-list.lock"
     umask 077
@@ -674,10 +690,11 @@ add_current_backup_site() (
     fi
     IFS=';' read -r site_user site_name <<< "$site_record"
     db="$(current_backup_site_database "$site_user" "$site_name")" || return 1
-    if [[ $# -gt 0 && "$db" != "$expected_db" ]]; then
+    if [[ $# -gt 0 && "$db" != "$expected_db" && ( -z "$future_db" || "$db" != "$future_db" ) ]]; then
         printf 'Привязка базы изменилась. Проверьте настройки в разделе «Бэкапы» меню MC.\n'
         return 1
     fi
+    db="${future_db:-$db}"
     if ! tmp_list="$(mktemp -- "$(dirname -- "$list_file")/.${list_file##*/}.site.XXXXXX")"; then
         echo -e "${LRED}Не удалось создать временный файл списка бэкапов.${WHITE}"
         return 1
@@ -703,7 +720,10 @@ add_current_backup_site() (
     if (( $# > 0 )); then
         target_label="список ${list_file##*/} ($remote)"
     fi
-    if [[ -n "$db" ]]; then
+    if [[ -n "$future_db" ]]; then
+        printf 'Сайт %b%s%b добавлен в %s с будущей базой %b%s%b.\n' \
+            "$GREEN" "$site_name" "$WHITE" "$target_label" "$GREEN" "$future_db" "$WHITE"
+    elif [[ -n "$db" ]]; then
         printf 'Сайт %b%s%b добавлен в %s, база %b%s%b.\n' \
             "$GREEN" "$site_name" "$WHITE" "$target_label" "$GREEN" "$db" "$WHITE"
     else
@@ -711,83 +731,163 @@ add_current_backup_site() (
     fi
 )
 
+print_backup_objects_border() {
+    local edge="$1" divider="$2" end="$3" width
+    shift 3
+    for width in "$@"; do
+        printf '%s' "$edge"
+        repl '─' "$((width + 2))"
+        edge="$divider"
+    done
+    printf '%s\n' "$end"
+}
+
+print_backup_objects_cell() {
+    local cell="$1" width="$2" color="${3:-}" status="${4:-}"
+    local suffix="" cell_width
+    if [[ -n "$status" ]]; then
+        suffix=" ($status)"
+        if ((${#cell} + ${#suffix} > width)); then
+            case "$status" in
+                "не найдена") suffix=" (нет)" ;;
+                "проверка недоступна") suffix=" (сбой)" ;;
+            esac
+        fi
+        if ((${#suffix} >= width)); then
+            cell="$status"
+            suffix=""
+        fi
+    fi
+    cell_width=$((width - ${#suffix}))
+    if ((${#cell} > cell_width)); then
+        cell="${cell:0:cell_width-1}…"
+    fi
+    printf ' %b%s%s%b%*s │' "$color" "$cell" "$suffix" "$WHITE" "$((cell_width - ${#cell}))" ""
+}
+
 show_enabled_backup_objects() (
-    local object_user object_name object_type _db _remote archive_flag excludes missing_path encryption object_color i
-    local object_title="Объект" user_title="Пользователь" type_title="Тип"
-    local object_width=${#object_title} user_width=${#user_title} type_width=${#type_title}
-    local missing_label="каталог не найден" exclusion_prefix="  Исключения: "
-    local terminal_columns row_width remaining exclusion_text
-    local -a objects=() users=() types=() encryption_labels=() path_statuses=() exclusion_lists=()
+    local object_user object_name object_type object_db _remote archive_flag excludes encryption object_color
+    local database_label database_color database_status database_state=unchecked database_names database
+    local terminal_columns column_count row_size row_offset cell_index column table_width=1 excess pass minimum reduction
+    local -a titles=("Объект" "Пользователь" "Тип" "База данных" "Шифр" "Исключения")
+    local -a widths=() row=() values=() colors=() database_statuses=() shrink_order=(5 3 0 1 4 2)
+    local -A databases=()
     [[ -f "$backupall2" && -r "$backupall2" ]] || return 0
 
     terminal_columns="$(tput cols 2>/dev/null)" || terminal_columns=80
     [[ "$terminal_columns" =~ ^[1-9][0-9]*$ ]] || terminal_columns=80
+    row_size=${#titles[@]}
+    column_count=$((row_size - 1))
+    for column in "${!titles[@]}"; do
+        widths[column]=${#titles[column]}
+    done
 
-    while IFS=';' read -r object_user object_name object_type _db _remote archive_flag excludes || [[ -n "$object_user" ]]; do
+    while IFS=';' read -r object_user object_name object_type object_db _remote archive_flag excludes || [[ -n "$object_user" ]]; do
         [[ -n "$object_user" && -n "$object_name" && "$object_user" != \#* ]] || continue
         if [[ -z "$object_type" ]]; then
             object_type="$(object_type_for_target "$object_name")"
         fi
         backup_parse_archive_policy "$archive_flag" && [[ "$BACKUP_ARCHIVE_MODE" != disabled ]] || continue
 
-        encryption="без шифрования"
+        encryption="нет"
         if [[ "$BACKUP_ARCHIVE_MODE" == crypto ]]; then
             encryption="age"
         fi
-        missing_path=""
+        object_color="$GREEN"
         if [[ "$object_type" != cron && ! -d "/var/www/${object_user}/www/${object_name}" ]]; then
-            missing_path=" — ${YELLOW}${missing_label}${WHITE}"
+            object_name+=" (каталог не найден)"
+            object_color="$YELLOW"
         fi
-        objects+=("$object_name")
-        users+=("$object_user")
-        types+=("$object_type")
-        encryption_labels+=("$encryption")
-        path_statuses+=("$missing_path")
+
+        database_label="—"
+        database_color=""
+        database_status=""
+        if [[ "$object_type" != cron && -n "$object_db" ]]; then
+            database_label="$object_db"
+            if [[ "$database_state" == unchecked ]]; then
+                if database_names="$(timeout -k 2s 5s mariadb --batch --raw --skip-column-names --binary-mode --skip-reconnect \
+                    --execute='SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA;' </dev/null 2>/dev/null)"; then
+                    database_state=available
+                    while IFS= read -r database; do
+                        [[ -n "$database" ]] && databases["$database"]=1
+                    done <<< "$database_names"
+                else
+                    database_state=unavailable
+                fi
+            fi
+            if [[ "$database_state" == unavailable ]]; then
+                database_status="проверка недоступна"
+                database_color="$YELLOW"
+            elif [[ -n "${databases[$object_db]+x}" ]]; then
+                database_color="$GREEN"
+            else
+                database_status="не найдена"
+                database_color="$YELLOW"
+            fi
+        fi
+
         excludes="${excludes//$'\r'/}"
-        exclusion_lists+=("${excludes//$'\t'/ }")
-        if ((${#object_name} > object_width)); then
-            object_width=${#object_name}
+        excludes="${excludes//$'\t'/ }"
+        if [[ -n "$excludes" ]]; then
+            column_count=$row_size
         fi
-        if ((${#object_user} > user_width)); then
-            user_width=${#object_user}
-        fi
-        if ((${#object_type} > type_width)); then
-            type_width=${#object_type}
-        fi
+        row=("$object_name" "$object_user" "$object_type" "$database_label" "$encryption" "$excludes")
+        values+=("${row[@]}")
+        colors+=("$object_color" "" "" "$database_color" "" "")
+        database_statuses+=("$database_status")
+        row[3]+="${database_status:+ ($database_status)}"
+        for column in "${!row[@]}"; do
+            if ((${#row[column]} > widths[column])); then
+                widths[column]=${#row[column]}
+            fi
+        done
     done < "$backupall2"
 
     printf '\nОбъекты с включённой архивацией:\n'
-    if ((${#objects[@]} == 0)); then
+    if ((${#values[@]} == 0)); then
         echo "  Нет объектов с включённой архивацией."
         return 0
     fi
-    printf '  %s%*s  %s%*s  %s%*s  Шифрование\n' \
-        "$object_title" "$((object_width - ${#object_title}))" "" \
-        "$user_title" "$((user_width - ${#user_title}))" "" \
-        "$type_title" "$((type_width - ${#type_title}))" ""
-    for i in "${!objects[@]}"; do
-        object_color="$GREEN"
-        row_width=$((2 + object_width + 2 + user_width + 2 + type_width + 2 + ${#encryption_labels[i]}))
-        if [[ -n "${path_statuses[i]}" ]]; then
-            object_color="$YELLOW"
-            row_width=$((row_width + 3 + ${#missing_label}))
-        fi
-        exclusion_text=""
-        remaining=$((terminal_columns - row_width - 1))
-        if [[ -n "${exclusion_lists[i]}" ]] && ((remaining > 0)); then
-            exclusion_text="${exclusion_prefix}${exclusion_lists[i]}"
-            if ((remaining <= ${#exclusion_prefix})); then
-                exclusion_text="…"
-            elif ((${#exclusion_text} > remaining)); then
-                exclusion_text="${exclusion_text:0:remaining-1}…"
-            fi
-        fi
-        printf '  %b%s%b%*s  %s%*s  %s%*s  %s%b%s\n' \
-            "$object_color" "${objects[i]}" "$WHITE" "$((object_width - ${#objects[i]}))" "" \
-            "${users[i]}" "$((user_width - ${#users[i]}))" "" \
-            "${types[i]}" "$((type_width - ${#types[i]}))" "" \
-            "${encryption_labels[i]}" "${path_statuses[i]}" "$exclusion_text"
+    for ((column = 0; column < column_count; column++)); do
+        table_width=$((table_width + widths[column] + 3))
     done
+    excess=$((table_width - terminal_columns))
+    # Сначала сокращаем исключения, при обычной ширине сохраняем заголовки целиком.
+    for ((pass = 0; pass < 2 && excess > 0; pass++)); do
+        for column in "${shrink_order[@]}"; do
+            ((column < column_count)) || continue
+            ((excess > 0)) || break
+            minimum=1
+            if ((pass == 0)); then
+                minimum=${#titles[column]}
+            fi
+            reduction=$((widths[column] - minimum))
+            ((reduction <= excess)) || reduction=$excess
+            widths[column]=$((widths[column] - reduction))
+            excess=$((excess - reduction))
+        done
+    done
+
+    print_backup_objects_border '┌' '┬' '┐' "${widths[@]:0:column_count}"
+    printf '│'
+    for ((column = 0; column < column_count; column++)); do
+        print_backup_objects_cell "${titles[column]}" "${widths[column]}"
+    done
+    printf '\n'
+    print_backup_objects_border '├' '┼' '┤' "${widths[@]:0:column_count}"
+    for ((row_offset = 0; row_offset < ${#values[@]}; row_offset += row_size)); do
+        printf '│'
+        for ((column = 0; column < column_count; column++)); do
+            cell_index=$((row_offset + column))
+            database_status=""
+            if ((column == 3)); then
+                database_status="${database_statuses[row_offset / row_size]}"
+            fi
+            print_backup_objects_cell "${values[cell_index]}" "${widths[column]}" "${colors[cell_index]}" "$database_status"
+        done
+        printf '\n'
+    done
+    print_backup_objects_border '└' '┴' '┘' "${widths[@]:0:column_count}"
 )
 
 add_cron_backup_objects() {
@@ -1332,7 +1432,7 @@ backupall() (
                 return 1
             fi
         else
-            if [[ "$TYPE" == db ]] || { [[ -n "$DB" ]] && db_exists "$DB"; }; then
+            if [[ "$TYPE" == db ]] || { [[ -n "$DB" ]] && rish_database_exists "$DB"; }; then
                 backup_show_stage "Создаём дамп базы ${GREEN}${DB}${WHITE}..."
                 report_storage_progress 'Создаётся дамп базы данных.'
                 if ! create_database_parts "$DB" "${name}.sql.gz${age_suffix}-part-"; then
@@ -1938,10 +2038,12 @@ createlist() {
     echo
 }
 
-updatelist() {
+updatelist() (
     local list_file="$1"
     local new_objects_remote=""
-    local tmp_list remote_summary remote_color="$GREEN"
+    local list_target tmp_list remote_summary remote_color="$GREEN" detected_db db_name db_status i
+    local write_error="Не удалось записать временный файл списка. Исходный список сохранён."
+    local -a database_updates=()
     local removed=0
     local added=0
     local kept=0
@@ -1951,7 +2053,7 @@ updatelist() {
     printf 'Обновляем список объектов для архивации %b%s%b.\n' "$YELLOW" "$list_file" "$WHITE"
     echo
 
-    if [[ ! -f "$list_file" || ! -r "$list_file" ]]; then
+    if [[ ! -f "$list_file" || ! -r "$list_file" ]] || ! list_target="$(realpath -e -- "$list_file")"; then
         printf 'Файл списка недоступен: %b%s%b.\n' "$LRED" "$list_file" "$WHITE"
         return 1
     fi
@@ -1963,7 +2065,14 @@ updatelist() {
     echo "Выберите подключение для новых объектов в этом списке."
     select_backup_remote new_objects_remote update || return 1
 
-    tmp_list=$(mktemp) || return 1
+    if ! tmp_list="$(mktemp -- "${list_target%/*}/.${list_target##*/}.rish-tmp.XXXXXX")"; then
+        printf 'Не удалось создать временный файл для списка %b%s%b.\n' "$LRED" "$list_file" "$WHITE" >&2
+        return 1
+    fi
+    trap 'rm -f -- "$tmp_list"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    printf '%s\n' "$BACKUP_LIST_HEADER" > "$tmp_list" || { printf '%s\n' "$write_error" >&2; return 1; }
     declare -A EXISTING_TARGETS
 
     while IFS=';' read -r USER TARGET TYPE DB REMOTE ARCHIVE_FLAG EXCLUDE_LIST || [[ -n "$USER" ]]; do
@@ -1988,7 +2097,8 @@ updatelist() {
                 continue
             fi
             # Сохраняем собственные remote, archive и имя существующего объекта.
-            printf '%s;%s;%s;%s;%s;%s;%s\n' "$USER" "$TARGET" "$TYPE" "$DB" "$REMOTE" "$ARCHIVE_FLAG" "$EXCLUDE_LIST" >> "$tmp_list"
+            printf '%s;%s;%s;%s;%s;%s;%s\n' "$USER" "$TARGET" "$TYPE" "$DB" "$REMOTE" "$ARCHIVE_FLAG" "$EXCLUDE_LIST" \
+                >> "$tmp_list" || { printf '%s\n' "$write_error" >&2; return 1; }
             kept=$((kept + 1))
             continue
         fi
@@ -2018,14 +2128,23 @@ updatelist() {
             echo -e "Изменен тип: ${GREEN}${TARGET}${WHITE} (${USER}) ${YELLOW}${old_type}${WHITE} -> ${GREEN}${TYPE}${WHITE}"
         fi
 
-        if [ "$TYPE" = "site" ] || [ "$TYPE" = "db" ]; then
-            if [ -z "$DB" ]; then
-                if db_exists "$TARGET"; then
-                    DB="$TARGET"
-                fi
-            elif ! db_exists "$DB"; then
-                DB=""
+        if [[ "$TYPE" == site && -z "$DB" ]]; then
+            if detected_db="$(current_backup_site_database "$USER" "$TARGET")" && [[ -n "$detected_db" ]]; then
+                DB="$detected_db"
+                database_updates+=("$USER" "$TARGET" "$DB")
             fi
+        elif [ "$TYPE" = "site" ] || [ "$TYPE" = "db" ]; then
+            db_name="${DB:-$TARGET}"
+            db_status=0
+            db_exists "$db_name" || db_status=$?
+            case "$db_status" in
+                0) DB="$db_name" ;;
+                1) [[ "$TYPE" == site ]] || DB="" ;;
+                *)
+                    printf 'Не удалось проверить базу %b%s%b в MariaDB. Поле базы для %b%s%b (%s) сохранено.\n' \
+                        "$YELLOW" "$db_name" "$WHITE" "$YELLOW" "$TARGET" "$WHITE" "$USER" >&2
+                    ;;
+            esac
         else
             DB=""
         fi
@@ -2039,13 +2158,11 @@ updatelist() {
             ARCHIVE_FLAG="yes"
         fi
 
-        echo "${USER};${TARGET};${TYPE};${DB};${REMOTE};${ARCHIVE_FLAG};${EXCLUDE_LIST}" >> "$tmp_list"
+        printf '%s;%s;%s;%s;%s;%s;%s\n' "$USER" "$TARGET" "$TYPE" "$DB" "$REMOTE" "$ARCHIVE_FLAG" "$EXCLUDE_LIST" \
+            >> "$tmp_list" || { printf '%s\n' "$write_error" >&2; return 1; }
         EXISTING_TARGETS["${USER}|${TARGET}"]=1
         kept=$((kept + 1))
-    done < "$list_file" || {
-        rm -f -- "$tmp_list"
-        return 1
-    }
+    done < "$list_target" || return 1
 
     # directory содержит настраиваемый glob, например /var/www/*/www.
     shopt -s nullglob
@@ -2069,11 +2186,13 @@ updatelist() {
 
         TYPE="$(object_type_for_target "$r")"
         db=""
-        if [ "$TYPE" = "site" ] && db_exists "$r"; then
-            db="$r"
+        if [[ "$TYPE" == site ]] && detected_db="$(current_backup_site_database "$currentuser" "$r")" && [[ -n "$detected_db" ]]; then
+            db="$detected_db"
+            database_updates+=("$currentuser" "$r" "$db")
         fi
 
-        printf '%s;%s;%s;%s;%s;yes;\n' "$currentuser" "$r" "$TYPE" "$db" "$new_objects_remote" >> "$tmp_list"
+        printf '%s;%s;%s;%s;%s;yes;\n' "$currentuser" "$r" "$TYPE" "$db" "$new_objects_remote" \
+            >> "$tmp_list" || { printf '%s\n' "$write_error" >&2; return 1; }
         EXISTING_TARGETS["$key"]=1
         added=$((added + 1))
         if [ "$TYPE" = "site" ]; then
@@ -2085,21 +2204,25 @@ updatelist() {
     shopt -u nullglob
 
     if ! add_cron_backup_objects "$tmp_list" "$new_objects_remote"; then
-        rm -f -- "$tmp_list"
         echo -e "Не удалось ${LRED}обновить объекты CRON${WHITE}. Исходный список сохранён."
         return 1
     fi
     added=$((added + BACKUP_CRON_ADDED))
 
-    if ! { printf '%s\n' "$BACKUP_LIST_HEADER" && cat "$tmp_list"; } > "$list_file"; then
-        rm -f -- "$tmp_list"
-        printf 'Не удалось сохранить список %b%s%b.\n' "$LRED" "$list_file" "$WHITE"
+    if ! chown --reference="$list_target" "$tmp_list" || ! chmod --reference="$list_target" "$tmp_list" ||
+       ! mv -fT -- "$tmp_list" "$list_target"; then
+        printf 'Не удалось сохранить список %b%s%b.\n' "$LRED" "$list_file" "$WHITE" >&2
         return 1
     fi
-    rm -f -- "$tmp_list"
+    trap - EXIT
 
     echo
     echo "Обновление завершено."
+    for ((i = 0; i < ${#database_updates[@]}; i += 3)); do
+        printf 'Для сайта %b%s%b (%s) добавлена база %b%s%b.\n' \
+            "$GREEN" "${database_updates[i + 1]}" "$WHITE" "${database_updates[i]}" \
+            "$GREEN" "${database_updates[i + 2]}" "$WHITE"
+    done
     echo "Оставлено: $kept"
     echo "Удалено: $removed"
     echo "Добавлено: $added"
@@ -2109,7 +2232,7 @@ updatelist() {
         printf 'Подключение %b%s%b не применялось. Новых объектов нет.\n' "$YELLOW" "$new_objects_remote" "$WHITE"
     fi
     echo
-}
+)
 
 if [[ "$BACKUP_JOOMLA_MODE" == 1 ]]; then
     backup_joomla_site "$2" "$3" "$4"
@@ -4587,9 +4710,45 @@ new_site_backup_list_label() {
     printf '%s\n' "$label"
 }
 
+select_future_backup_database() {
+    local result_var="$1"
+    local db_name="$2" db_status read_status
+
+    while true; do
+        printf 'Введите имя будущей базы. Пустая строка отменяет добавление.\n%b' "$GREEN"
+        read_status=0
+        read -r -e -i "$db_name" db_name || read_status=$?
+        printf '%b' "$WHITE"
+        if ((read_status != 0)) || [[ -z "$db_name" ]]; then
+            return 1
+        fi
+        if ! valid_backup_database_name "$db_name"; then
+            printf 'Имя базы %b%s%b некорректно. Проверьте символы и длину имени.\n' "$YELLOW" "$db_name" "$WHITE"
+            continue
+        fi
+
+        db_status=0
+        rish_database_exists "$db_name" || db_status=$?
+        case "$db_status" in
+            0)
+                printf 'База %b%s%b уже существует. Укажите имя будущей базы.\n' "$YELLOW" "$db_name" "$WHITE"
+                ;;
+            1)
+                printf -v "$result_var" '%s' "$db_name"
+                return 0
+                ;;
+            *)
+                printf 'Не удалось проверить базу %b%s%b в MariaDB.\n' "$YELLOW" "$db_name" "$WHITE"
+                vertical_menu "current" 2 0 5 "Готово"
+                return 1
+                ;;
+        esac
+    done
+}
+
 offer_new_site_backup() {
     local list_file list_name first_list_name="" list_choice terminal_size terminal_columns label_width
-    local site_record site_user site_name db selected_remote
+    local site_record site_user site_name db selected_remote future_db="" choice
     local -a backup_lists list_paths=() list_menu=()
 
     terminal_size="$(stty size 2>/dev/null)" || terminal_size=""
@@ -4631,14 +4790,23 @@ offer_new_site_backup() {
                 "$GREEN" "$selected_remote" "$server" "$site_user" "$WHITE"
             if [[ -n "$db" ]]; then
                 printf 'В бэкап войдут файлы и база %b%s%b.\n' "$GREEN" "$db" "$WHITE"
+                vertical_menu "current" 2 0 5 "default=0" "Отмена" "Добавить в список"
+                [[ "$?" == 1 ]] || return 0
             else
-                printf 'В бэкап войдут только файлы. Базу, созданную позже, нужно добавить в запись сайта.\n'
+                printf 'У сайта пока нет базы. Если указать её имя, дамп войдёт в копию после создания базы.\n'
+                vertical_menu "current" 2 0 5 "default=1" "Отмена" "Добавить с будущей базой" "Добавить без базы"
+                choice=$?
+                case "$choice" in
+                    1) select_future_backup_database future_db "$site_name" || return 0 ;;
+                    2) ;;
+                    *) return 0 ;;
+                esac
             fi
-            vertical_menu "current" 2 0 5 "default=0" "Отмена" "Добавить в список"
-            [[ "$?" == 1 ]] || return 0
-            if ! add_current_backup_site "$list_file" "$selected_remote" "$db"; then
+            if ! add_current_backup_site "$list_file" "$selected_remote" "$db" "$future_db"; then
                 printf 'Не удалось добавить сайт в список %b%s%b (%b%s%b).\n' \
                     "$YELLOW" "$list_file" "$WHITE" "$YELLOW" "$selected_remote" "$WHITE"
+            elif [[ -z "$db" && -z "$future_db" ]]; then
+                printf 'Чтобы включить базу, созданную позже, выберите «Обновить файл-список всех архивируемых объектов».\n'
             fi
         fi
     fi
