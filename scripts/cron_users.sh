@@ -9,9 +9,96 @@ WHITE='\033[0m'
 YELLOW='\033[0;33m'
 ROOT_COLOR='\033[1;36m'
 
+function cron_users_edit() {
+  local user="$1"
+  local editor="${VISUAL:-${EDITOR:-/usr/bin/vi}}"
+  local restore_visual='unset VISUAL;'
+
+  if [[ -v VISUAL ]]; then
+    printf -v restore_visual 'export VISUAL=%q;' "$VISUAL"
+  fi
+
+  # Сообщения Cronie идут в один поток. Редактор открывается на исходном терминале.
+  # Для повторного вывода сохраняем только конец диагностики.
+  VISUAL="exec 1>&3 2>&4 3>&- 4>&-; $restore_visual $editor" \
+    crontab -e -u "$user" 2>&1 |
+    tee -a /dev/fd/3 4>&- |
+    tail -c 16384
+  return "${PIPESTATUS[0]}"
+}
+
+function cron_users_show_edit_error() {
+  local user="$1" edit_output="$2" edit_status="$3"
+  local line draft_path="" missing_newline=0 install_failed=0
+  local retry_prompt='Do you want to retry the same edit? (Y/N) '
+  local name_color="$YELLOW"
+  local -a diagnostics=()
+
+  while IFS= read -r line; do
+    # Cronie печатает вопрос без перевода строки перед следующим сообщением.
+    line=${line#"$retry_prompt"}
+    case "$line" in
+      'crontab: installing new crontab'|'crontab: no changes made to crontab')
+        # После ответа Y Cronie может сохранить файл с новой попытки.
+        draft_path=""
+        missing_newline=0
+        install_failed=0
+        diagnostics=()
+        ;;
+      'crontab: edits left in '*)
+        draft_path=${line#'crontab: edits left in '}
+        ;;
+      *': premature EOF')
+        missing_newline=1
+        diagnostics+=("$line")
+        ;;
+      'crontab: illegal crontab'|'cannot read new crontab:'*|'swapping uids:'*)
+        install_failed=1
+        diagnostics+=("$line")
+        ;;
+      ''|'no crontab for '*'- using an empty one'|'Enter Y or N'|\
+      'Backup of '*"'s previous crontab saved to "*)
+        ;;
+      *)
+        diagnostics+=("$line")
+        ;;
+    esac
+  done <<< "$edit_output"
+
+  if ((edit_status == 0 && ${#diagnostics[@]} == 0)) && [[ -z "$draft_path" ]]; then
+    return 1
+  fi
+
+  if [[ "$user" == "root" ]]; then
+    name_color="$ROOT_COLOR"
+  fi
+  if ((edit_status != 0 || install_failed)) || [[ -n "$draft_path" ]]; then
+    printf '\nИзменения CRON для %b%s%b %bне сохранены%b\n' \
+      "$name_color" "$user" "$WHITE" "$RED" "$WHITE"
+  else
+    printf '\nДиагностика CRON для %b%s%b\n' "$name_color" "$user" "$WHITE"
+  fi
+
+  if ((missing_newline)) && [[ -n "$draft_path" ]]; then
+    echo 'В конце последней строки отсутствует перевод строки.'
+  elif ((${#diagnostics[@]})); then
+    printf '  %s\n' "${diagnostics[@]}"
+  elif ((edit_status != 0)); then
+    printf 'Код завершения crontab %s\n' "$edit_status"
+  fi
+
+  if [[ -n "$draft_path" ]]; then
+    printf 'Черновик %b%s%b\n' "$YELLOW" "$draft_path" "$WHITE"
+  fi
+  echo
+}
+
 function cron_users() {
   local context_directory="${1:-$PWD}"
   context_directory="${context_directory%/}/"
+  local target_user=""
+  local edit_output=""
+  local edit_status=0
 
   while true; do
     clear
@@ -111,8 +198,21 @@ function cron_users() {
       echo
     fi
 
+    local menu_height=0
+    if [[ -n "$edit_output" ]] || ((edit_status != 0)); then
+      if cron_users_show_edit_error "$target_user" "$edit_output" "$edit_status"; then
+        size=$(stty size 2>/dev/null)
+        local rows="${size%% *}"
+        # Оставляем место над прокручиваемым меню для сообщения.
+        menu_height=$((rows / 3))
+        ((menu_height > 0)) || menu_height=1
+      fi
+      edit_output=""
+      edit_status=0
+    fi
+
     echo -e "${WHITE}Выберите действие:${WHITE}"
-    vertical_menu "current" 2 0 5 "default=$default_index" "${menu_items[@]}"
+    vertical_menu "current" 2 "$menu_height" 5 "default=$default_index" "${menu_items[@]}"
     local choice=$?
     if ((choice == 255)) || ((choice == 0)); then
       break
@@ -122,7 +222,7 @@ function cron_users() {
     fi
 
     local idx=$((choice - 2))
-    local target_user="${menu_users[$idx]}"
+    target_user="${menu_users[$idx]}"
     if [ -n "$target_user" ]; then
       clear
       echo -e "${WHITE}Сейчас откроется редактор crontab для пользователя ${YELLOW}${target_user}${WHITE}."
@@ -154,7 +254,13 @@ function cron_users() {
       local edit_choice=$?
       if ((edit_choice == 0)); then
         clear
-        crontab -e -u "$target_user"
+        printf 'Если Cronie предложит повторить редактирование, введите %bY%b и нажмите Enter.\n' \
+          "$YELLOW" "$WHITE"
+        printf '%s\n' 'Откроется тот же черновик.'
+        printf '%s\n\n' 'При ошибке premature EOF нажмите Enter в конце последней строки задания.'
+        {
+          edit_output="$(cron_users_edit "$target_user")" || edit_status=$?
+        } 3>&1 4>&2
       fi
     fi
   done
