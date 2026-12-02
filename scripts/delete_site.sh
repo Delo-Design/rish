@@ -17,6 +17,11 @@ fail() {
 source /root/rish/scripts/mariadb_grants.sh ||
   fail "Не удалось подключить ${YELLOW}/root/rish/scripts/mariadb_grants.sh${WHITE}. Удаление сайта прервано."
 
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=./backup_source.sh
+source /root/rish/scripts/backup_source.sh ||
+  fail "Не удалось подключить ${YELLOW}/root/rish/scripts/backup_source.sh${WHITE}. Удаление сайта прервано."
+
 site_display_name() {
   local name="$1"
   local decoded_name
@@ -65,40 +70,69 @@ find_other_vhost_certificate_reference() {
 }
 
 remove_site_from_backup_list() {
-  local list_file="/root/rish/backup_list_all"
+  local list_file="$1"
   local list_dir list_name temp_file removed_count
 
   [[ -e "$list_file" || -L "$list_file" ]] || return 0
-  if [[ ! -f "$list_file" || -L "$list_file" ]]; then
+  if [[ ! -f "$list_file" || ! -r "$list_file" || -L "$list_file" ]]; then
     return 1
   fi
 
-  removed_count="$(awk -F';' -v user="$user_name" -v site="$site_name" '
-    $1 == user && $2 == site { count++ }
+  removed_count="$(awk -F';' -v user="${user_name//\\/\\\\}" -v site="$site_name" '
+    ($1 "") == (user "") && ($2 "") == (site "") { count++ }
     END { print count + 0 }
-  ' "$list_file")" || return 1
+  ' < "$list_file")" || return 1
   [[ "$removed_count" =~ ^[0-9]+$ ]] || return 1
   ((removed_count > 0)) || return 0
 
-  list_dir="$(dirname "$list_file")"
-  list_name="$(basename "$list_file")"
-  temp_file="$(mktemp "${list_dir}/.${list_name}.rish-tmp.XXXXXX")" || return 1
-  if ! awk -F';' -v user="$user_name" -v site="$site_name" '
-    $1 != user || $2 != site { print }
-  ' "$list_file" > "$temp_file"; then
+  list_dir="$(dirname -- "$list_file")"
+  list_name="${list_file##*/}"
+  temp_file="$(mktemp -- "${list_dir}/.${list_name}.rish-tmp.XXXXXX")" || return 1
+  if ! awk -F';' -v user="${user_name//\\/\\\\}" -v site="$site_name" '
+    ($1 "") != (user "") || ($2 "") != (site "") { print }
+  ' < "$list_file" > "$temp_file"; then
     rm -f -- "$temp_file"
     return 1
   fi
   if ! chmod --reference="$list_file" "$temp_file" ||
     ! chown --reference="$list_file" "$temp_file" ||
-    ! mv -f -- "$temp_file" "$list_file"; then
+    ! mv -fT -- "$temp_file" "$list_file"; then
     rm -f -- "$temp_file"
     return 1
   fi
 
-  echo -e "Сайт ${GREEN}${site_label}${WHITE} удалён из списка резервного копирования."
+  printf 'Сайт %b%s%b удалён из списка %b%s%b.\n' \
+    "$GREEN" "$site_label" "$WHITE" "$YELLOW" "$list_file" "$WHITE"
   return 0
 }
+
+remove_site_from_backup_lists() (
+  local SCRIPT_DIR="/root/rish"
+  local config_file="$SCRIPT_DIR/rish_config.sh" backupall2="" list_file status=0
+  local -a backup_lists
+
+  # Конфигурация создаётся на сервере.
+  # shellcheck source=/dev/null
+  if [[ -f "$config_file" ]] && ! source "$config_file"; then
+    printf 'Не удалось прочитать настройки бэкапов из %b%s%b.\n' "$YELLOW" "$config_file" "$WHITE"
+    backupall2=""
+    status=1
+  fi
+  backupall2="${backupall2:-$SCRIPT_DIR/backup_list_all}"
+  collect_backup_lists "$SCRIPT_DIR" "$backupall2" backup_lists
+  if [[ ( -e "$backupall2" || -L "$backupall2" ) && ( ! -f "$backupall2" || ! -r "$backupall2" ) ]]; then
+    backup_lists=("$backupall2" "${backup_lists[@]}")
+  fi
+
+  for list_file in "${backup_lists[@]}"; do
+    if ! remove_site_from_backup_list "$list_file"; then
+      printf 'Не удалось удалить сайт %b%s%b из списка %b%s%b.\n' \
+        "$LRED" "$site_label" "$WHITE" "$YELLOW" "$list_file" "$WHITE"
+      status=1
+    fi
+  done
+  return "$status"
+)
 
 directory="$1"
 site_name="$2"
@@ -223,9 +257,7 @@ else
 fi
 trap - EXIT
 
-if ! remove_site_from_backup_list; then
-  echo -e "Не удалось удалить сайт ${LRED}${site_label}${WHITE} из списка резервного копирования."
-  echo -e "Проверьте файл ${YELLOW}/root/rish/backup_list_all${WHITE}."
+if ! remove_site_from_backup_lists; then
   delete_site_status=1
 fi
 

@@ -41,3 +41,17 @@ backup_source_tar_transform() {
     # Преобразуем имена записей и жёстких ссылок, сохраняя текст симлинков.
     printf 'flags=rh;s|^\\./|%s/|;s|^\\.$|%s/|' "$name" "$name"
 }
+
+collect_backup_lists() {
+    local directory="$1" main_list="$2" list_file
+    local -n lists_ref="$3"
+    lists_ref=()
+    if [[ -f "$main_list" && -r "$main_list" ]]; then
+        lists_ref+=("$main_list")
+    fi
+    for list_file in "$directory"/backup_list*; do
+        [[ -f "$list_file" && -r "$list_file" && ! -L "$list_file" ]] || continue
+        [[ "$list_file" -ef "$main_list" ]] && continue
+        lists_ref+=("$list_file")
+    done
+}

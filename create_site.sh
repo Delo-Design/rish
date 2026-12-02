@@ -473,7 +473,10 @@ function create_site() {
       fi
     fi
 
-    create_site_core "$site_name" "$path" "$selected_php" "$DocumentRoot" "$php_mode" "$restart_php_fpm" "ask" 1
+    create_site_core "$site_name" "$path" "$selected_php" "$DocumentRoot" "$php_mode" "$restart_php_fpm" "ask" 1 || return $?
+    if [[ -n "${3:-}" ]]; then
+      printf -v "$3" '%s' "$site_name"
+    fi
 
   elif ((ret == 2)); then
     echo -e "Используется существующий сайт ${GREEN}${site_name}${WHITE}."
@@ -486,6 +489,10 @@ function create_site() {
 }
 # Если идет прямой вызов - выполняем функцию. Если идет подключение через source - то ничего не делаем
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    create_site "$1" "$2"
-    vertical_menu "current" 2 0 5 "Нажмите Enter"
+    created_site_name=""
+    create_site "$1" "$2" created_site_name
+    if [[ -z "$created_site_name" ]] ||
+       ! bash /root/rish/backup2.sh --new-site "$created_site_name" "$2"; then
+      vertical_menu "current" 2 0 5 "Нажмите Enter"
+    fi
 fi
