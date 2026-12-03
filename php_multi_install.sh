@@ -151,13 +151,73 @@ php_verify_installed_versions() {
   return 0
 }
 
+php_install_packages() (
+  local refresh_on_error=0
+  local dnf_errors dnf_status
+  local -a dnf_options=(-y --errorlevel=3 --color=never)
+
+  if [[ "${1:-}" == "--optional" ]]; then
+    refresh_on_error=1
+    shift
+  fi
+
+  dnf_errors="$(mktemp)" || return 1
+  trap 'rm -f -- "$dnf_errors"' EXIT
+
+  while true; do
+    # Копируем только stderr. DNF продолжает выводить ход установки в терминал.
+    {
+      sudo env LC_ALL=C LANGUAGE=C dnf "${dnf_options[@]}" install "$@" 2>&1 1>&3 3>&- | tee "$dnf_errors" >&2
+      dnf_status=${PIPESTATUS[0]}
+    } 3>&1
+    ((dnf_status != 0)) || return 0
+
+    if awk '
+      /^Errors during downloading metadata for repository / {
+        in_epel = $0 == "Errors during downloading metadata for repository \047epel\047:"
+        if (in_epel) not_found = 0
+      }
+      in_epel && /Status code: 404([[:space:]]|$)/ { not_found = 1 }
+      /^Error:/ {
+        fatal = $0 ~ /^Error: Failed to download metadata for repo \047epel\047:/ && not_found
+        in_epel = 0
+      }
+      /^Ignoring repositories:/ {
+        for (i = 3; i <= NF; i++) {
+          if ($i ~ /^epel,?$/) skipped = 1
+        }
+      }
+      END { exit !(fatal && !skipped) }
+    ' "$dnf_errors"; then
+      printf '\n%s\n' \
+        'Основной репозиторий EPEL вернул HTTP 404.' \
+        'Проверьте источник в секции [epel]. Для перехода на зеркала Fedora уберите активные baseurl и mirrorlist и укажите metalink.' \
+        '  metalink=https://mirrors.fedoraproject.org/metalink?repo=epel-$releasever_major&arch=$basearch' \
+        'На AlmaLinux 10 Fedora может предложить ветку EPEL новее установленной ОС. Её пакеты могут потребовать обновления системных зависимостей.' \
+        'Если нужно обновить AlmaLinux, запланируйте окно обслуживания. Состав обновления можно просмотреть командой' \
+        '  sudo dnf --refresh --assumeno --setopt=epel.skip_if_unavailable=True upgrade' \
+        'После восстановления EPEL повторите установку PHP.' >&2
+      return 1
+    fi
+
+    ((refresh_on_error)) || return 1
+    echo "Обновляем метаданные репозиториев и пробуем установить расширение снова."
+    dnf_options+=(--refresh)
+    refresh_on_error=0
+  done
+)
+
 php_install_optional_extension() {
   local package="$1"
   local choice
 
   # 0: установлено, 2: пользователь пропустил, 1: остановка установки.
   while true; do
-    if Install --optional "$package"; then
+    if rpm -q "$package" >/dev/null 2>&1; then
+      echo -e "${GREEN}${package}${WHITE} уже установлен."
+      return 0
+    fi
+    if php_install_packages --optional "$package"; then
       return 0
     fi
 
@@ -276,12 +336,10 @@ function php_multi_install() {
     available_versions=()
     versions_arr=()
     installed_versions=()
-    #mapfile -t available_versions < <(dnf repository-packages remi-safe list | grep php | grep -oP 'php[0-9]{2}' | sort -r | uniq)
-
     # 1. Получаем список версий и статус
-    if ! repository_packages="$(dnf repository-packages remi-safe list)"; then
+    if ! repository_packages="$(dnf --repo=remi-safe repository-packages remi-safe list)"; then
       echo "Не удалось получить список доступных версий PHP. Установка остановлена."
-      exit 1
+      return 1
     fi
     while read pkg ver; do
         phpver=$(echo "$pkg" | grep -oE 'php[0-9]{2}')
@@ -420,7 +478,7 @@ function php_multi_install() {
     fi
 
     echo "Установка выбранной версии PHP ($selected_version) и дополнительных расширений..."
-    if ! sudo dnf install -y "$selected_version" \
+    if ! php_install_packages "$selected_version" \
     "${selected_version}-php-fpm" \
     "${selected_version}-php-opcache" \
     "${selected_version}-php-cli" \
@@ -434,7 +492,7 @@ function php_multi_install() {
     "${selected_version}-php-json" \
     "${selected_version}-php-gmp"; then
       echo -e "Не удалось установить пакеты ${RED}${selected_version}${WHITE}. Установка остановлена."
-      exit 1
+      return 1
     fi
     php_check_cli "$selected_version" || exit 1
 
