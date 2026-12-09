@@ -191,8 +191,7 @@ php_install_packages() (
     ' "$dnf_errors"; then
       printf '\n%s\n' \
         'Основной репозиторий EPEL вернул HTTP 404.' \
-        'Проверьте источник в секции [epel]. Для перехода на зеркала Fedora уберите активные baseurl и mirrorlist и укажите metalink.' \
-        '  metalink=https://mirrors.fedoraproject.org/metalink?repo=epel-$releasever_major&arch=$basearch' \
+        'Проверьте источник в секции [epel]. Чтобы перейти на зеркала Fedora, восстановите штатный metalink из пакета epel-release и закомментируйте активные baseurl и mirrorlist в этой секции.' \
         'На AlmaLinux 10 Fedora может предложить ветку EPEL новее установленной ОС. Её пакеты могут потребовать обновления системных зависимостей.' \
         'Если нужно обновить AlmaLinux, запланируйте окно обслуживания. Состав обновления можно просмотреть командой' \
         '  sudo dnf --refresh --assumeno --setopt=epel.skip_if_unavailable=True upgrade' \

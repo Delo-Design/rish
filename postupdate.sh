@@ -304,6 +304,10 @@ rollback_php_fpm_hardening_update() {
   fi
 }
 
+if ! rish_recover_hoztnode_epel /etc/yum.repos.d "${RISH_HOME:-/root/rish}/backups/repositories"; then
+  echo "Восстановление EPEL Hoztnode будет повторено при следующем обновлении RISH."
+fi
+
 STEP=925
 if ! check_step "$STEP"; then
   if ! rish_ensure_system_logrotate; then

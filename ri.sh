@@ -694,19 +694,6 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     mark_step_completed "$STEP" || exit 1
   fi
 
-  STEP=950
-  if ! check_step "$STEP"; then
-    if ! rish_ensure_epel_minor_compatibility; then
-      Up
-      echo -e "Проверка ветки ${RED}EPEL${WHITE} для установленной версии операционной системы завершилась ошибкой."
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-      Down
-      RemoveRim
-      exit 1
-    fi
-    mark_step_completed "$STEP"
-  fi
-
   STEP=975
   if ! check_step "$STEP"; then
     if rish_configure_openh264_mirror; then

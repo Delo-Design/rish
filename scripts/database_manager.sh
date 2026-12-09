@@ -30,6 +30,8 @@ DATABASE_CACHE_NAMES=()
 DATABASE_CACHE_GRANTEES=()
 DATABASE_CACHE_LABELS=()
 DATABASE_MENU_DEFAULT_INDEX=0
+# Borders and padding added to the content width by vertical_menu.
+DATABASE_MENU_FRAME_WIDTH=7
 DATABASE_PASSWORD_CHARACTERS='A-Za-z0-9!@%_+=:,./?~-'
 
 wait_for_enter() {
@@ -79,7 +81,7 @@ is_system_database() {
 get_database_grantees() {
   local db_name="$1"
   local db_name_sql grant_name_sql
-  local grantee
+  local grantee host
   local i
   local grantees=()
 
@@ -89,7 +91,14 @@ get_database_grantees() {
   while IFS= read -r grantee; do
     [[ -n "$grantee" ]] || continue
     grantee="${grantee#\'}"
-    grantee="${grantee%%\'@*}"
+    if [[ "$grantee" == *\'@\'*\' ]]; then
+      host="${grantee##*\'@\'}"
+      host="${host%\'}"
+      grantee="${grantee%\'@\'*}"
+      if [[ -n "$host" && "${host,,}" != localhost ]]; then
+        grantee+="@$host"
+      fi
+    fi
     grantees+=("$grantee")
   done < <(
     mariadb -N -B --binary-mode --skip-reconnect -e "
@@ -503,14 +512,35 @@ create_database_and_grant() {
   echo -e "База данных ${GREEN}${db_name}${WHITE} создана, права выданы пользователю ${GREEN}${user_name}${WHITE}."
 }
 
+get_database_menu_columns() {
+  local terminal_size columns
+
+  terminal_size="$(stty size 2>/dev/null || true)"
+  columns="${terminal_size##* }"
+  if [[ ! "$columns" =~ ^[0-9]+$ ]] || ((columns == 0)); then
+    columns=80
+  fi
+  printf '%d\n' "$columns"
+}
+
 select_database() {
-  local choice
+  local choice columns left_x=2 max_label_width i
+  local -a labels
 
   if [[ "$DATABASE_CACHE_LOADED" -eq 0 ]]; then
     load_database_cache
   fi
 
-  vertical_menu "current_noclear" 2 20 5 "default=${DATABASE_MENU_DEFAULT_INDEX}" "Создать базу данных" "${DATABASE_CACHE_LABELS[@]}" "Выйти"
+  columns="$(get_database_menu_columns)"
+  max_label_width=$((columns - left_x - DATABASE_MENU_FRAME_WIDTH + 1))
+  ((max_label_width >= 1)) || max_label_width=1
+  labels=("Создать базу данных" "${DATABASE_CACHE_LABELS[@]}" "Выйти")
+  for i in "${!labels[@]}"; do
+    if ((${#labels[$i]} > max_label_width)); then
+      labels[$i]="${labels[$i]:0:$((max_label_width - 1))}…"
+    fi
+  done
+  vertical_menu "current_noclear" "$left_x" 20 5 "default=${DATABASE_MENU_DEFAULT_INDEX}" "${labels[@]}"
   choice=$?
   LAST_DATABASE_MENU_Y="$VERTICAL_MENU_LAST_Y"
   LAST_DATABASE_MENU_ACTION_X="$(vertical_menu_next_x 2)"
@@ -901,15 +931,33 @@ database_actions_menu() {
   local db_name="$1"
   local size_label
   local choice
-  local action_menu_y
+  local action_menu_x action_menu_y columns label
+  local content_width=5
+  local -a labels
 
   size_label="$(get_database_size_label "$db_name")"
+  labels=(
+    "Инфо о базе: ${size_label}" "Сменить пароль пользователя MariaDB"
+    "Добавить пользователя" "Удалить пользователя" "Удалить базу данных" "Назад"
+  )
+  for label in "${labels[@]}"; do
+    if ((${#label} > content_width)); then
+      content_width=${#label}
+    fi
+  done
   while true; do
-    action_menu_y=$((LAST_DATABASE_SELECTED_ROW - 1))
-    draw_database_action_connector
-    vertical_menu "$action_menu_y" "$LAST_DATABASE_MENU_ACTION_X" 0 5 \
-      "Инфо о базе: ${size_label}" "Сменить пароль пользователя MariaDB" \
-      "Добавить пользователя" "Удалить пользователя" "Удалить базу данных" "Назад"
+    columns="$(get_database_menu_columns)"
+    action_menu_x="$LAST_DATABASE_MENU_ACTION_X"
+    if ((action_menu_x + content_width + DATABASE_MENU_FRAME_WIDTH - 1 <= columns)); then
+      action_menu_y=$((LAST_DATABASE_SELECTED_ROW - 1))
+      draw_database_action_connector
+    else
+      clear
+      printf 'База данных: %b%s%b\n\n' "$GREEN" "$db_name" "$WHITE"
+      action_menu_y=current
+      action_menu_x=2
+    fi
+    vertical_menu "$action_menu_y" "$action_menu_x" 0 5 "${labels[@]}"
     choice=$?
 
     case "$choice" in
