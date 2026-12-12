@@ -653,8 +653,7 @@ restore_source_protect() {
     [[ -n "$item" ]] || continue
     canonical="$(realpath -m -- "$item")" || return 1
     if [[ "$canonical" == "$target_real" || "$canonical" == "$target_real/"* ]]; then
-      echo -e "Источник восстановления ${YELLOW}${canonical}${WHITE} находится внутри папки назначения."
-      echo "Переместите источник за пределы папки сайта."
+      printf -- "${MSG[archive.source_inside]}\n" "$YELLOW$canonical$WHITE" >&2
       return 1
     fi
   done
@@ -673,7 +672,7 @@ function validate_database_archive() {
     IFS= read -r -N 1 first_byte || exit 1
     cat >/dev/null
   )); then
-    echo -e "Не удалось проверить дамп ${YELLOW}$(basename "$file")${WHITE}: источник недоступен, пуст, повреждён или ключ не подходит."
+    printf -- "${MSG[archive.invalid_dump]}\n" "$YELLOW${file##*/}$WHITE" >&2
     return 1
   fi
 }
@@ -684,9 +683,12 @@ function inspect_tar_archive_layout() {
   # shellcheck disable=SC2034
   local -A inspect_restore_source=(['kind']=file ['tar']="$archive_path" ['identity']="$decrypt_identity")
   local -n inspect_source_ref="$context"
-  tar_list_file="$(mktemp)" || return 1
+  tar_list_file="$(mktemp)" || {
+    printf '%s\n' "${MSG[common.temp_file_failed]}" >&2
+    return 1
+  }
   if ! restore_source_tar "$context" -tf > "$tar_list_file"; then
-    echo -e "Архив ${YELLOW}$(basename "$archive_path")${WHITE} недоступен, повреждён или ключ не подходит."
+    printf -- "${MSG[archive.invalid_tar]}\n" "$YELLOW${archive_path##*/}$WHITE" >&2
     rm -f -- "$tar_list_file"
     return 1
   fi
@@ -694,7 +696,7 @@ function inspect_tar_archive_layout() {
     while IFS= read -r entry; do
       if [[ -z "$entry" || "$entry" == /* || "$entry" == -* || "$entry" == *\\* ||
             "/$entry/" == */../* || "/$entry/" == */./* ]]; then
-        echo "Архив содержит неподдерживаемые пути. Восстановление прервано."
+        printf '%s\n' "${MSG[archive.unsupported_paths]}" >&2
         rm -f -- "$tar_list_file"
         return 1
       fi
@@ -973,19 +975,19 @@ restore_cron() (
 restore_site_check_target() {
   local target="$1" parent user name canonical_parent
   [[ "$target" =~ ^/var/www/([a-z_][a-z0-9_-]*)/www/([^/]+)$ ]] || {
-    echo -e "Укажите папку вида ${YELLOW}/var/www/<пользователь>/www/<имя-сайта>${WHITE}." >&2
+    printf -- "${MSG[archive.site_target]}\n" "${YELLOW}/var/www/USER/www/SITE$WHITE" >&2
     return 1
   }
   user="${BASH_REMATCH[1]}"
   name="${BASH_REMATCH[2]}"
   validate_site_name "$name" && id -u "$user" >/dev/null 2>&1 || {
-    echo "Некорректное имя сайта или пользователь сервера не существует." >&2
+    printf '%s\n' "${MSG[archive.invalid_target]}" >&2
     return 1
   }
   parent="${target%/*}"
   canonical_parent="$(realpath -e -- "$parent")" || return 1
   if [[ "$canonical_parent" != "$parent" || -L "$target" || ( -e "$target" && ! -d "$target" ) ]]; then
-    echo "Для восстановления нужна обычная папка сайта без симлинков в пути назначения." >&2
+    printf '%s\n' "${MSG[archive.no_links]}" >&2
     return 1
   fi
 }
@@ -1003,23 +1005,23 @@ restore_folder_plan() {
     first_entry="$(find -H "$target" -mindepth 1 -maxdepth 1 -printf x -quit)" || return 1
     plan_ref['action']=empty
     if [[ -n "$first_entry" ]]; then
-      echo -e "Папка ${YELLOW}${target}${WHITE} не пуста (учитываются скрытые файлы)."
+      printf -- "${MSG[common.folder_not_empty]}\n" "$YELLOW$target$WHITE"
       vertical_menu current 2 0 60 default=2 \
-        "Очистить папку и восстановить" "Восстановить поверх существующих файлов" "Отмена"
+        "${MSG[archive.clean]}" "${MSG[archive.overlay]}" "${MSG[common.cancel]}"
       case "$?" in
         0) plan_ref['action']=clean ;;
         1) plan_ref['action']=overlay ;;
-        *) return 1 ;;
+        *) printf '%s\n' "${MSG[common.action_cancelled]}"; return 1 ;;
       esac
     else
-      echo -e "Папка ${GREEN}${target}${WHITE} пуста."
+      printf -- "${MSG[common.folder_empty]}\n" "$GREEN$target$WHITE"
     fi
   elif [[ -e "$target" || -L "$target" ]]; then
-    echo "Путь назначения занят файлом или недоступной ссылкой."
+    printf -- "${MSG[archive.destination_busy]}\n" "$RED$target$WHITE" >&2
     return 1
   elif [[ "$ask_create" -eq 1 ]]; then
-    echo -e "Папка ${YELLOW}${target}${WHITE} отсутствует."
-    vertical_menu current 2 0 60 default=1 "Создать папку при восстановлении" "Отмена"
+    printf -- "${MSG[common.folder_missing]}\n" "$YELLOW$target$WHITE"
+    vertical_menu current 2 0 60 default=1 "${MSG[archive.create_folder]}" "${MSG[common.cancel]}"
     [[ "$?" -eq 0 ]] || return 1
   fi
 }
@@ -1030,16 +1032,16 @@ restore_folder_check_plan() {
   target="${check_plan_ref['target']}"
   if [[ -n "${check_plan_ref['inode']}" ]]; then
     [[ "$(stat -Lc '%d:%i' -- "$target")" == "${check_plan_ref['inode']}" ]] || {
-      echo "Папка назначения изменилась. Повторите восстановление."
+      printf '%s\n' "${MSG[archive.destination_changed]}" >&2
       return 1
     }
   elif [[ -e "$target" || -L "$target" ]]; then
-    echo "Папка назначения появилась после проверки. Повторите восстановление."
+    printf '%s\n' "${MSG[archive.destination_changed]}" >&2
     return 1
   fi
   if [[ "${check_plan_ref['action']}" == empty ]]; then
     first_entry="$(find -H "$target" -mindepth 1 -maxdepth 1 -printf x -quit)" || return 1
-    [[ -z "$first_entry" ]] || { echo "Папка больше не пуста. Повторите восстановление."; return 1; }
+    [[ -z "$first_entry" ]] || { printf '%s\n' "${MSG[archive.destination_changed]}" >&2; return 1; }
   fi
 }
 
@@ -1055,12 +1057,21 @@ function restore_folder() {
   local -a extract_args=()
 
   if [[ "$mode" != auto ]]; then
-    echo -ne "${WHITE}Введите имя папки для восстановления: ${YELLOW}"
-    IFS= read -r -e -i "$site_guess" folder_name || return 1
-    echo -ne "${WHITE}"
-    [[ -n "$folder_name" ]] || return 1
+    printf '%s\n%s' "${MSG[archive.folder_prompt]}" "$YELLOW"
+    IFS= read -r -e -i "$site_guess" folder_name || folder_name=""
+    printf '%s' "$WHITE"
+    [[ -n "$folder_name" ]] || { printf '%s\n' "${MSG[common.action_cancelled]}"; return 1; }
+    # Прямой запуск из другой папки должен давать тот же результат, что и F2.
+    if [[ "$folder_name" != /* ]]; then
+      folder_name="$(dirname -- "$archive_path")/$folder_name"
+    fi
   fi
-  if [[ "$archive_prevalidated" -ne 1 ]]; then
+  if [[ "$mode" == zip ]]; then
+    if ! unzip -tqq "$archive_path"; then
+      printf -- "${MSG[archive.invalid_zip]}\n" "$RED${archive_path##*/}$WHITE" >&2
+      return 1
+    fi
+  elif [[ "$archive_prevalidated" -ne 1 ]]; then
     inspect_tar_archive_layout "$archive_path" "$decrypt_identity" "$context" || return 1
   fi
   if [[ -z "${7:-}" ]]; then
@@ -1072,37 +1083,52 @@ function restore_folder() {
   fi
   if [[ "${folder_plan_ref['action']}" == clean ]]; then
     restore_source_protect "$context" "$folder_name" || return 1
-    clean_directory_contents "$folder_name" || return 1
+    printf -- "${MSG[archive.clearing]}\n" "$YELLOW$folder_name$WHITE"
+    if ! clean_directory_contents "$folder_name"; then
+      printf -- "${MSG[common.clear_failed]}\n" "$RED$folder_name$WHITE" >&2
+      return 1
+    fi
   fi
-  # Права содержимого берутся из TAR. Для нового корня задаём 755 явно,
-  # независимо от umask защищённого временного окружения age/remote.
+  # Для нового корня задаём 755 независимо от umask окружения age/remote.
   if [[ ! -d "$folder_name" ]]; then
     # Режим 755 нужен только конечному корню восстановления.
     # shellcheck disable=SC2174
-    mkdir -p -m 755 -- "$folder_name" || return 1
+    mkdir -p -m 755 -- "$folder_name" || {
+      printf -- "${MSG[common.folder_create_failed]}\n" "$RED$folder_name$WHITE" >&2
+      return 1
+    }
   fi
-  if [[ "${folder_source_ref['kind']}" == remote ]]; then
-    # backup2 сохраняет единственную папку сайта; имя назначения может отличаться.
-    extract_args=(--strip-components=1 -C "$folder_name" -- "${folder_source_ref['root']}")
-  elif [[ "$ARCHIVE_LAYOUT" == site_plus_sql && -n "$ARCHIVE_SINGLE_ROOT_DIR" ]]; then
-    extract_args=(--strip-components=1 -C "$folder_name" -- "$ARCHIVE_SINGLE_ROOT_DIR")
-  elif [[ "$ARCHIVE_LAYOUT" == single_dir ]]; then
-    extract_args=(--strip-components=1 -C "$folder_name")
+  printf -- "${MSG[archive.extracting]}\n" "$GREEN$folder_name$WHITE"
+  local extract_status=0
+  if [[ "$mode" == zip ]]; then
+    unzip -o -q "$archive_path" -d "$folder_name" || extract_status=$?
   else
-    extract_args=(-C "$folder_name")
+    if [[ "${folder_source_ref['kind']}" == remote ]]; then
+      # backup2 сохраняет единственную папку сайта; имя назначения может отличаться.
+      extract_args=(--strip-components=1 -C "$folder_name" -- "${folder_source_ref['root']}")
+    elif [[ "$ARCHIVE_LAYOUT" == site_plus_sql && -n "$ARCHIVE_SINGLE_ROOT_DIR" ]]; then
+      extract_args=(--strip-components=1 -C "$folder_name" -- "$ARCHIVE_SINGLE_ROOT_DIR")
+    elif [[ "$ARCHIVE_LAYOUT" == single_dir ]]; then
+      extract_args=(--strip-components=1 -C "$folder_name")
+    else
+      extract_args=(-C "$folder_name")
+    fi
+    restore_source_tar "$context" -xf "${extract_args[@]}" || extract_status=$?
   fi
-  echo -e "Распаковываем архив в ${GREEN}${folder_name}${WHITE}..."
-  if ! restore_source_tar "$context" -xf "${extract_args[@]}"; then
-    echo "Ошибка распаковки. Папка может содержать частично восстановленные файлы."
+  if ((extract_status)); then
+    printf -- "${MSG[archive.extract_failed]}\n" "$RED$folder_name$WHITE" >&2
     return 1
   fi
   abs_path="$(realpath -e -- "$folder_name")" || return 1
   if [[ "$abs_path" =~ ^/var/www/([^/]+)/www(/|$) ]]; then
     user_dir="${BASH_REMATCH[1]}"
-    chown -R "${user_dir}:${user_dir}" -- "$folder_name" || return 1
-    echo -e "Владелец восстановленных файлов: ${YELLOW}${user_dir}${WHITE}."
+    if ! chown -R "${user_dir}:${user_dir}" -- "$folder_name"; then
+      printf -- "${MSG[common.owner_failed]}\n" "$RED$user_dir$WHITE" "$RED$folder_name$WHITE" >&2
+      return 1
+    fi
+    printf -- "${MSG[archive.owner]}\n" "$YELLOW$user_dir$WHITE"
   fi
-  echo -e "Архив восстановлен в ${GREEN}${folder_name}${WHITE}."
+  printf -- "${MSG[archive.folder_restored]}\n" "$GREEN$folder_name$WHITE"
 }
 
 restore_site_find_config() {
@@ -1130,17 +1156,17 @@ restore_site_find_config() {
 restore_site_check_config() {
   local conf_file="$1" target="$2" document_root document_roots
   if ! document_roots="$(rish_read_vhost_document_roots "${target##*/}" --inherit "$conf_file")" || [[ -z "$document_roots" ]]; then
-    printf 'Не удалось определить DocumentRoot в %b%s%b.\n' "$YELLOW" "$conf_file" "$WHITE"
+    printf -- "${MSG[create_site.unknown_root]}\n" "$YELLOW$conf_file$WHITE"
     return 1
   fi
   while IFS= read -r document_root; do
     if [[ "$document_root" != /* ]]; then
-      printf 'Не удалось определить абсолютный путь DocumentRoot в %b%s%b.\n' "$YELLOW" "$conf_file" "$WHITE"
+      printf -- "${MSG[archive.root_absolute]}\n" "$YELLOW$conf_file$WHITE"
       return 1
     fi
     document_root="$(realpath -ms -- "$document_root")" || return 1
     if [[ "$document_root" != "$target" && "$document_root" != "$target/"* ]]; then
-      echo -e "DocumentRoot сайта указывает на другую папку: ${YELLOW}${document_root}${WHITE}."
+      printf -- "${MSG[archive.root_mismatch]}\n" "$YELLOW$document_root$WHITE"
       return 1
     fi
   done <<< "$document_roots"
@@ -1168,11 +1194,12 @@ restore_site_offer_document_root() (
 )
 
 restore_site_find_sql_file() {
-  local base="${1%.tar.gz}" decrypt_identity="$2" encrypted_sql_file="$3"
+  local base="${1%.tar.gz}" decrypt_identity="$2" selected_sql="$3"
 
-  if [[ -n "$decrypt_identity" ]]; then
-    [[ -f "$encrypted_sql_file" ]] || return 1
-    printf '%s\n' "$encrypted_sql_file"
+  # При запуске из меню SQL используем выбранный дамп, даже если рядом есть второй.
+  if [[ -n "$selected_sql" || -n "$decrypt_identity" ]]; then
+    [[ -f "$selected_sql" ]] || return 1
+    printf '%s\n' "$selected_sql"
   elif [[ -f "${base}.sql" ]]; then
     printf '%s\n' "${base}.sql"
   elif [[ -f "${base}.sql.gz" ]]; then
@@ -1183,7 +1210,7 @@ restore_site_find_sql_file() {
 }
 
 function restore_site() {
-  local file="$1" site_guess="$2" site_path="${3:-}" decrypt_identity="${4:-}" encrypted_sql_file="${5:-}"
+  local file="$1" site_guess="$2" site_path="${3:-}" decrypt_identity="${4:-}" selected_sql="${5:-}"
   local context="${6:-site_restore_source}" sql_file target_path target_user target_hint document_root document_roots choice ret
   local skip_create=0 has_database=0 conf_file="" sql_label
   # shellcheck disable=SC2034
@@ -1191,7 +1218,8 @@ function restore_site() {
   # shellcheck disable=SC2034
   local -A site_restore_plan=()
   local -n site_source_ref="$context"
-  [[ -n "$site_path" ]] || site_path="$(dirname "$file")"
+  rish_load_messages create_site || return 1
+  [[ -n "$site_path" ]] || site_path="$(dirname -- "$file")"
 
   if [[ "${site_source_ref['kind']}" == remote ]]; then
     target_hint="${site_source_ref['target_hint']:-}"
@@ -1216,19 +1244,19 @@ function restore_site() {
     fi
     target_path="$(realpath -ms -- "$target_hint")" || return 1
     if ! restore_site_check_target "$target_path"; then
-      echo "Откройте в Midnight Commander папку сайта или /var/www/<пользователь>/www и повторите восстановление."
+      printf -- "${MSG[archive.open_site]}\n" "${YELLOW}/var/www/USER/www$WHITE"
       return 1
     fi
     site_path="${target_path%/*}"
     site_guess="${target_path##*/}"
-    echo -e "Копия: ${GREEN}${file}${WHITE}."
+    printf -- "${MSG[common.backup_file]}\n" "$GREEN$file$WHITE"
   else
     if [[ "$file" != *.tar.gz && "$file" != *.tar.gz.age ]]; then
-      echo "Для восстановления сайта требуется архив tar.gz или tar.gz.age."
+      printf -- "${MSG[archive.site_format]}\n" tar.gz tar.gz.age
       return 1
     fi
     site_path="$(realpath -e -- "$site_path")" || return 1
-    if sql_file="$(restore_site_find_sql_file "$file" "$decrypt_identity" "$encrypted_sql_file")"; then
+    if sql_file="$(restore_site_find_sql_file "$file" "$decrypt_identity" "$selected_sql")"; then
       site_source_ref['sql']="$sql_file"
       site_source_ref['sql_identity']="$decrypt_identity"
     fi
@@ -1241,7 +1269,7 @@ function restore_site() {
     ARCHIVE_SQL_ENTRY=""
     site_source_ref['sql_member']=""
   else
-    echo -e "Проверяем архив ${GREEN}$(basename "$file")${WHITE}..."
+    printf -- "${MSG[archive.checking]}\n" "$GREEN${file##*/}$WHITE"
     inspect_tar_archive_layout "$file" "$decrypt_identity" "$context" || return 1
     if [[ -z "${site_source_ref['sql']:-}" && -n "$ARCHIVE_SQL_ENTRY" ]]; then
       site_source_ref['sql_member']="$ARCHIVE_SQL_ENTRY"
@@ -1252,17 +1280,20 @@ function restore_site() {
     if [[ "${site_source_ref['kind']}" != remote ]]; then
       validate_database_archive "$sql_label" "${site_source_ref['sql_identity']:-}" "$context" || return 1
     fi
-    mariadb -N -e 'SELECT 1' >/dev/null || return 1
+    if ! mariadb -N -e 'SELECT 1' >/dev/null; then
+      printf '%s\n' "${MSG[common.db_unavailable]}" >&2
+      return 1
+    fi
     has_database=1
   fi
   target_path="${site_path}/${site_guess}"
   restore_source_protect "$context" "$target_path" || return 1
   if restore_site_find_config "$site_guess"; then
     conf_file="$RESTORE_SITE_CONF"
-    echo -e "Сайт ${YELLOW}${site_guess}${WHITE} уже существует."
+    printf -- "${MSG[create_site.exists]}\n" "$YELLOW$site_guess$WHITE"
     if restore_site_check_config "$conf_file" "$target_path"; then
       vertical_menu current 2 0 60 default=2 \
-        "Восстановить в папку ${site_guess}" "Задать другое имя сайта" "Отмена"
+        "$(printf -- "${MSG[archive.existing_folder]}" "$site_guess")" "${MSG[archive.new_site_name]}" "${MSG[common.cancel]}"
       choice=$?
       case "$choice" in
         0) skip_create=1 ;;
@@ -1270,7 +1301,7 @@ function restore_site() {
         *) return 1 ;;
       esac
     else
-      vertical_menu current 2 0 60 default=1 "Задать другое имя сайта" "Отмена"
+      vertical_menu current 2 0 60 default=1 "${MSG[archive.new_site_name]}" "${MSG[common.cancel]}"
       [[ "$?" -eq 0 ]] || return 1
     fi
   fi
@@ -1281,6 +1312,8 @@ function restore_site() {
   if [[ "$skip_create" -eq 0 ]]; then
     # shellcheck source=create_site.sh
     source "$SCRIPT_DIR/create_site.sh" || return 1
+    # Мастер создания сайта инициализирует MSG заново.
+    rish_load_messages archive || return 1
     ret=0
     create_site "$site_guess" "$site_path" || ret=$?
     if [[ "$ret" -ne 0 && "$ret" -ne 2 ]]; then
@@ -1299,27 +1332,25 @@ function restore_site() {
   if [[ "$site_path" =~ ^/var/www/([^/]+)/www$ ]]; then
     target_user="${BASH_REMATCH[1]}"
   else
-    echo "Сайт должен находиться в /var/www/<пользователь>/www."
+    printf -- "${MSG[archive.site_location]}\n" "${YELLOW}/var/www/USER/www$WHITE" >&2
     return 1
   fi
   if ((has_database)) && ((${#site_name} > 64)); then
-    echo "Имя сайта превышает допустимую длину имени базы (64)."
+    printf -- "${MSG[common.db_name_long]}\n" "$RED$site_name$WHITE" >&2
     return 1
   fi
   local restore_default=1
-  echo -e "Назначение: ${GREEN}${target_path}${WHITE}; владелец: ${YELLOW}${target_user}${WHITE}."
+  printf -- "${MSG[archive.destination]}\n" "$GREEN$target_path$WHITE" "$YELLOW$target_user$WHITE"
   if ((has_database)); then
     if [[ "${site_source_ref['kind']}" == file ]]; then
       restore_default=0
     fi
-    echo -e "База данных: ${YELLOW}${site_name}${WHITE}. Таблицы из дампа будут импортированы в эту базу."
-  elif [[ "${site_source_ref['kind']}" == remote ]]; then
-    echo "Отдельный дамп базы в выбранной копии не найден: будут восстановлены файлы."
+    printf -- "${MSG[archive.import_target]}\n" "$YELLOW$site_name$WHITE"
   else
-    echo "Дамп базы отсутствует: будут восстановлены только файлы."
+    printf '%s\n' "${MSG[archive.files_only]}"
   fi
-  echo "При обрыве или ошибке после начала записи восстановление может остаться частичным."
-  vertical_menu current 2 0 60 "default=${restore_default}" "Начать восстановление" "Отмена"
+  printf '%s\n' "${MSG[archive.partial_warning]}"
+  vertical_menu current 2 0 60 "default=${restore_default}" "${MSG[archive.start_restore]}" "${MSG[common.cancel]}"
   [[ "$?" -eq 0 ]] || return 1
   restore_site_check_config "$conf_file" "$target_path" || return 1
   if ! restore_folder "$file" "$target_path" auto "$decrypt_identity" 1 "$context" site_restore_plan; then
@@ -1368,7 +1399,7 @@ function restore_db_custom() {
 
 function restore_db_core() {
   local file="$1" db_default="$2" allow_edit="$3" decrypt_identity="${4:-}" archive_prevalidated="${5:-0}"
-  local context="${6:-db_restore_source}" user_dir="${7:-}" custom_db="$2" filepath check
+  local context="${6:-db_restore_source}" user_dir="${7:-}" custom_db="$2" filepath grant_name
   # shellcheck disable=SC2034
   local -A db_restore_source=(['kind']=file ['sql']="$file" ['sql_identity']="$decrypt_identity")
   local -a import_cmd=(mariadb)
@@ -1377,38 +1408,58 @@ function restore_db_core() {
     if [[ "$filepath" =~ ^/var/www/([^/]+)/www/ ]]; then
       user_dir="${BASH_REMATCH[1]}"
     else
-      echo "Архив базы должен находиться в /var/www/<пользователь>/www."
+      printf -- "${MSG[archive.db_location]}\n" "${YELLOW}/var/www/USER/www$WHITE" >&2
       return 1
     fi
   fi
   if [[ "$allow_edit" -eq 1 ]]; then
-    echo "Введите имя базы данных (пустая строка — отмена):"
+    printf '%s\n' "${MSG[archive.db_prompt]}"
     IFS= read -r -e -i "$db_default" custom_db || return 1
   fi
-  [[ -n "$custom_db" ]] || return 1
+  [[ -n "$custom_db" ]] || { printf '%s\n' "${MSG[common.action_cancelled]}"; return 1; }
+  if ((${#custom_db} > 64)); then
+    printf -- "${MSG[common.db_name_long]}\n" "$RED$custom_db$WHITE" >&2
+    return 1
+  fi
   if [[ "$custom_db" == *\`* || "$custom_db" == *\'* || "$custom_db" == *\\* ||
         "$user_dir" == *\'* || "$user_dir" == *\\* ]]; then
-    echo "Недопустимые символы в имени базы или пользователя."
+    printf '%s\n' "${MSG[archive.db_invalid]}" >&2
     return 1
   fi
   if [[ "$archive_prevalidated" -ne 1 ]]; then
     validate_database_archive "$file" "$decrypt_identity" "$context" || return 1
   fi
-  check="$(mariadb -N -e "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='${custom_db}'")" || return 1
-  if [[ "$check" != "$custom_db" ]]; then
-    echo -e "База ${YELLOW}${custom_db}${WHITE} отсутствует. Создать?"
-    vertical_menu current 2 0 5 "Да" "Нет"
-    [[ "$?" -eq 0 ]] || return 1
-    mariadb -e "CREATE DATABASE \`${custom_db}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" || return 1
+  local db_status=0
+  rish_database_exists "$custom_db" || db_status=$?
+  if ((db_status == 2)); then
+    printf -- "${MSG[common.db_check_failed]}\n" "$RED$custom_db$WHITE" >&2
+    return 1
+  elif ((db_status == 1)); then
+    printf -- "${MSG[archive.db_create]}\n" "$YELLOW$custom_db$WHITE"
+    vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"
+    [[ "$?" -eq 0 ]] || { printf '%s\n' "${MSG[common.action_cancelled]}"; return 1; }
+    printf -- "${MSG[common.db_creating]}\n" "$GREEN$custom_db$WHITE"
+    if ! mariadb -e "CREATE DATABASE \`${custom_db}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"; then
+      printf -- "${MSG[common.db_create_failed]}\n" "$RED$custom_db$WHITE" >&2
+      return 1
+    fi
   fi
-  # База могла сохраниться от прежнего владельца сайта.
-  mariadb -e "GRANT ALL PRIVILEGES ON \`${custom_db}\`.* TO '${user_dir}'@'localhost';" || return 1
-  mariadb -e 'FLUSH PRIVILEGES;' || return 1
+  # В GRANT символы _ и % имеют специальное значение, в имени самой базы — нет.
+  grant_name="$(rish_database_grant_name "$custom_db")" || return 1
+  printf -- "${MSG[common.db_grant]}\n" "$GREEN$custom_db$WHITE" "$GREEN$user_dir$WHITE"
+  if ! mariadb -e "GRANT ALL PRIVILEGES ON \`${grant_name}\`.* TO '${user_dir}'@'localhost';"; then
+    printf -- "${MSG[common.db_grant_failed]}\n" "$RED$custom_db$WHITE" "$RED$user_dir$WHITE" >&2
+    return 1
+  fi
+  if ! mariadb -e 'FLUSH PRIVILEGES;'; then
+    printf -- "${MSG[common.command_failed]}\n" "${RED}FLUSH PRIVILEGES$WHITE" >&2
+    return 1
+  fi
   if mariadb --help | grep -q -- '--sandbox'; then
     import_cmd+=(--sandbox)
   fi
-  import_cmd+=("$custom_db")
-  echo -e "Импортируем базу ${GREEN}${custom_db}${WHITE}..."
+  import_cmd+=(-- "$custom_db")
+  printf -- "${MSG[common.db_importing]}\n" "$GREEN$custom_db$WHITE" "$GREEN${file##*/}$WHITE"
   if ! (set -o pipefail; restore_source_sql "$context" | (
     # Проверяем непустоту SQL на том же проходе, которым импортируем дамп.
     local first_byte
@@ -1416,56 +1467,21 @@ function restore_db_core() {
     printf '%s' "$first_byte" || exit 1
     cat
   ) | "${import_cmd[@]}"); then
-    echo "Ошибка чтения, расшифрования или импорта SQL. База может быть восстановлена частично."
+    printf -- "${MSG[common.db_import_failed]}\n" "$RED$custom_db$WHITE" >&2
     return 1
   fi
-  echo -e "База ${GREEN}${custom_db}${WHITE} импортирована."
+  printf -- "${MSG[common.db_imported]}\n" "$GREEN$custom_db$WHITE"
 }
 
-function restore_zip_folder() {
-  local file="$1"
-  local folder_guess="$2"
-  local filename
-  filename="$(basename "$file")"
-
-  echo -e "Введите имя папки для извлечения: ${YELLOW}"
-  read -e -i "$folder_guess" folder
-  echo -ne "${WHITE}"
-
-  # Проверка существования папки
-  if [[ -d "$folder" && -n "$(ls -A "$folder")" ]]; then
-    echo -e "Папка ${YELLOW}${folder}${WHITE} уже существует и не пуста. Что делать?"
-    vertical_menu "current" 2 0 60 "Очистить и извлечь" "Извлечь поверх существующих файлов" "Прервать извлечение"
-    local choice=$?
-    if [[ "$choice" -eq 255 || "$choice" -eq 2 ]]; then
-      echo -e "Извлечение ${YELLOW}отменено${WHITE} пользователем."
-      return
-    elif [[ "$choice" -eq 0 ]]; then
-      echo -e -n "${CURSORUP}${ERASEUNTILLENDOFLINE}"
-      echo -e "${WHITE}Очищаем папку ${folder}...${WHITE}"
-      clean_directory_contents "${folder:?}"
-    else
-      echo -e -n "${CURSORUP}${ERASEUNTILLENDOFLINE}"
-      echo -e "${WHITE}Извлечение будет выполнено без очистки папки.${WHITE}"
-    fi
+unpack_gzip_stream() (
+  local file="$1" identity="$2"
+  set -o pipefail
+  if [[ -n "$identity" ]]; then
+    age -d -i "$identity" "$file" | gzip -dc
   else
-    mkdir -p "$folder"
+    gzip -dc -- "$file"
   fi
-
-  echo -e "Извлекаем архив ${GREEN}${filename}${WHITE} в папку ${GREEN}${folder}${WHITE}..."
-  unzip -o -q "$file" -d "$folder"
-
-  # Назначаем владельца, если путь соответствует /var/www/<user>/www
-  local abs_path
-  abs_path="$(realpath "$folder")"
-  if [[ "$abs_path" =~ ^/var/www/([^/]+)/www(/|$) ]]; then
-    local user_dir="${BASH_REMATCH[1]}"
-    chown -R "${user_dir}:${user_dir}" "$folder"
-    echo -e "Владелец восстановленных файлов: ${YELLOW}${user_dir}${WHITE}."
-  fi
-
-  echo -e "Архив успешно извлечён в папку ${GREEN}${folder}${WHITE}."
-}
+)
 
 AGE_SELECTED_IDENTITY=""
 AGE_SELECTED_IDENTITY_TYPE=""
@@ -1987,13 +2003,10 @@ function extract() {
     base="${logical_filename%.zip}"
   fi
 
-
-  # Определяем предполагаемое имя базы
-  local db_guess
-  if [[ "$base" == *"_"* ]]; then
-    db_guess="${base%%_*}"
-  else
-    db_guess="$base"
+  # Снимаем только конечную метку времени RISH, сохраняя подчёркивания в имени.
+  local db_guess="$base"
+  if [[ "$base" =~ ^(.+)_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}(-[0-9]{2}(-[0-9]{9})?)?$ ]]; then
+    db_guess="${BASH_REMATCH[1]}"
   fi
 
   # Список действий
@@ -2074,38 +2087,16 @@ function extract() {
       ARCHIVE_USE_CRYPTO=0
       archive_file "$file"
       ;;
-    restore_zip_folder) restore_zip_folder "$file" "$db_guess" ;;
-    unpack_sql)
-      local sql_name sql_temp
-      sql_name="$(dirname "$file")/${logical_filename%.gz}"
-      sql_temp="${sql_name}.rish-tmp.$$"
-      echo -e "Распаковываем SQL-файл ${GREEN}${filename}${WHITE} → ${GREEN}$(basename "$sql_name")${WHITE}..."
-      if [[ -n "$decrypt_identity" ]] && \
-        (set -o pipefail; age -d -i "$decrypt_identity" "$file" 2>/dev/null | gunzip -c > "$sql_temp") && \
-        mv -f -- "$sql_temp" "$sql_name"; then
-        echo -e "Файл успешно извлечён: ${GREEN}$(basename "$sql_name")${WHITE}"
-      elif [[ -z "$decrypt_identity" ]] && gunzip -c "$file" > "$sql_temp" && mv -f -- "$sql_temp" "$sql_name"; then
-        echo -e "Файл успешно извлечён: ${GREEN}$(basename "$sql_name")${WHITE}"
-      else
-        rm -f -- "$sql_temp"
-        echo -e "Ошибка при распаковке SQL-файла${RED}${filename}${WHITE}"
+    restore_zip_folder) restore_folder "$file" "$db_guess" zip ;;
+    unpack_sql|unpack_gz)
+      local out_file
+      out_file="$(dirname -- "$file")/${logical_filename%.gz}"
+      printf -- "${MSG[archive.unpacking]}\n" "$GREEN$filename$WHITE" "$GREEN${out_file##*/}$WHITE"
+      if ! archive_write "$out_file" unpack_gzip_stream "$file" "$decrypt_identity"; then
+        printf -- "${MSG[archive.unpack_failed]}\n" "$RED$filename$WHITE" >&2
+        return 1
       fi
-      ;;
-    unpack_gz)
-      local out_file out_temp
-      out_file="$(dirname "$file")/${logical_filename%.gz}"
-      out_temp="${out_file}.rish-tmp.$$"
-      echo -e "Распаковываем файл ${GREEN}${filename}${WHITE} → ${GREEN}$(basename "$out_file")${WHITE}..."
-      if [[ -n "$decrypt_identity" ]] && \
-        (set -o pipefail; age -d -i "$decrypt_identity" "$file" 2>/dev/null | gunzip -c > "$out_temp") && \
-        mv -f -- "$out_temp" "$out_file"; then
-        echo -e "Файл успешно извлечён: ${GREEN}$(basename "$out_file")${WHITE}"
-      elif [[ -z "$decrypt_identity" ]] && gunzip -c "$file" > "$out_temp" && mv -f -- "$out_temp" "$out_file"; then
-        echo -e "Файл успешно извлечён: ${GREEN}$(basename "$out_file")${WHITE}"
-      else
-        rm -f -- "$out_temp"
-        echo -e "Ошибка при распаковке файла${RED}${filename}${WHITE}"
-      fi
+      printf -- "${MSG[archive.unpacked]}\n" "$GREEN${out_file##*/}$WHITE"
       ;;
     restore_site_from_sql)
       restore_site "$tar_archive" "$db_guess" "$restore_site_path" "$decrypt_identity" "$file"
