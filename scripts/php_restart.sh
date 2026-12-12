@@ -78,6 +78,7 @@ php_restart() {
     source "${RISH_HOME}/rish_config.sh" || return 1
   fi
   source "${RISH_HOME}/scripts/i18n.sh" || return 1
+  rish_load_messages common || return 1
   rish_load_messages php_fpm || return 1
   source "${RISH_HOME}/windows.sh" || return 1
   source "${RISH_HOME}/php_helpers.sh" || return 1
@@ -98,7 +99,7 @@ php_restart() {
       menu_items+=("$label")
     done
 
-    menu_items+=("${MSG[php.fpm.exit]}")
+    menu_items+=("${MSG[common.exit]}")
 
     vertical_menu "center" "center" 0 10 "${menu_items[@]}"
     choice=$?
@@ -108,7 +109,7 @@ php_restart() {
     clear
     if ((choice == 0)); then
       show_all_php_fpm_statuses versions
-      vertical_menu "current" 2 0 5 "${MSG[php.fpm.press_enter]}"
+      vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
       continue
     fi
     if ((choice == 1)); then
@@ -116,7 +117,7 @@ php_restart() {
       for version in "${versions[@]}"; do
         php_fpm_restart_version "$version"
       done
-      vertical_menu "current" 2 0 5 "${MSG[php.fpm.press_enter]}"
+      vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
       continue
     fi
     length=${#versions[@]}
@@ -131,7 +132,7 @@ php_restart() {
       version=${versions[${choice} - $length - 2]}
       systemctl status "${version}-php-fpm"
     fi
-    vertical_menu "current" 2 0 5 "${MSG[php.fpm.press_enter]}"
+    vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
   done
 }
 
