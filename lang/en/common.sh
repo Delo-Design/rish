@@ -157,3 +157,12 @@ MSG[common.storage_missing]='The backup is missing from the latest list. Refresh
 MSG[common.part_space]='Not enough space to store an archive part temporarily.'
 MSG[common.archive_root]='The archive is damaged or contains files outside the expected site folder.'
 MSG[common.archive_db_space]='Not enough space to add the database dump to the archive.'
+
+MSG[common.create_config]='Create configuration file'
+MSG[common.config_created]='Created configuration file %s.'
+MSG[common.config_file]='Configuration file: %s'
+MSG[common.config_read_failed]='Could not read configuration file %s.'
+MSG[common.user_label]='User'
+MSG[common.site_label]='Site'
+MSG[common.folder_label]='Folder'
+MSG[common.database_label]='Database'

@@ -100,36 +100,31 @@ object_type_for_target() {
 }
 
 is_remote_configured() {
-    local remote="${1-$rclone_remote}"
-    [[ -n "$remote" && "$remote" != *';'* && "$remote" != *[$'\r\n']* ]] &&
-        rclone listremotes 2>/dev/null | grep -Fxq -- "${remote}:"
+    local remote="${1-$rclone_remote}" remotes="${2:-}"
+    [[ -n "$remote" && "$remote" != *';'* && "$remote" != *[$'\r\n']* ]] || return 1
+    if (($# < 2)); then
+        remotes="$(rclone listremotes 2>/dev/null)" || return 1
+    fi
+    grep -Fxq -- "${remote}:" <<< "$remotes"
 }
 
 # Путь к конфигурационному файлу
 config_file="/root/rish/rish_config.sh"
+RISH_LANG=ru
+# shellcheck source=scripts/i18n.sh
+source "$SCRIPT_DIR/scripts/i18n.sh" || exit 1
+RISH_HOME="$SCRIPT_DIR" rish_load_messages common || exit 1
 
-# Проверяем существование файла
-if [[ "$BACKUP_JOOMLA_MODE" == 1 && ! -f "$config_file" ]]; then
-    printf 'Не найден файл конфигурации RISH: %s\n' "$config_file" >&2
-    exit 1
-fi
+# До создания конфига действует русский язык. Фоновые задания не открывают меню.
 if [[ ! -f "$config_file" && -z "$BACKUP_REMOTE_MENU_MODE" && "$BACKUP_NEW_SITE_MODE" == 0 ]]; then
-    echo -e "${LRED}Не найден файл конфигурации:${WHITE} ${config_file}"
-    echo
-    IFS=$' \t\n'
-    vertical_menu "current" 1 0 5 "default=0" "Создать файл конфигурации" "Выйти"
-    choice=$?
-    case "${choice}" in
-      0)
-        mkdir -p "$(dirname "$config_file")"
-        touch "$config_file"
-        echo
-        echo -e "Файл конфигурации ${GREEN}создан${WHITE}. Продолжаем настройку."
-      ;;
-      *)
-        exit 0
-      ;;
-    esac
+    printf -- "${MSG[common.file_missing]}\n" "$LRED$config_file$WHITE" >&2
+    [[ "$BACKUP_JOOMLA_MODE" == 0 && "${1:-}" != auto ]] || exit 1
+    vertical_menu current 1 0 5 default=0 "${MSG[common.create_config]}" "${MSG[common.exit]}" || exit 0
+    if ! mkdir -p -- "${config_file%/*}" || ! printf 'RISH_LANG=ru\n' > "$config_file"; then
+        printf -- "${MSG[common.write_failed]}\n" "$LRED$config_file$WHITE" >&2
+        exit 1
+    fi
+    printf -- "${MSG[common.config_created]}\n" "$GREEN$config_file$WHITE"
 fi
 
 # Определяем переменные, их значения и комментарии
@@ -153,9 +148,12 @@ vars=(
 add_var_if_not_exists() {
     local var_name="$1"
     local var_value="$2"
-    if ! grep -P "^\s*${var_name}\s*=" "$config_file" > /dev/null 2>&1; then
-        echo -e "$var_value" >> "$config_file"
+    if grep -Eq "^[[:space:]]*${var_name}[[:space:]]*=" "$config_file"; then
+        return 0
+    elif [[ $? != 1 ]]; then
+        return 1
     fi
+    printf '%b\n' "$var_value" >> "$config_file"
 }
 
 set_config_var() {
@@ -182,21 +180,29 @@ set_config_var() {
 }
 
 # Только штатные режимы настройки и архивации дополняют файл конфигурации.
+config_write_failed=0
 if [[ -z "$BACKUP_REMOTE_MENU_MODE" && "$BACKUP_JOOMLA_MODE" == 0 && "$BACKUP_NEW_SITE_MODE" == 0 ]]; then
     for var in "${!vars[@]}"; do
-        add_var_if_not_exists "$var" "${vars[$var]}"
+        if ! add_var_if_not_exists "$var" "${vars[$var]}"; then
+            config_write_failed=1
+            break
+        fi
     done
 fi
 
 # Конфигурационный файл создаётся на сервере и отсутствует в репозитории.
-RISH_LANG=ru
 # shellcheck disable=SC1090
-if [[ -f "$config_file" ]]; then
-    source "$config_file"
+if [[ -f "$config_file" ]] && ! source "$config_file"; then
+    printf -- "${MSG[common.config_read_failed]}\n" "$LRED$config_file$WHITE" >&2
+    exit 1
 fi
-# shellcheck source=scripts/i18n.sh
-source "$SCRIPT_DIR/scripts/i18n.sh" || exit 1
-RISH_HOME="$SCRIPT_DIR" rish_load_messages common || exit 1
+if [[ "$RISH_LANG" != ru ]]; then
+    RISH_HOME="$SCRIPT_DIR" rish_load_messages common || exit 1
+fi
+if ((config_write_failed)); then
+    printf -- "${MSG[common.write_failed]}\n" "$LRED$config_file$WHITE" >&2
+    exit 1
+fi
 RISH_HOME="$SCRIPT_DIR" rish_load_messages archive || exit 1
 if [[ -n "$BACKUP_REMOTE_MENU_MODE" ]]; then
     server="${server:-backup_server}"
@@ -756,7 +762,7 @@ print_backup_objects_cell() {
             suffix=" ($short_status)"
         fi
         if ((${#suffix} >= width)); then
-            cell="$status"
+            cell="${short_status:-$status}"
             suffix=""
         fi
     fi
@@ -769,10 +775,13 @@ print_backup_objects_cell() {
 
 show_enabled_backup_objects() (
     local object_user object_name object_type object_db _remote archive_flag excludes encryption object_color
+    local type_label object_status object_short_status has_encrypted=0
     local database_label database_color database_status database_short_status database_state=unchecked database_names database
     local terminal_columns column_count row_size row_offset cell_index column table_width=1 excess pass minimum reduction
-    local -a titles=("Объект" "Пользователь" "Тип" "База данных" "Шифр" "Исключения")
-    local -a widths=() row=() values=() colors=() database_statuses=() database_short_statuses=() shrink_order=(5 3 0 1 4 2)
+    local -a titles=("${MSG[backup.table.object]}" "${MSG[common.user_label]}" "${MSG[common.type]}"
+                     "${MSG[common.database_label]}" "${MSG[backup.table.encryption]}" "${MSG[backup.table.exclusions]}")
+    local -a widths=() row=() values=() colors=() statuses=() short_statuses=() shrink_order=(5 3 0 1 4 2)
+    local -a compact=(6 4 4 5 3 3)
     local -A databases=()
     [[ -f "$backupall2" && -r "$backupall2" ]] || return 0
 
@@ -791,13 +800,24 @@ show_enabled_backup_objects() (
         fi
         backup_parse_archive_policy "$archive_flag" && [[ "$BACKUP_ARCHIVE_MODE" != disabled ]] || continue
 
-        encryption="нет"
+        case "$object_type" in
+            site) type_label="${MSG[common.site_label]}" ;;
+            folder) type_label="${MSG[common.folder_label]}" ;;
+            db) type_label="${MSG[common.database_label]}" ;;
+            cron) type_label="CRON" ;;
+            *) type_label="$object_type" ;;
+        esac
+        encryption="${MSG[common.no]}"
         if [[ "$BACKUP_ARCHIVE_MODE" == crypto ]]; then
             encryption="age"
+            has_encrypted=1
         fi
         object_color="$GREEN"
+        object_status=""
+        object_short_status=""
         if [[ "$object_type" != cron && ! -d "/var/www/${object_user}/www/${object_name}" ]]; then
-            object_name+=" (каталог не найден)"
+            object_status="${MSG[backup.table.folder_missing]}"
+            object_short_status="${MSG[backup.table.folder_missing_short]}"
             object_color="$YELLOW"
         fi
 
@@ -819,14 +839,14 @@ show_enabled_backup_objects() (
                 fi
             fi
             if [[ "$database_state" == unavailable ]]; then
-                database_status="проверка недоступна"
-                database_short_status="сбой"
+                database_status="${MSG[backup.table.db_unavailable]}"
+                database_short_status="${MSG[backup.table.db_unavailable_short]}"
                 database_color="$YELLOW"
             elif [[ -n "${databases[$object_db]+x}" ]]; then
                 database_color="$GREEN"
             else
-                database_status="не найдена"
-                database_short_status="нет"
+                database_status="${MSG[backup.table.db_missing]}"
+                database_short_status="${MSG[backup.table.db_missing_short]}"
                 database_color="$YELLOW"
             fi
         fi
@@ -836,37 +856,51 @@ show_enabled_backup_objects() (
         if [[ -n "$excludes" ]]; then
             column_count=$row_size
         fi
-        row=("$object_name" "$object_user" "$object_type" "$database_label" "$encryption" "$excludes")
+        row=("$object_name" "$object_user" "$type_label" "$database_label" "$encryption" "$excludes")
+        row_offset=${#values[@]}
         values+=("${row[@]}")
         colors+=("$object_color" "" "" "$database_color" "" "")
-        database_statuses+=("$database_status")
-        database_short_statuses+=("$database_short_status")
+        statuses+=("$object_status" "" "" "$database_status" "" "")
+        short_statuses+=("$object_short_status" "" "" "$database_short_status" "" "")
+        row[0]+="${object_status:+ ($object_status)}"
         row[3]+="${database_status:+ ($database_status)}"
         for column in "${!row[@]}"; do
+            # В узком окне оставляем начало имени, многоточие и короткий статус в скобках.
+            cell_index=$((row_offset + column))
+            if [[ -n "${short_statuses[cell_index]}" ]]; then
+                compact[column]=$((${#short_statuses[cell_index]} + 6))
+            fi
             if ((${#row[column]} > widths[column])); then
                 widths[column]=${#row[column]}
             fi
         done
     done < "$backupall2"
 
-    printf '\nОбъекты с включённой архивацией:\n'
     if ((${#values[@]} == 0)); then
-        echo "  Нет объектов с включённой архивацией."
+        printf '\n%s\n' "${MSG[backup.table.empty]}"
         return 0
     fi
+    if ((has_encrypted)) && ! backup_crypto_available; then
+        printf -- "${MSG[backup.age_missing]}\n" "${LRED}age${WHITE}"
+    fi
+    printf '\n%s\n' "${MSG[backup.table.title]}"
     for ((column = 0; column < column_count; column++)); do
         table_width=$((table_width + widths[column] + 3))
     done
     excess=$((table_width - terminal_columns))
-    # Сначала сокращаем исключения, при обычной ширине сохраняем заголовки целиком.
-    for ((pass = 0; pass < 2 && excess > 0; pass++)); do
+    # Сначала сохраняем заголовки, затем сокращаем их. В очень узком окне помещаем рамку.
+    for ((pass = 0; pass < 3 && excess > 0; pass++)); do
         for column in "${shrink_order[@]}"; do
             ((column < column_count)) || continue
             ((excess > 0)) || break
             minimum=1
-            if ((pass == 0)); then
+            if ((pass < 2)); then
+                minimum=${compact[column]}
+            fi
+            if ((pass == 0 && ${#titles[column]} > minimum)); then
                 minimum=${#titles[column]}
             fi
+            ((widths[column] > minimum)) || continue
             reduction=$((widths[column] - minimum))
             ((reduction <= excess)) || reduction=$excess
             widths[column]=$((widths[column] - reduction))
@@ -885,14 +919,8 @@ show_enabled_backup_objects() (
         printf '│'
         for ((column = 0; column < column_count; column++)); do
             cell_index=$((row_offset + column))
-            database_status=""
-            database_short_status=""
-            if ((column == 3)); then
-                database_status="${database_statuses[row_offset / row_size]}"
-                database_short_status="${database_short_statuses[row_offset / row_size]}"
-            fi
             print_backup_objects_cell "${values[cell_index]}" "${widths[column]}" "${colors[cell_index]}" \
-                "$database_status" "$database_short_status"
+                "${statuses[cell_index]}" "${short_statuses[cell_index]}"
         done
         printf '\n'
     done
@@ -4753,68 +4781,51 @@ if [[ -n "$BACKUP_REMOTE_MENU_MODE" ]]; then
     exit $?
 fi
 
-if is_remote_configured
-then
-    echo
-    echo -e "Конфигурационный файл настроен ${GREEN}корректно${WHITE}"
-    echo -e "Подключение: ${GREEN}${rclone_remote}${WHITE}"
-    echo -e "Папка бэкапов: ${GREEN}${server}${WHITE}"
-else
-    echo -e "Подключение по умолчанию не настроено (подключение ${LRED}'${rclone_remote}'${WHITE} не найдено в rclone)."
-fi
-echo "Настройки хранения резервных копий:"
-echo -e "Файл настроек: ${YELLOW}${config_file}${WHITE}"
-echo -e "Последних резервных копий хранить: ${GREEN}${keeplast}${WHITE} (keeplast)"
-echo -e "Предыдущих месяцев хранить по одной копии: ${GREEN}${keepmonthly}${WHITE} (keepmonthly)"
+show_backup_overview() {
+    local minute hour cron_command="/root/rish/backup2.sh auto"
 
-collect_backup_lists "$SCRIPT_DIR" "$backupall2" backup_lists
-if [[ ! -f "$backupall2" ]] && ((${#backup_lists[@]} > 0)); then
-    printf 'Списки архивации найдены в %b%s%b.\n' "$YELLOW" "$SCRIPT_DIR" "$WHITE"
-elif [ ! -f "$backupall2" ]
-then
-	echo
-	echo -e "${LRED}Файл списка архивируемых объектов не найден:${WHITE} ${backupall2}"
-	echo "┌───────────────────────────────────────────────────────────────────────────────────┐"
-	echo "│ Первый запуск: перед началом работы выполните первичную настройку.                │"
-	echo "│ 1) Создайте список сайтов и папок для резервного копирования:                     │"
-	echo "│    \"Создать файл-список всех архивируемых объектов\"                               │"
-	echo "│ 2) Настройте подключение (remote) к хранилищу бэкапов:                            │"
-	echo "│    - для Яндекс.Диска: \"Создать/Обновить подключение яндекс-диска\"                │"
-	echo "│    - для других хранилищ: \"Создать/Выбрать подключение по умолчанию\"              │"
-	echo "└───────────────────────────────────────────────────────────────────────────────────┘"
-	echo
-else
-	echo -e "Список объектов для архивации ${GREEN}найден${WHITE} (${backupall2})"
-	if ! backup_crypto_available && awk -F';' 'tolower($6) ~ /^crypto:/{found=1} END{exit !found}' "$backupall2"; then
-		echo -e "В списке есть зашифрованные бэкапы, но команда ${LRED}age не установлена${WHITE}."
-	fi
-fi
-if [[ ! -f "$backupall2" || ! -r "$backupall2" ]] && ((${#backup_lists[@]} > 0)); then
+    if ((local_remote_ready)); then
+        printf -- "${MSG[backup.remote_ready]}\n" "$GREEN$rclone_remote$WHITE"
+    elif ((local_has_remote)); then
+        printf -- "${MSG[backup.remote_missing]}\n" "$YELLOW$rclone_remote$WHITE"
+    fi
+    printf -- "${MSG[backup.remote_folder]}\n" "$GREEN$server$WHITE"
+    printf '\n%s\n' "${MSG[backup.retention]}"
+    printf -- "${MSG[common.config_file]}\n" "$YELLOW$config_file$WHITE"
+    printf -- "${MSG[backup.keep_last]}\n" keeplast "$GREEN$keeplast$WHITE"
+    printf -- "${MSG[backup.keep_monthly]}\n" keepmonthly "$GREEN$keepmonthly$WHITE"
+
+    if ((local_has_list)); then
+        printf -- "${MSG[backup.list_found]}\n" "$GREEN$backupall2$WHITE"
+    elif ((${#backup_lists[@]} > 0)); then
+        printf -- "${MSG[backup.list_unavailable]}\n" "$YELLOW$backupall2$WHITE"
+        printf -- "${MSG[backup.other_lists]}\n" "$YELLOW$SCRIPT_DIR$WHITE"
+    else
+        printf -- "${MSG[common.file_missing]}\n" "$YELLOW$backupall2$WHITE"
+        printf '\n%s\n' "${MSG[backup.setup]}"
+        printf -- "${MSG[backup.setup_list]}\n" "${MSG[backup.menu.create_list]}"
+        printf -- "${MSG[backup.setup_yandex]}\n" "${MSG[backup.menu.config_yandex]}"
+        printf -- "${MSG[backup.setup_other]}\n" "${MSG[backup.menu.select_remote]}"
+    fi
+
     echo
-    printf 'Основной список архивации недоступен: %b%s%b.\n' "$YELLOW" "$backupall2" "$WHITE"
-    echo 'В задании CRON укажите полный путь к нужному списку.'
-    echo '  /root/rish/backup2.sh auto "<путь к списку>"'
+    if ((!local_has_list && ${#backup_lists[@]} > 0)); then
+        printf '%s\n' "${MSG[backup.cron_list]}"
+        printf '  %s %q\n' "$cron_command" "${backup_lists[0]}"
+    elif crontab -l 2>/dev/null | grep -E '^[^#]*[[:space:]]/root/rish/backup2\.sh[[:space:]]+(--no-dereference[[:space:]]+)?auto([[:space:]]|$)' >/dev/null; then
+        printf -- "${MSG[backup.cron_found]}\n" "$GREEN$cron_command$WHITE"
+    else
+        minute=$(shuf -i 0-59 -n 1)
+        hour=$(shuf -i 1-5 -n 1)
+        printf '%s\n' "${MSG[backup.cron_setup]}"
+        printf '  %02d %s * * * %s >/dev/null 2>&1\n' "$minute" "$hour" "$cron_command"
+    fi
+    show_enabled_backup_objects
     echo
-elif crontab -l 2>/dev/null | grep -Eq '^[[:space:]]*[^#].*/root/rish/backup2\.sh[[:space:]]+auto([[:space:]]|$)'; then
-    echo
-    echo -e "Задание ${GREEN}/root/rish/backup2.sh auto${WHITE} найдено в CRON.${WHITE}"
-    echo
-else
-    minute=$(shuf -i 0-59 -n 1)
-    minute=$(printf "%02d" "$minute")
-    hour=$(shuf -i 1-5 -n 1)
-    echo
-    echo "┌───────────────────────────────────────────────────────────────────────────────────┐"
-    echo "│ Для автоматической ежедневной архивации вам нужно добавить скрипт в задания CRON. │"
-    echo "│ Сделать это можно из меню MC (Управление CRON). Скопируйте команду:               │"
-    echo "│ $minute $hour * * * /root/rish/backup2.sh auto >/dev/null 2>&1                             │"
-    echo "└───────────────────────────────────────────────────────────────────────────────────┘"
-    echo
-fi
-show_enabled_backup_objects
-echo
-while true
-do
+}
+
+show_overview=1
+while true; do
     local_has_list=0
     local_remote_ready=0
     local_has_remote=0
@@ -4823,32 +4834,40 @@ do
     IFS=$' \t\n'
 
     collect_backup_lists "$SCRIPT_DIR" "$backupall2" backup_lists
-    if [ -f "$backupall2" ]; then
+    if [[ -f "$backupall2" && -r "$backupall2" ]]; then
         local_has_list=1
-    fi
-    if is_remote_configured; then
-        local_remote_ready=1
     fi
     if ! backup_remotes="$(rclone listremotes 2>/dev/null)"; then
         printf '%s\n' "${MSG[backup.list_failed]}" >&2
     elif [[ -n "$backup_remotes" ]]; then
         local_has_remote=1
+        if is_remote_configured "$rclone_remote" "$backup_remotes"; then
+            local_remote_ready=1
+        fi
+    elif ((show_overview)); then
+        printf '%s\n' "${MSG[backup.no_remotes]}"
+    fi
+    if ((show_overview)); then
+        show_backup_overview
+        show_overview=0
     fi
 
     if current_site_record="$(addable_current_backup_site)"; then
-        menu_items+=("Добавить ${current_site_record#*;} в список бэкапов")
+        printf -v menu_label -- "${MSG[backup.menu.add_current_site]}" "${current_site_record#*;}"
+        menu_items+=("$menu_label")
         menu_actions+=("add_current_site")
     fi
     if ((${#backup_lists[@]} == 0)); then
-        menu_items+=("Создать файл-список всех архивируемых объектов")
+        menu_items+=("${MSG[backup.menu.create_list]}")
         menu_actions+=("create_list")
     fi
-    if selected_backup_record >/dev/null; then
-        menu_items+=("Архивация ${BACKUP_MC_NAME}")
+    if ((local_has_remote)) && selected_backup_record >/dev/null; then
+        printf -v menu_label -- "${MSG[backup.menu.backup_selected]}" "$BACKUP_MC_NAME"
+        menu_items+=("$menu_label")
         menu_actions+=("backup_selected")
     fi
     if ((${#backup_lists[@]} > 0 && local_has_remote)); then
-        menu_items+=("Архивация всех сайтов сервера")
+        menu_items+=("${MSG[backup.menu.backup_all]}")
         menu_actions+=("backup_all")
     fi
     if ((local_has_remote)); then
@@ -4856,31 +4875,40 @@ do
         menu_actions+=("restore" "restore_stream")
     fi
     if ((local_has_list)) && backup_crypto_available; then
-        menu_items+=("Управление шифрованием бэкапов")
+        menu_items+=("${MSG[backup.menu.crypto]}")
         menu_actions+=("crypto")
     fi
-    menu_items+=("Бэкапы из админки сайта")
+    menu_items+=("${MSG[backup.menu.joomla_backup]}")
     menu_actions+=("joomla_backup")
     if ((${#backup_lists[@]} > 0)); then
-        menu_items+=("Обновить файл-список всех архивируемых объектов")
+        menu_items+=("${MSG[backup.menu.update_list]}")
         menu_actions+=("update_list")
         if ((local_has_remote)); then
-            menu_items+=("Назначить подключение всем объектам списка")
+            menu_items+=("${MSG[backup.menu.assign_list_remote]}")
             menu_actions+=("assign_list_remote")
         fi
-        menu_items+=("Создать файл-список всех архивируемых объектов")
+        menu_items+=("${MSG[backup.menu.create_list]}")
         menu_actions+=("create_list")
     fi
-    menu_items+=("Создать/Обновить подключение яндекс-диска" "Создать/Выбрать подключение по умолчанию")
+    menu_items+=("${MSG[backup.menu.config_yandex]}" "${MSG[backup.menu.select_remote]}")
     menu_actions+=("config_yandex" "select_remote")
-    if [ "$local_remote_ready" -eq 1 ]; then
-        menu_items+=("О подключении по умолчанию ${rclone_remote}")
+    if ((local_remote_ready)); then
+        printf -v menu_label -- "${MSG[backup.menu.remote_info]}" "$rclone_remote"
+        menu_items+=("$menu_label")
         menu_actions+=("remote_info")
     fi
-    menu_items+=("Редактировать файл настроек")
-    menu_actions+=("edit_config")
-    menu_items+=("Выйти")
-    menu_actions+=("exit")
+    menu_items+=("${MSG[backup.menu.edit_config]}" "${MSG[common.exit]}")
+    menu_actions+=("edit_config" "exit")
+
+    # Оставляем место для рамки vertical_menu и отступа слева.
+    menu_columns=$(tput cols 2>/dev/null) || menu_columns=80
+    if [[ "$menu_columns" =~ ^[0-9]+$ ]] && ((menu_columns > 8)); then
+        for index in "${!menu_items[@]}"; do
+            if ((${#menu_items[index]} > menu_columns - 8)); then
+                menu_items[index]="${menu_items[index]:0:menu_columns-9}…"
+            fi
+        done
+    fi
 
     menu_default=$((${#menu_items[@]} - 1))
     vertical_menu "current" 2 0 5 nomouse "default=${menu_default}" "${menu_items[@]}"

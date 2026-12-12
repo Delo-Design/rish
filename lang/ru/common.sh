@@ -157,3 +157,12 @@ MSG[common.storage_missing]='Копия отсутствует в последн
 MSG[common.part_space]='Недостаточно места для временного хранения части архива.'
 MSG[common.archive_root]='Архив повреждён или содержит файлы вне ожидаемой папки сайта.'
 MSG[common.archive_db_space]='Недостаточно места для добавления дампа базы данных в архив.'
+
+MSG[common.create_config]='Создать файл настроек'
+MSG[common.config_created]='Файл настроек %s создан.'
+MSG[common.config_file]='Файл настроек — %s'
+MSG[common.config_read_failed]='Не удалось прочитать файл настроек %s.'
+MSG[common.user_label]='Пользователь'
+MSG[common.site_label]='Сайт'
+MSG[common.folder_label]='Папка'
+MSG[common.database_label]='База данных'
