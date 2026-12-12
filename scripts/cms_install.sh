@@ -602,21 +602,22 @@ cms_hotlist_sites_after() {
   hotlist_file="$config_dir/mc/hotlist"
   [[ -f "$hotlist_file" && -r "$hotlist_file" ]] || return 1
 
-  # Используем URL закладок в порядке файла. MC экранирует кавычки в подписях.
+  # Генератор hotlist записывает сайты в первую корневую группу.
+  # Используем URL в порядке файла. MC экранирует кавычки в подписях.
   awk -v current_site="$current_site" '
     /^[[:space:]]*GROUP[[:space:]]/ {
-      if (++depth == 1 && /^[[:space:]]*GROUP[[:space:]]+"Список сайтов"([[:space:]]|$)/) in_sites = 1
+      depth++
       next
     }
     /^[[:space:]]*ENDGROUP([[:space:]]|$)/ {
-      if (in_sites && depth == 1) {
+      if (depth == 1) {
         for (i = 1; i <= count; i++) print sites[i]
         exit
       }
       if (depth > 0) depth--
       next
     }
-    in_sites && depth == 1 {
+    depth == 1 {
       if (!sub(/^[[:space:]]*ENTRY[[:space:]]+"([^"\\]|\\.)*"[[:space:]]+URL[[:space:]]+"/, "") ||
           !sub(/".*$/, "") || $0 !~ /^\/var\/www\/[a-zA-Z_][a-zA-Z0-9_-]*\/www\/[a-z0-9.-]+\/*$/) next
       sub(/\/+$/, "")

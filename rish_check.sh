@@ -696,7 +696,7 @@ check_php_fpm_systemd_policy() {
 }
 
 check_hotlist() {
-  local expected_hotlist
+  local expected_hotlist comparison
   local hotlist_file="${HOME}/.config/mc/hotlist"
 
   if [[ ! -f "$hotlist_file" ]]; then
@@ -721,7 +721,27 @@ check_hotlist() {
     return
   fi
 
-  if ! cmp -s "$expected_hotlist" "$hotlist_file"; then
+  # Убираем подписи только из корректных строк GROUP и ENTRY.
+  if ! comparison="$(awk '
+    /^[[:space:]]*GROUP[[:space:]]+"([^"\\]|\\.)*"[[:space:]]*$/ ||
+    /^[[:space:]]*ENTRY[[:space:]]+"([^"\\]|\\.)*"[[:space:]]+URL[[:space:]]+"([^"\\]|\\.)*"[[:space:]]*$/ {
+      sub(/"([^"\\]|\\.)*"/, "\"\"")
+    }
+    FILENAME == ARGV[1] {
+      expected[FNR] = $0
+      expected_count++
+      next
+    }
+    {
+      if (expected[FNR] != $0) different = 1
+      actual_count++
+    }
+    END {
+      print (different || expected_count != actual_count) ? "different" : "same"
+    }
+  ' "$expected_hotlist" "$hotlist_file")"; then
+    ERRORS+=("Не удалось сравнить закладки Midnight Commander ${hotlist_file}")
+  elif [[ "$comparison" == different ]]; then
     add_issue "Midnight Commander hotlist не соответствует текущим настройкам сервера" "fix_hotlist" ""
   fi
 
