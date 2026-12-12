@@ -2230,7 +2230,7 @@ edit_backup_config() {
     local editor_status choice
 
     if ! command -v mcedit >/dev/null 2>&1; then
-        echo -e "${LRED}Не удалось открыть файл настроек:${WHITE} команда mcedit не найдена."
+        printf -- "${MSG[common.command_missing]}\n" "mcedit" >&2
         return 1
     fi
 
@@ -2239,11 +2239,9 @@ edit_backup_config() {
         editor_status=$?
 
         if ! /bin/bash -n "$config_file"; then
-            echo
-            echo -e "${LRED}В файле настроек обнаружена синтаксическая ошибка.${WHITE}"
-            echo "Архивация с некорректным файлом настроек не будет запущена."
-            echo
-            vertical_menu "current" 2 0 5 "default=0" "Исправить файл" "Выйти"
+            printf -- "\n${MSG[common.config_syntax]}\n" "$LRED$config_file$WHITE" >&2
+            printf '%s\n\n' "${MSG[backup.config_invalid]}" >&2
+            vertical_menu "current" 2 0 5 "default=0" "${MSG[common.fix_file]}" "${MSG[common.exit]}"
             choice=$?
             if [[ "$choice" -eq 0 ]]; then
                 continue
@@ -2252,7 +2250,7 @@ edit_backup_config() {
         fi
 
         if [[ "$editor_status" -ne 0 ]]; then
-            echo -e "${LRED}Редактор завершился с ошибкой.${WHITE}"
+            printf -- "${MSG[common.command_failed]}\n" "mcedit" >&2
             return 1
         fi
 
@@ -2261,25 +2259,27 @@ edit_backup_config() {
 }
 
 configcnf() {
-   echo "Конфигурируем rclone (Yandex Disk)"
-   echo
-   bash /root/rish/ydisk_oauth_device_login.sh ydisk
+    printf '%s\n\n' "${MSG[backup.remote.yandex]}"
+    bash /root/rish/ydisk_oauth_device_login.sh ydisk
 }
 
 remote_info() {
-    local selected_remote="$rclone_remote"
+    local selected_remote="$rclone_remote" available
     local remote_features about_supported about_output
     local folder_output folder_status connection_output
 
-    echo
-    echo -e "Информация о подключении"
-    echo -e "Подключение по умолчанию: ${GREEN}${selected_remote}${WHITE}"
-    echo -e "Папка бэкапов: ${GREEN}${server}${WHITE}"
-    echo
+    printf '\n%s\n' "${MSG[backup.remote.info]}"
+    printf -- "${MSG[backup.remote_ready]}\n" "$GREEN$selected_remote$WHITE"
+    printf -- "${MSG[backup.remote_folder]}\n\n" "$GREEN$server$WHITE"
 
-    if ! rclone listremotes 2>/dev/null | grep -q "^${selected_remote}:$"; then
-        echo -e "${LRED}Подключение '${selected_remote}' не найдено в rclone.${WHITE}"
-        echo
+    if ! available="$(rclone listremotes 2>/dev/null)"; then
+        printf '%s\n\n' "${MSG[backup.list_failed]}" >&2
+        return 1
+    elif [[ -z "$available" ]]; then
+        printf '%s\n\n' "${MSG[backup.no_remotes]}"
+        return 1
+    elif ! is_remote_configured "$selected_remote" "$available"; then
+        printf -- "${MSG[backup.remote_missing]}\n\n" "$YELLOW$selected_remote$WHITE" >&2
         return 1
     fi
 
@@ -2293,40 +2293,39 @@ remote_info() {
 
     case "$about_supported" in
         false)
-            echo "Общая квота хранилища не предоставляется этим типом подключения."
+            printf '%s\n' "${MSG[backup.remote.quota_unsupported]}"
             ;;
         *)
             if about_output="$(rclone about "${selected_remote}:")"; then
                 if [[ "$about_output" =~ [^[:space:]] ]]; then
-                    echo "Общая информация о хранилище:"
-                    printf '%s\n' "$about_output"
+                    printf '%s\n%s\n' "${MSG[backup.remote.quota]}" "$about_output"
                 else
-                    echo "Хранилище не предоставило данные о квоте."
+                    printf '%s\n' "${MSG[backup.remote.quota_empty]}"
                 fi
             else
-                echo "Не удалось получить общую информацию о хранилище."
+                printf '%s\n' "${MSG[backup.remote.quota_failed]}" >&2
             fi
             ;;
     esac
     echo
     if folder_output="$(rclone lsf --dirs-only --max-depth 1 "${selected_remote}:${server}" 2>&1)"; then
-        echo "Размер папки бэкапов:"
+        printf '%s\n' "${MSG[backup.remote.size]}"
         if ! rclone size "${selected_remote}:${server}"; then
-            echo -e "Не удалось получить размер папки ${YELLOW}${server}${WHITE}."
+            printf -- "${MSG[common.size_failed]}\n" "$YELLOW$server$WHITE" >&2
         fi
     else
         folder_status=$?
         if [[ "$folder_status" -eq 3 ]]; then
             # Проверяем корень, чтобы не принять недоступный путь подключения за отсутствие папки бэкапов.
             if connection_output="$(rclone lsf --dirs-only --max-depth 1 "${selected_remote}:" 2>&1)"; then
-                echo -e "Папка бэкапов ${YELLOW}${server}${WHITE} ещё не создана."
+                printf -- "${MSG[backup.remote.folder_pending]}\n" "$YELLOW$server$WHITE"
             else
-                echo -e "Не удалось проверить доступ к хранилищу ${YELLOW}${selected_remote}${WHITE}."
-                printf '%s\n' "$connection_output"
+                printf -- "${MSG[backup.remote.unavailable]}\n" "$YELLOW$selected_remote$WHITE" >&2
+                printf '%s\n' "$connection_output" >&2
             fi
         else
-            echo -e "Не удалось проверить папку бэкапов ${YELLOW}${server}${WHITE}."
-            printf '%s\n' "$folder_output"
+            printf -- "${MSG[backup.remote.folder_failed]}\n" "$YELLOW$server$WHITE" >&2
+            printf '%s\n' "$folder_output" >&2
         fi
     fi
     echo

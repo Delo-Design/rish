@@ -173,3 +173,8 @@ MSG[common.db_mapped_missing]='База %s привязана к сайту, н�
 
 MSG[common.invalid_choice]='Некорректный выбор.'
 MSG[common.db_name_invalid]='Недопустимое имя базы данных %s. Проверьте символы и длину имени.'
+
+MSG[common.config_syntax]='Синтаксическая ошибка в файле настроек %s.'
+MSG[common.fix_file]='Исправить файл'
+
+MSG[common.enter_value]='Введите %s'

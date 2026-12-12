@@ -173,3 +173,8 @@ MSG[common.db_mapped_missing]='Database %s is linked to the site but was not fou
 
 MSG[common.invalid_choice]='Invalid selection.'
 MSG[common.db_name_invalid]='Invalid database name %s. Check the characters and length.'
+
+MSG[common.config_syntax]='Syntax error in configuration file %s.'
+MSG[common.fix_file]='Fix the file'
+
+MSG[common.enter_value]='Enter %s'
