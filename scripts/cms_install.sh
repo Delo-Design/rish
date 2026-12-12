@@ -14,7 +14,8 @@ get_site_php_bin() {
   for conf_file in \
     "/etc/httpd/conf.d/${site_name}.conf" \
     "/etc/httpd/conf.d/${site_name}-ssl.conf" \
-    "/etc/httpd/conf.d/${site_name}-le-ssl.conf"; do
+    "/etc/httpd/conf.d/${site_name}-le-ssl.conf" \
+    "/etc/httpd/conf.d/${site_name}-selectel-ssl.conf"; do
     [[ -f "$conf_file" ]] || continue
 
     php_version=$(grep -oE '/var/opt/remi/php[0-9]{2}/run/php-fpm/' "$conf_file" \
@@ -224,21 +225,8 @@ place_joomla_package() {
   return 1
 }
 
-# Параметры установки доступны из install_joomla через область видимости Bash.
-# shellcheck disable=SC2154
-joomla_install_prepared_package() {
-  # Менеджер сайтов использует свои локальные переменные с теми же именами.
-  local folder="$1" site_path="$2" site_root_path="$install_path"
-
-  if [[ -n "$public_folder" ]]; then
-    if ! cms_prepare_context "$directory" "$folder" ||
-      [[ "$site_path" != "$install_path/$public_folder" ]] || ! joomla_public_install_available; then
-      printf -- "${MSG[cms_joomla.expected_root]}\n" "$GREEN$install_path/$public_folder$WHITE"
-      printf -- "${MSG[cms_joomla.only_empty]}\n" "$GREEN$public_folder$WHITE"
-      return 1
-    fi
-    joomla_check_public_document_roots /etc/httpd/conf.d "$folder" "$site_path" "$site_root_path" || return 1
-  fi
+cms_create_install_database() {
+  local folder="$1" user="$2" db_exists="$3"
 
   if [[ -n "$db_exists" ]]; then
     if ! mariadb-admin -f -u root drop "${folder}"; then
@@ -257,6 +245,25 @@ joomla_install_prepared_package() {
     return 1
   fi
   printf -- "${MSG[cms.granted]}\n" "$GREEN$user$WHITE"
+}
+
+# Параметры установки доступны из install_joomla через область видимости Bash.
+# shellcheck disable=SC2154
+joomla_install_prepared_package() {
+  # Менеджер сайтов использует свои локальные переменные с теми же именами.
+  local folder="$1" site_path="$2" site_root_path="$install_path"
+
+  if [[ -n "$public_folder" ]]; then
+    if ! cms_prepare_context "$directory" "$folder" ||
+      [[ "$site_path" != "$install_path/$public_folder" ]] || ! joomla_public_install_available; then
+      printf -- "${MSG[cms_joomla.expected_root]}\n" "$GREEN$install_path/$public_folder$WHITE"
+      printf -- "${MSG[cms_joomla.only_empty]}\n" "$GREEN$public_folder$WHITE"
+      return 1
+    fi
+    joomla_check_public_document_roots /etc/httpd/conf.d "$folder" "$site_path" "$site_root_path" || return 1
+  fi
+
+  cms_create_install_database "$folder" "$user" "$db_exists" || return 1
 
   if ! place_joomla_package "$staging_path" "$install_path" "$user"; then
     printf '%s\n' "${MSG[cms.replace_failed]}"
@@ -976,269 +983,206 @@ cms_install_site_url() {
   local domain="$1" scheme=http
 
   if [[ -f "/etc/httpd/conf.d/${domain}-ssl.conf" ||
-    -f "/etc/httpd/conf.d/${domain}-le-ssl.conf" ]]; then
+    -f "/etc/httpd/conf.d/${domain}-le-ssl.conf" ||
+    -f "/etc/httpd/conf.d/${domain}-selectel-ssl.conf" ]]; then
     scheme=https
   fi
 
   printf '%s://%s\n' "$scheme" "$domain"
 }
 
-install_opencart() {
-  local -a downloads
-  local -a opencarts
-  local choice
-  local opencart_version
-  local archive_name
-  local archive_path
-  local package_path
-  local staging_path
-  local upload_path
-  local releases_json
-  local livestore_tags_json
-  local livestore_tag
-  local livestore_version
-  local livestore_url
-  local site_url
-  local user
-  local cr
-  local db_password
-  local db_exists
-  local admin_email
-  local admin_password
-
-  if releases_json=$(curl -fsSL https://api.github.com/repos/opencart/opencart/releases); then
-    mapfile -t downloads < <(
-      printf '%s\n' "$releases_json" |
-        grep browser_download_url |
-        grep -Eo 'https?://[^ "]+/opencart-[34](\.[0-9]+)+\.zip'
-    )
-  else
-    echo -e "Не удалось получить список версий ${YELLOW}OpenCart${WHITE}."
-  fi
-  mapfile -t opencarts < <(
-    printf '%s\n' "${downloads[@]}" |
-      awk -F"/" 'NF {print $NF}'
-  )
-  if livestore_tags_json=$(curl -fsSL https://api.github.com/repos/19th19th/LiveStore/tags); then
-    while IFS=$'\t' read -r livestore_tag livestore_url; do
-      livestore_version="${livestore_tag#v}"
-      [[ "$livestore_version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || continue
-      [[ -n "$livestore_url" ]] || continue
-
-      downloads=("$livestore_url" "${downloads[@]}")
-      opencarts=("livestore-${livestore_version}.zip" "${opencarts[@]}")
-      break
-    done < <(
-      printf '%s\n' "$livestore_tags_json" |
-        awk '
-          /"name":/ {
-            name = $0
-            sub(/^.*"name": *"/, "", name)
-            sub(/".*$/, "", name)
-          }
-          /"zipball_url":/ {
-            url = $0
-            sub(/^.*"zipball_url": *"/, "", url)
-            sub(/".*$/, "", url)
-            if (name != "" && url != "") {
-              print name "\t" url
-            }
-          }
-        '
-    )
-  else
-    echo -e "Не удалось получить список версий ${YELLOW}LiveStore${WHITE}."
-  fi
-  if (( ${#downloads[@]} == 0 )); then
-    echo -e "Не найдены доступные для скачивания версии ${RED}OpenCart${WHITE}."
-    wait_for_enter
-    exit 1
-  fi
-  echo "Выберите версию OpenCart для скачивания:"
-  vertical_menu "current" 2 0 30 "${opencarts[@]}"
-  choice=$?
-  if (( choice == 255 )); then
-    echo "Выход. Каталог не тронут. Никаких действий произведено не было."
-    wait_for_enter
-    exit
-  fi
-  archive_name="${opencarts[${choice}]}"
-  opencart_version=$( echo "$archive_name" | sed -n 's/^\(opencart\|livestore\)-\([0-9.]\+\)\.zip$/\2/p' )
-  if [[ -z "$opencart_version" ]]; then
-    echo -e "Не удалось определить версию выбранного архива ${RED}OpenCart${WHITE}."
-    wait_for_enter
-    exit 1
-  fi
-
-  site_url="$(cms_install_site_url "$site_name")"
+# Установщики WordPress и OpenCart вызываются в отдельном процессе CMS.
+# Учётные данные и результат проверки БД остаются в локальных переменных установщика.
+cms_confirm_install() {
+  local cancelled
 
   if ! user=$(get_site_user "$directory"); then
-    echo -e "Выбран ${RED}неверный${WHITE} каталог для сайта."
+    printf '%s\n' "${MSG[cms.invalid_directory]}"
     wait_for_enter
     exit 1
   fi
-
   db_password="$(read_user_credential "$user" "MariaDB" "Password")"
   admin_email="$(read_user_credential "$user" "Default site administrator" "Login")"
   admin_password="$(read_user_credential "$user" "Default site administrator" "Password")"
   if [[ -z "$db_password" || -z "$admin_email" || -z "$admin_password" ]]; then
-    echo -e "Не удалось прочитать учетные данные из ${RED}${RISH_CREDENTIALS_DIR}/${user}${WHITE}."
+    printf -- "${MSG[cms.credentials_failed]}\n" "$RED$RISH_CREDENTIALS_DIR/$user$WHITE"
     wait_for_enter
     exit 1
   fi
 
-  echo -e "Установка OpenCart version ${GREEN}${opencart_version}${WHITE}"
-  if [ -n "$(ls -A "${site_path}")" ]; then
-    echo -e "Удалить содержимое папки ${GREEN}${site_path}${WHITE}?"
-    vertical_menu "current" 2 0 5 "Да" "Нет"
-    cr=$?
-    if (( cr != 0 )); then
-      echo "Установка отменена. Каталог не был изменен."
+  # При запуске через F2 текущей может быть сама заменяемая папка сайта.
+  if ! cd -- "$directory"; then
+    printf -- "${MSG[cms.cd_failed]}\n" "$RED$directory$WHITE"
+    wait_for_enter
+    exit 1
+  fi
+  if [[ -n "$(ls -A -- "$site_path")" ]]; then
+    printf -- "${MSG[cms.remove_question]}\n" "$GREEN$site_path$WHITE"
+    if ! vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+      printf '%s\n' "${MSG[cms.directory_unchanged]}"
       wait_for_enter
-      exit
+      exit 0
     fi
   fi
 
   if ! db_exists=$(mariadb -uroot -NBe "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='${folder}'"); then
-    echo -e "Не удалось проверить наличие базы данных ${RED}${folder}${WHITE}."
+    printf -- "${MSG[cms.check_database]}\n" "$RED$folder$WHITE"
     wait_for_enter
     exit 1
   fi
   if [[ -z "$db_exists" ]]; then
-    echo -e "Базы данных с именем ${GREEN}${folder}${WHITE} не существует. Создать?"
+    printf -- "${MSG[cms.create_question]}\n" "$GREEN$folder$WHITE"
+    cancelled="${MSG[cms.database_cancelled]}"
   else
-    echo -e "База данных с именем ${GREEN}${folder}${WHITE} уже существует. Хотите очистить ее?"
+    printf -- "${MSG[cms.clear_question]}\n" "$GREEN$folder$WHITE"
+    cancelled="${MSG[cms.database_unchanged]}"
   fi
-  vertical_menu "current" 2 0 5 "Да" "Нет"
-  cr=$?
-  if (( cr != 0 )); then
-    echo "Установка отменена. База данных не была изменена."
+  if ! vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+    printf '%s\n' "$cancelled"
     wait_for_enter
-    exit
+    exit 0
   fi
+}
 
-  echo -e "Скачиваем OpenCart ${GREEN}${opencart_version}${WHITE}..."
-  if ! archive_path=$(mktemp "/tmp/rish-${archive_name}.XXXXXX"); then
-    echo -e "Не удалось создать временный файл для архива ${RED}OpenCart${WHITE}."
+cms_install_staged_files() {
+  local staging_path="$1"
+
+  if ! cms_create_install_database "$folder" "$user" "$db_exists"; then
+    rm -rf -- "$staging_path"
     wait_for_enter
     exit 1
+  fi
+  if ! rm -rf -- "$site_path" || ! mv -- "$staging_path" "$site_path"; then
+    rm -rf -- "$staging_path"
+    printf '%s\n' "${MSG[cms.replace_failed]}"
+    wait_for_enter
+    exit 1
+  fi
+}
+
+install_opencart() {
+  local -a downloads=() opencarts=()
+  local choice=0 archive_name archive_path package_path staging_path upload_path
+  local releases_json tags_json tag url product version config template
+  local site_url user db_password db_exists admin_email admin_password
+  local admin_login=admin
+
+  rish_load_messages cms_opencart || return 1
+  if releases_json=$(curl -fsSL https://api.github.com/repos/opencart/opencart/releases); then
+    mapfile -t downloads < <(
+      jq -r '.[].assets[]?.browser_download_url | strings | select(test("/opencart-[34](\\.[0-9]+)+\\.zip$"))' <<< "$releases_json"
+    )
+    opencarts=("${downloads[@]##*/}")
+  else
+    printf -- "${MSG[cms_opencart.releases_failed]}\n" "${YELLOW}OpenCart$WHITE"
+  fi
+  if tags_json=$(curl -fsSL https://api.github.com/repos/19th19th/LiveStore/tags); then
+    while IFS=$'\t' read -r tag url; do
+      version="${tag#v}"
+      [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ && -n "$url" ]] || continue
+      downloads=("$url" "${downloads[@]}")
+      opencarts=("livestore-$version.zip" "${opencarts[@]}")
+      break
+    done < <(jq -r '.[] | [.name, .zipball_url] | @tsv' <<< "$tags_json")
+  else
+    printf -- "${MSG[cms_opencart.releases_failed]}\n" "${YELLOW}LiveStore$WHITE"
+  fi
+  if ((${#downloads[@]} == 0)); then
+    printf '%s\n' "${MSG[cms_opencart.no_releases]}"
+    wait_for_enter
+    return 1
+  fi
+
+  printf '%s\n' "${MSG[cms_opencart.choose_version]}"
+  vertical_menu current 2 0 30 "${opencarts[@]}" || choice=$?
+  if ((choice == 255 || choice >= ${#downloads[@]})); then
+    printf '%s\n' "${MSG[common.no_changes]}"
+    wait_for_enter
+    return 0
+  fi
+  archive_name="${opencarts[choice]}"
+  product=OpenCart
+  if [[ "$archive_name" == livestore-* ]]; then product=LiveStore; fi
+  version="${archive_name#*-}"
+  version="${version%.zip}"
+  printf -- "${MSG[cms.installing]}\n" "$GREEN$product $version$WHITE"
+  site_url="$(cms_install_site_url "$site_name")"
+  cms_confirm_install
+
+  if compgen -G "$site_path.rish-install.*" > /dev/null ||
+    compgen -G "$site_path.rish-package.*" > /dev/null; then
+    printf '%s\n' "${MSG[cms.staging_found]}" "$site_path.rish-install.*" "$site_path.rish-package.*"
+    wait_for_enter
+    return 1
+  fi
+  printf -- "${MSG[cms.download]}\n" "$GREEN$product $version$WHITE"
+  if ! archive_path=$(mktemp "/tmp/rish-$archive_name.XXXXXX"); then
+    printf -- "${MSG[cms.temp_failed]}\n" "$RED$product$WHITE"
+    wait_for_enter
+    return 1
   fi
   if ! wget -q --show-progress --progress=bar:force:noscroll \
-    --timeout=20 \
-    --tries=2 \
-    --waitretry=2 \
-    -O "$archive_path" "${downloads[${choice}]}"; then
+    --timeout=20 --tries=2 --waitretry=2 \
+    -O "$archive_path" "${downloads[choice]}"; then
     rm -f -- "$archive_path"
-    echo -e "Не удалось скачать OpenCart ${RED}${opencart_version}${WHITE}."
+    printf -- "${MSG[cms.download_failed]}\n" "$RED$product $version$WHITE"
     wait_for_enter
-    exit 1
+    return 1
   fi
-
-  if compgen -G "${site_path}.rish-install.*" > /dev/null ||
-    compgen -G "${site_path}.rish-package.*" > /dev/null; then
-    rm -f -- "$archive_path"
-    echo -e "Найдены ${RED}временные папки${WHITE} предыдущей установки."
-    echo "Удалите их вручную после проверки содержимого:"
-    echo "${site_path}.rish-install.*"
-    echo "${site_path}.rish-package.*"
-    wait_for_enter
-    exit 1
-  fi
-  if ! package_path=$(mktemp -d "${site_path}.rish-package.XXXXXX") ||
-    ! staging_path=$(mktemp -d "${site_path}.rish-install.XXXXXX") ||
+  if ! package_path=$(mktemp -d "$site_path.rish-package.XXXXXX") ||
+    ! staging_path=$(mktemp -d "$site_path.rish-install.XXXXXX") ||
     ! chmod 755 "$package_path" "$staging_path" ||
     ! unzip -q "$archive_path" -d "$package_path"; then
     rm -f -- "$archive_path"
     rm -rf -- "$package_path" "$staging_path"
-    echo -e "Не удалось распаковать архив ${RED}OpenCart${WHITE}."
+    printf -- "${MSG[cms_opencart.unpack_failed]}\n" "$RED$product$WHITE"
     wait_for_enter
-    exit 1
+    return 1
   fi
   rm -f -- "$archive_path"
 
-  upload_path="${package_path}/upload"
+  upload_path="$package_path/upload"
   if [[ ! -d "$upload_path" ]]; then
     upload_path=$(find "$package_path" -mindepth 1 -maxdepth 3 -type d -name upload -print -quit)
   fi
-  if [[ -z "$upload_path" || ! -f "${upload_path}/install/cli_install.php" ]] ||
-    ! cp -a "${upload_path}/." "$staging_path"; then
+  # В OpenCart 3 и LiveStore отсутствие SQL-файла может завершить CLI с кодом 0.
+  if [[ -z "$upload_path" || ! -s "$upload_path/index.php" || ! -s "$upload_path/install/cli_install.php" ||
+    ( ! -s "$upload_path/install/opencart.sql" && ! -s "$upload_path/install/opencart-en-gb.sql" ) ]] ||
+    ! cp -a "$upload_path/." "$staging_path"; then
     rm -rf -- "$package_path" "$staging_path"
-    echo -e "Не удалось подготовить файлы ${RED}OpenCart${WHITE}."
+    printf -- "${MSG[cms_opencart.prepare_failed]}\n" "$RED$product$WHITE"
     wait_for_enter
-    exit 1
-  fi
-  if [[ -f "${staging_path}/config-dist.php" ]]; then
-    if ! cp "${staging_path}/config-dist.php" "${staging_path}/config.php"; then
-      rm -rf -- "$package_path" "$staging_path"
-      echo -e "Не удалось подготовить ${RED}config.php${WHITE} для OpenCart."
-      wait_for_enter
-      exit 1
-    fi
-  elif [[ ! -f "${staging_path}/config.php" ]]; then
-    rm -rf -- "$package_path" "$staging_path"
-    echo -e "Не найден ${RED}config.php${WHITE} для OpenCart."
-    wait_for_enter
-    exit 1
-  fi
-  if [[ -f "${staging_path}/admin/config-dist.php" ]]; then
-    if ! cp "${staging_path}/admin/config-dist.php" "${staging_path}/admin/config.php"; then
-      rm -rf -- "$package_path" "$staging_path"
-      echo -e "Не удалось подготовить ${RED}admin/config.php${WHITE} для OpenCart."
-      wait_for_enter
-      exit 1
-    fi
-  elif [[ ! -f "${staging_path}/admin/config.php" ]]; then
-    rm -rf -- "$package_path" "$staging_path"
-    echo -e "Не найден ${RED}admin/config.php${WHITE} для OpenCart."
-    wait_for_enter
-    exit 1
-  fi
-  if ! chown -R "${user}:${user}" "$staging_path"; then
-    rm -rf -- "$package_path" "$staging_path"
-    echo -e "Не удалось подготовить файлы ${RED}OpenCart${WHITE}."
-    wait_for_enter
-    exit 1
+    return 1
   fi
   rm -rf -- "$package_path"
-
-  if [[ -n "$db_exists" ]]; then
-    if ! mariadb-admin -f -u root drop "${folder}"; then
+  for config in config.php admin/config.php; do
+    template="$staging_path/${config%.php}-dist.php"
+    if [[ -f "$template" ]]; then
+      if ! cp -- "$template" "$staging_path/$config"; then
+        rm -rf -- "$staging_path"
+        printf -- "${MSG[cms_opencart.config_failed]}\n" "$RED$config$WHITE"
+        wait_for_enter
+        return 1
+      fi
+    elif [[ ! -f "$staging_path/$config" ]]; then
       rm -rf -- "$staging_path"
-      echo -e "При удалении базы данных ${RED}${folder}${WHITE} произошли ${RED}ошибки${WHITE}"
+      printf -- "${MSG[cms_opencart.config_missing]}\n" "$RED$config$WHITE"
       wait_for_enter
-      exit 1
+      return 1
     fi
-    echo -e "База данных ${GREEN}${folder}${WHITE} удалена"
-  fi
-  if ! mariadb -u root -e "CREATE DATABASE \`${folder}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"; then
+  done
+  if ! chown -R "$user:$user" "$staging_path"; then
     rm -rf -- "$staging_path"
-    echo -e "Не удалось создать базу данных ${RED}${folder}${WHITE}."
+    printf -- "${MSG[cms_opencart.prepare_failed]}\n" "$RED$product$WHITE"
     wait_for_enter
-    exit 1
-  fi
-  echo -e "База mysql с именем ${GREEN}${folder}${WHITE} создана"
-  if ! mariadb -uroot -e "GRANT ALL PRIVILEGES ON \`${folder}\`.* TO '${user}'@'localhost'; FLUSH PRIVILEGES;"; then
-    rm -rf -- "$staging_path"
-    echo -e "Не удалось выдать права на базу данных пользователю ${RED}${user}${WHITE}."
-    wait_for_enter
-    exit 1
-  fi
-  echo -e "Права на базу выданы пользователю ${GREEN}${user}${WHITE}"
-
-  if ! rm -rf -- "$site_path" ||
-    ! mv -- "$staging_path" "$site_path"; then
-    rm -rf -- "$staging_path"
-    echo -e "Не удалось заменить ${RED}файлы сайта${WHITE}."
-    echo "База данных уже была пересоздана."
-    wait_for_enter
-    exit 1
+    return 1
   fi
 
-  echo -e "Будет использована учетная запись ${GREEN}${admin_email}${WHITE}"
+  cms_install_staged_files "$staging_path"
   if ! (
-    cd "${site_path}" &&
+    cd "$site_path" &&
       runuser -u "$user" -- "$php_bin" install/cli_install.php install \
-        --username admin \
+        --username "$admin_login" \
         --email "$admin_email" \
         --password "$admin_password" \
         --http_server "$site_url/" \
@@ -1246,182 +1190,106 @@ install_opencart() {
         --db_username "$user" \
         --db_password "$db_password" \
         --db_database "$folder"
-  ); then
-    echo -e "Установка OpenCart завершилась с ${RED}ошибкой${WHITE}."
+  ) || ! grep -q DB_DATABASE "$site_path/config.php" || ! grep -q DB_DATABASE "$site_path/admin/config.php"; then
+    printf -- "${MSG[cms.install_failed]}\n" "$RED$product$WHITE"
     wait_for_enter
-    exit 1
+    return 1
   fi
-  if ! rm -rf -- "${site_path}/install"; then
-    echo -e "OpenCart установлен, но не удалось удалить папку ${RED}install${WHITE}."
+  if ! rm -rf -- "$site_path/install"; then
+    printf '%s\n' "${MSG[cms_opencart.cleanup_failed]}"
     wait_for_enter
-    exit 1
+    return 1
   fi
 
   echo
-  echo -e "Установка OpenCart ${GREEN}завершена${WHITE}."
+  printf -- "${MSG[cms.installed]}\n" "$GREEN$product$WHITE"
+  printf -- "${MSG[cms.admin]}\n" "$GREEN$admin_login$WHITE"
   wait_for_enter
 }
 
 install_wordpress() {
-  local wp_cli="/usr/local/bin/wp"
-  local wp_cli_tmp
-  local wordpress_download_path
-  local site_url
-  local user
-  local cr
-  local db_password
-  local db_exists
-  local admin_email
-  local admin_password
+  local wp_cli="/usr/local/bin/wp" wp_cli_tmp staging_path
+  local site_url user db_password db_exists admin_email admin_password
 
+  rish_load_messages cms_wordpress || return 1
+  site_url="$(cms_install_site_url "$site_name")"
+  printf -- "${MSG[cms.installing]}\n" "${GREEN}WordPress$WHITE"
+  cms_confirm_install
+
+  if compgen -G "$site_path.rish-install.*" > /dev/null; then
+    printf '%s\n' "${MSG[cms.staging_found]}" "$site_path.rish-install.*"
+    wait_for_enter
+    return 1
+  fi
   if [[ ! -f "$wp_cli" ]]; then
-    echo "WP-CLI не найден. Скачиваем официальный установщик..."
+    printf '%s\n' "${MSG[cms_wordpress.cli_download]}"
     if ! wp_cli_tmp=$(mktemp /tmp/rish-wp-cli.XXXXXX); then
-      echo -e "Не удалось создать временный файл для ${RED}WP-CLI${WHITE}."
+      printf -- "${MSG[cms.temp_failed]}\n" "${RED}WP-CLI$WHITE"
       wait_for_enter
-      exit 1
+      return 1
     fi
     if ! curl -fsSL \
       https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar \
       -o "$wp_cli_tmp"; then
       rm -f -- "$wp_cli_tmp"
-      echo -e "Не удалось скачать ${RED}WP-CLI${WHITE}."
+      printf -- "${MSG[cms.download_failed]}\n" "${RED}WP-CLI$WHITE"
       wait_for_enter
-      exit 1
+      return 1
     fi
-    if ! "$php_bin" "$wp_cli_tmp" --info > /dev/null; then
+    if [[ ! -s "$wp_cli_tmp" ]] || ! "$php_bin" "$wp_cli_tmp" --info > /dev/null; then
       rm -f -- "$wp_cli_tmp"
-      echo -e "Скачанный ${RED}WP-CLI${WHITE} не прошел проверку."
+      printf '%s\n' "${MSG[cms_wordpress.cli_invalid]}"
       wait_for_enter
-      exit 1
+      return 1
     fi
     if ! install -m 755 "$wp_cli_tmp" "$wp_cli"; then
       rm -f -- "$wp_cli_tmp"
-      echo -e "Не удалось установить WP-CLI в ${RED}${wp_cli}${WHITE}."
+      printf -- "${MSG[cms_wordpress.cli_install_failed]}\n" "$RED$wp_cli$WHITE"
       wait_for_enter
-      exit 1
+      return 1
     fi
     rm -f -- "$wp_cli_tmp"
-    echo -e "WP-CLI ${GREEN}установлен${WHITE}."
+    printf '%s\n' "${MSG[cms_wordpress.cli_installed]}"
   elif ! "$php_bin" "$wp_cli" --info > /dev/null; then
-    echo -e "Установленный WP-CLI не работает с ${RED}${php_bin}${WHITE}."
+    printf -- "${MSG[cms_wordpress.cli_incompatible]}\n" "$RED$php_bin$WHITE"
     wait_for_enter
-    exit 1
+    return 1
   fi
 
-  site_url="$(cms_install_site_url "$site_name")"
-
-  if ! user=$(get_site_user "$directory"); then
-    echo -e "Выбран ${RED}неверный${WHITE} каталог для сайта."
+  if ! staging_path=$(mktemp -d "$site_path.rish-install.XXXXXX") ||
+    ! chmod 755 "$staging_path" ||
+    ! chown "$user:$user" "$staging_path"; then
+    rm -rf -- "$staging_path"
+    printf '%s\n' "${MSG[cms_wordpress.prepare_failed]}"
     wait_for_enter
-    exit 1
+    return 1
   fi
-
-  db_password="$(read_user_credential "$user" "MariaDB" "Password")"
-  admin_email="$(read_user_credential "$user" "Default site administrator" "Login")"
-  admin_password="$(read_user_credential "$user" "Default site administrator" "Password")"
-  if [[ -z "$db_password" || -z "$admin_email" || -z "$admin_password" ]]; then
-    echo -e "Не удалось прочитать учетные данные из ${RED}${RISH_CREDENTIALS_DIR}/${user}${WHITE}."
-    wait_for_enter
-    exit 1
-  fi
-
-  if [ -n "$(ls -A "${site_path}")" ]; then
-    echo -e "Удалить содержимое папки ${GREEN}${site_path}${WHITE}?"
-    vertical_menu "current" 2 0 5 "Да" "Нет"
-    cr=$?
-    if (( cr != 0 )); then
-      echo "Установка отменена. Каталог не был изменен."
-      wait_for_enter
-      exit
-    fi
-  fi
-
-  if ! db_exists=$(mariadb -uroot -NBe "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='${folder}'"); then
-    echo -e "Не удалось проверить наличие базы данных ${RED}${folder}${WHITE}."
-    wait_for_enter
-    exit 1
-  fi
-  if [[ -z "$db_exists" ]]; then
-    echo -e "Базы данных с именем ${GREEN}${folder}${WHITE} не существует. Создать?"
-  else
-    echo -e "База данных с именем ${GREEN}${folder}${WHITE} уже существует. Хотите очистить ее?"
-  fi
-  vertical_menu "current" 2 0 5 "Да" "Нет"
-  cr=$?
-  if (( cr != 0 )); then
-    echo "Установка отменена. База данных не была изменена."
-    wait_for_enter
-    exit
-  fi
-
-  if compgen -G "${site_path}.rish-install.*" > /dev/null; then
-    echo -e "Найдены ${RED}временные папки${WHITE} предыдущей установки."
-    echo "Удалите их вручную после проверки содержимого:"
-    echo "${site_path}.rish-install.*"
-    wait_for_enter
-    exit 1
-  fi
-  if ! wordpress_download_path=$(mktemp -d "${site_path}.rish-install.XXXXXX") ||
-    ! chmod 755 "$wordpress_download_path" ||
-    ! chown "${user}:${user}" "$wordpress_download_path"; then
-    rm -rf -- "$wordpress_download_path"
-    echo -e "Не удалось подготовить временную папку для ${RED}WordPress${WHITE}."
-    wait_for_enter
-    exit 1
-  fi
-
-  echo "Скачиваем WordPress..."
+  printf -- "${MSG[cms.download]}\n" "${GREEN}WordPress$WHITE"
   if ! runuser -u "$user" -- "$php_bin" "$wp_cli" core download \
-    --path="$wordpress_download_path"; then
-    rm -rf -- "$wordpress_download_path"
-    echo -e "Не удалось скачать ${RED}WordPress${WHITE}."
+    --path="$staging_path"; then
+    rm -rf -- "$staging_path"
+    printf -- "${MSG[cms.download_failed]}\n" "${RED}WordPress$WHITE"
     wait_for_enter
-    exit 1
+    return 1
+  fi
+  if [[ ! -s "$staging_path/wp-load.php" || ! -s "$staging_path/wp-config-sample.php" ||
+    ! -s "$staging_path/wp-admin/install.php" || ! -s "$staging_path/wp-includes/version.php" ]]; then
+    rm -rf -- "$staging_path"
+    printf '%s\n' "${MSG[cms_wordpress.incomplete]}"
+    wait_for_enter
+    return 1
   fi
 
-  if [[ -n "$db_exists" ]]; then
-    if ! mariadb-admin -f -u root drop "${folder}"; then
-      rm -rf -- "$wordpress_download_path"
-      echo -e "При удалении базы данных ${RED}${folder}${WHITE} произошли ${RED}ошибки${WHITE}"
-      wait_for_enter
-      exit 1
-    fi
-    echo -e "База данных ${GREEN}${folder}${WHITE} удалена"
-  fi
-  if ! mariadb -u root -e "CREATE DATABASE \`${folder}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"; then
-    rm -rf -- "$wordpress_download_path"
-    echo -e "Не удалось создать базу данных ${RED}${folder}${WHITE}."
-    wait_for_enter
-    exit 1
-  fi
-  echo -e "База mysql с именем ${GREEN}${folder}${WHITE} создана"
-  if ! mariadb -uroot -e "GRANT ALL PRIVILEGES ON \`${folder}\`.* TO '${user}'@'localhost'; FLUSH PRIVILEGES;"; then
-    rm -rf -- "$wordpress_download_path"
-    echo -e "Не удалось выдать права на базу данных пользователю ${RED}${user}${WHITE}."
-    wait_for_enter
-    exit 1
-  fi
-  echo -e "Права на базу выданы пользователю ${GREEN}${user}${WHITE}"
-
-  if ! rm -rf -- "$site_path" ||
-    ! mv -- "$wordpress_download_path" "$site_path"; then
-    rm -rf -- "$wordpress_download_path"
-    echo -e "Не удалось заменить ${RED}файлы сайта${WHITE}."
-    echo "База данных уже была пересоздана."
-    wait_for_enter
-    exit 1
-  fi
-
+  cms_install_staged_files "$staging_path"
   if ! runuser -u "$user" -- "$php_bin" "$wp_cli" config create \
     --path="$site_path" \
     --dbname="$folder" \
     --dbuser="$user" \
     --dbpass="$db_password" \
     --dbhost=localhost; then
-    echo -e "Не удалось создать ${RED}wp-config.php${WHITE}."
+    printf '%s\n' "${MSG[cms_wordpress.config_failed]}"
     wait_for_enter
-    exit 1
+    return 1
   fi
   if ! runuser -u "$user" -- "$php_bin" "$wp_cli" core install \
     --path="$site_path" \
@@ -1431,22 +1299,19 @@ install_wordpress() {
     --admin_password="$admin_password" \
     --admin_email="$admin_email" \
     --skip-email; then
-    echo -e "Установка WordPress завершилась с ${RED}ошибкой${WHITE}."
+    printf -- "${MSG[cms.install_failed]}\n" "${RED}WordPress$WHITE"
     wait_for_enter
-    exit 1
+    return 1
   fi
   if ! runuser -u "$user" -- "$php_bin" "$wp_cli" language core install ru_RU \
     --path="$site_path" \
     --activate; then
-    echo -e "Не удалось включить русский язык ${RED}WordPress${WHITE}."
-    echo "Основная установка WordPress завершена успешно."
-    wait_for_enter
-    return
+    printf '%s\n' "${MSG[cms_wordpress.language_failed]}"
+    printf -- "${MSG[cms.main_success]}\n" "${GREEN}WordPress$WHITE"
+  else
+    printf -- "\n${MSG[cms.installed]}\n" "${GREEN}WordPress$WHITE"
   fi
-
-  echo
-  echo -e "Установка WordPress ${GREEN}завершена${WHITE}."
-  echo -e "Будет использована учетная запись ${GREEN}${admin_email}${WHITE}"
+  printf -- "${MSG[cms.admin]}\n" "$GREEN$admin_email$WHITE"
   wait_for_enter
 }
 

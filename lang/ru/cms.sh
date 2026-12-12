@@ -31,3 +31,7 @@ MSG[cms.staging_found]='Остались временные папки пред�
 MSG[cms.install_failed]='Не удалось установить %s.'
 MSG[cms.installed]='Установка %s завершена.'
 MSG[cms.main_success]='Основная установка %s завершена успешно.'
+MSG[cms.installing]='Установка %s'
+MSG[cms.download]='Скачиваем %s…'
+MSG[cms.download_failed]='Не удалось скачать %s.'
+MSG[cms.temp_failed]='Не удалось создать временный файл для %s.'

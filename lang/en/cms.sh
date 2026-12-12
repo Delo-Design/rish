@@ -31,3 +31,7 @@ MSG[cms.staging_found]='Temporary folders from a previous installation remain. C
 MSG[cms.install_failed]='Could not install %s.'
 MSG[cms.installed]='%s installation complete.'
 MSG[cms.main_success]='The main %s installation succeeded.'
+MSG[cms.installing]='Installing %s'
+MSG[cms.download]='Downloading %s…'
+MSG[cms.download_failed]='Could not download %s.'
+MSG[cms.temp_failed]='Could not create a temporary file for %s.'
