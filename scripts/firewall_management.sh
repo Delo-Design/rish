@@ -410,30 +410,32 @@ rish_fw_whitelist_guard_file() (
 )
 
 rish_fw_whitelist_template() {
-  cat <<'TEXT'
-# Белый список RISH
+  local invalid_types edit_hint
+  printf -v invalid_types -- "${MSG[firewall.allowlist.invalid_types]}" '%eth0'
+  printf -v edit_hint -- "${MSG[firewall.allowlist.edit]}" "${MSG[firewall.menu.whitelist]}"
+  cat <<TEXT
+# ${MSG[firewall.allowlist.title]}
 #
-# Указанные адреса исключаются из анализа активных IP
-# и из блокировок RISH, включая блокировку сервера.
-# Доступ по портам определяется настройками firewalld.
+# ${MSG[firewall.allowlist.scope]}
+# ${MSG[firewall.allowlist.restrictions]}
+# ${MSG[firewall.allowlist.ports]}
 #
-# Добавляйте один IPv4, IPv6 или подсеть CIDR на строку.
-# Подсеть исключает из анализа и блокировок все её адреса.
-# После символа # можно написать пояснение.
-# Пустые строки и комментарии игнорируются.
-# Default route /0, неопределённые адреса, loopback,
-# multicast и IPv6 zone ID (например %eth0) не допускаются.
+# ${MSG[firewall.allowlist.line]}
+# ${MSG[firewall.allowlist.subnet]}
+# ${MSG[firewall.allowlist.comments]}
+# ${MSG[firewall.allowlist.invalid_ranges]}
+# $invalid_types
 #
-# Примеры закомментированы. Добавьте свои адреса ниже:
-# 203.0.113.10       # Мой внешний IP
-# 198.51.100.0/24    # Доверенная подсеть
-# 2001:db8::10       # Доверенный IPv6
+# ${MSG[firewall.allowlist.examples]}
+# 203.0.113.10       # ${MSG[firewall.allowlist.example_ip]}
+# 198.51.100.0/24    # ${MSG[firewall.allowlist.example_subnet]}
+# 2001:db8::10       # ${MSG[firewall.allowlist.example_ipv6]}
 #
-# Изменяйте список через пункт «Редактирование белого списка».
-# Сохраните файл и закройте редактор для применения.
-# При ошибке в адресах изменения не применяются.
-# Удаление из белого списка разрешает будущие блокировки;
-# ранее снятые блокировки автоматически не возвращаются.
+# $edit_hint
+# ${MSG[firewall.allowlist.save]}
+# ${MSG[firewall.allowlist.check]}
+# ${MSG[firewall.allowlist.remove]}
+# ${MSG[firewall.allowlist.no_restore]}
 
 TEXT
 }
@@ -447,14 +449,14 @@ rish_fw_whitelist_apply() (
   local -a whitelist_changes=()
   rish_fw_active && rish_fw_lock || return 1
   rish_fw_secure_path "$RISH_FW_WHITELIST" || return 1
-  [[ ! -e "$RISH_FW_WHITELIST" || -f "$RISH_FW_WHITELIST" ]] || return 1
+  [[ ! -e "$RISH_FW_WHITELIST" || -f "$RISH_FW_WHITELIST" ]] || { rish_fw_error "${MSG[common.file_unavailable]}" "$RISH_FW_WHITELIST"; return 1; }
   umask 077
-  work=$(mktemp -d) || return 1
+  work=$(mktemp -d) || { rish_fw_error "${MSG[common.temp_dir_failed]}"; return 1; }
   trap 'rm -rf -- "$work"' EXIT
   : >"$work/old-document" || return 1
   if [[ -e "$RISH_FW_WHITELIST" ]]; then cp -- "$RISH_FW_WHITELIST" "$work/old-document" || return 1; fi
   if [[ -n "$expected" ]] && ! cmp -s "$expected" "$work/old-document"; then
-    rish_fw_error "Белый список изменился в другой сессии. Откройте редактор заново."
+    rish_fw_error "${MSG[firewall.allowlist.changed]}"
     return 1
   fi
   cp -- "$candidate" "$work/document" || return 1
@@ -465,7 +467,7 @@ rish_fw_whitelist_apply() (
     rish_fw_server_lock_refresh || return 1
     if [[ "$RISH_FW_SERVER_LOCK_STATE" != off ]]; then
       cat -- "$work/old-error" >&2
-      rish_fw_error "Для исправления повреждённого белого списка сначала снимите блокировку сервера."
+      rish_fw_error "${MSG[firewall.allowlist.repair]}"
       return 1
     fi
     : >"$work/old-white" || return 1
@@ -490,7 +492,7 @@ rish_fw_whitelist_apply() (
         rish_fw_normalize "$item/raw-$mode" "$item/$mode" preserve || return 1
       done
       if ! cmp -s "$item/state-runtime" "$item/state-permanent" || ! cmp -s "$item/runtime" "$item/permanent"; then
-        rish_fw_error "Список ${id}, IPv${family}: действующие и сохранённые данные различаются. Сначала требуется сверка."
+        rish_fw_error "${MSG[firewall.allowlist.list_mismatch]}" "$id" "$family"
         return 1
       fi
       rish_fw_whitelist_filter "$item/permanent" "$item/desired" || return 1
@@ -500,7 +502,7 @@ rish_fw_whitelist_apply() (
         [[ -f "$path" ]] && cp -- "$path" "$item/file" || return 1
         rish_fw_normalize "$path" "$item/file-normalized" preserve || return 1
         if [[ $(cat "$item/state-permanent") == 0 ]] && ! cmp -s "$item/file-normalized" "$item/permanent"; then
-          rish_fw_error "Файл списка ${id}, IPv${family} отличается от firewalld. Сначала требуется сверка."
+          rish_fw_error "${MSG[firewall.allowlist.file_mismatch]}" "$id" "$family"
           return 1
         fi
         rish_fw_whitelist_filter "$item/file-normalized" "$item/new-file" || return 1
@@ -533,10 +535,11 @@ rish_fw_whitelist_apply() (
   fi
   if [[ "$failed" == 0 ]]; then
     rish_fw_ui_changed || true
-    printf 'Белый список %sприменён и сохранён%s.\n' "$RISH_FW_GREEN" "$RISH_FW_RESET"
-    rish_fw_field "Файл" "$RISH_FW_WHITELIST"
+    printf '%s\n' "${MSG[firewall.allowlist.saved]}"
+    rish_fw_field "${MSG[common.file]}" "$RISH_FW_WHITELIST"
     return 0
   fi
+  rish_fw_error "${MSG[firewall.allowlist.rollback]}"
   RISH_FW_WHITELIST_SOURCE="$work/old-white"
   if [[ "$isolation_changed" == 1 ]]; then rish_fw_server_lock_whitelist_apply || rollback_failed=1; fi
   if [[ "$temporary_changed" == 1 ]]; then rish_fw_temporary_restore "$work/old-ledger" || rollback_failed=1; fi
@@ -555,28 +558,34 @@ rish_fw_whitelist_apply() (
         cmp -s "$item/$mode" "$item/verify" || rollback_failed=1
     done
   done
-  rish_fw_error "Белый список не сохранён; выполнен откат изменений блокировок."
-  [[ "$rollback_failed" == 0 ]] || rish_fw_error "Полный откат не подтверждён. Проверьте списки блокировок и состояние блокировки сервера."
+  [[ "$rollback_failed" == 0 ]] || rish_fw_error "${MSG[firewall.allowlist.rollback_failed]}"
   return 1
 )
 
 rish_fw_whitelist_edit() (
-  local work choice
-  command -v mcedit >/dev/null 2>&1 || { rish_fw_error "Редактор mcedit не найден."; return 1; }
+  local work choice initial
+  command -v mcedit >/dev/null 2>&1 || { rish_fw_error "${MSG[common.command_missing]}" mcedit; return 1; }
   rish_fw_paths && rish_fw_secure_path "$RISH_FW_WHITELIST" || return 1
-  work=$(mktemp -d) || return 1
+  work=$(mktemp -d) || { rish_fw_error "${MSG[common.temp_dir_failed]}"; return 1; }
   trap 'rm -rf -- "$work"' EXIT
-  : >"$work/original" || return 1
+  initial="$work/original"
   if [[ -e "$RISH_FW_WHITELIST" ]]; then
-    [[ -f "$RISH_FW_WHITELIST" ]] && cp -- "$RISH_FW_WHITELIST" "$work/original" || return 1
-    cp -- "$work/original" "$work/edit.txt" || return 1
-  else rish_fw_whitelist_template >"$work/edit.txt" || return 1; fi
+    [[ -f "$RISH_FW_WHITELIST" ]] && cp -- "$RISH_FW_WHITELIST" "$work/original" || {
+      rish_fw_error "${MSG[common.file_unavailable]}" "$RISH_FW_WHITELIST"; return 1;
+    }
+  else
+    # An untouched template is not a request to create the allowlist.
+    : >"$work/original" || return 1
+    initial="$work/template"
+    rish_fw_whitelist_template >"$initial" || return 1
+  fi
+  cp -- "$initial" "$work/edit.txt" || return 1
   while true; do
-    mcedit "$work/edit.txt" || return 1
-    cmp -s "$work/original" "$work/edit.txt" && return 0
+    mcedit "$work/edit.txt" || { rish_fw_error "${MSG[common.command_failed]}" mcedit; return 1; }
+    cmp -s "$initial" "$work/edit.txt" && return 0
     if rish_fw_whitelist_apply "$work/edit.txt" "$work/original"; then return 0; fi
     choice=0
-    vertical_menu current 2 0 32 default=0 "Отмена" "Вернуться в редактор" || choice=$?
+    vertical_menu current 2 0 32 default=0 "${MSG[common.cancel]}" "${MSG[common.return_to_editor]}" || choice=$?
     [[ "$choice" == 1 ]] || return 1
   done
 )
@@ -585,23 +594,25 @@ rish_fw_whitelist_add_peer() (
   local peer work RISH_FW_WHITELIST_SOURCE
   peer=$(rish_fw_server_lock_peer) || return 1
   rish_fw_paths && rish_fw_secure_path "$RISH_FW_WHITELIST" || return 1
-  work=$(mktemp -d) || return 1
+  work=$(mktemp -d) || { rish_fw_error "${MSG[common.temp_dir_failed]}"; return 1; }
   trap 'rm -rf -- "$work"' EXIT
   : >"$work/original" || return 1
   if [[ -e "$RISH_FW_WHITELIST" ]]; then
-    [[ -f "$RISH_FW_WHITELIST" ]] && cp -- "$RISH_FW_WHITELIST" "$work/original" || return 1
+    [[ -f "$RISH_FW_WHITELIST" ]] && cp -- "$RISH_FW_WHITELIST" "$work/original" || {
+      rish_fw_error "${MSG[common.file_unavailable]}" "$RISH_FW_WHITELIST"; return 1;
+    }
     cp -- "$work/original" "$work/edit" || return 1
   else rish_fw_whitelist_template >"$work/edit" || return 1; fi
   printf '%s\n' "$peer" >"$work/peer" || return 1
   RISH_FW_WHITELIST_SOURCE="$work/original"
   rish_fw_whitelist_filter "$work/peer" "$work/remaining" || return 1
   if [[ ! -s "$work/remaining" ]]; then
-    printf 'IP %s%s%s уже входит в белый список.\n' "$RISH_FW_GREEN" "$peer" "$RISH_FW_RESET"
+    printf -- "${MSG[firewall.allowlist.already]}\n" "$RISH_FW_GREEN$peer$RISH_FW_RESET"
     return 0
   fi
-  printf '\n%s # Текущий SSH-IP\n' "$peer" >>"$work/edit" || return 1
+  printf '\n%s # %s\n' "$peer" "${MSG[firewall.allowlist.peer_comment]}" >>"$work/edit" || return 1
   rish_fw_whitelist_apply "$work/edit" "$work/original" || return 1
-  rish_fw_field "Добавленный IP" "$peer"
+  rish_fw_field "${MSG[firewall.allowlist.added]}" "$peer"
 )
 
 rish_fw_ip_lookup() {
@@ -1050,26 +1061,33 @@ rish_fw_set_rule() {
 # Keep its journal after expiry/reload until old firewalld timeout handles have
 # been cancelled; reusing an identical rule with an orphan timer is unsafe.
 rish_fw_server_lock_peer() {
-  python3 - "${SSH_CONNECTION:-}" "${SSH_CLIENT:-}" <<'PY'
+  python3 - "${SSH_CONNECTION:-}" "${SSH_CLIENT:-}" "${MSG[firewall.peer.missing]}" "${MSG[firewall.peer.invalid]}" \
+    "${MSG[firewall.peer.server_invalid]}" "${MSG[firewall.peer.ports]}" "${MSG[firewall.peer.failed]}" <<'PY'
 import ipaddress, sys
+connection, client, missing, invalid, server_invalid, bad_ports, failed = sys.argv[1:]
 try:
-    connection, client = sys.argv[1:]
     parts = (connection or client).split()
     if len(parts) != (4 if connection else 3):
-        raise ValueError('нет достоверного SSH-контекста')
-    peer = ipaddress.ip_address(parts[0])
+        raise ValueError(missing)
+    try:
+        peer = ipaddress.ip_address(parts[0])
+    except ValueError:
+        raise ValueError(invalid) from None
     if '%' in parts[0] or peer.is_unspecified or peer.is_multicast:
-        raise ValueError('недопустимый адрес SSH-клиента')
+        raise ValueError(invalid)
     ports = (parts[1], parts[3]) if connection else (parts[1], parts[2])
     if any(not value.isdigit() or not 1 <= int(value) <= 65535 for value in ports):
-        raise ValueError('некорректные порты SSH-контекста')
+        raise ValueError(bad_ports)
     if connection:
-        ipaddress.ip_address(parts[2])
+        try:
+            ipaddress.ip_address(parts[2])
+        except ValueError:
+            raise ValueError(server_invalid) from None
     if peer.version == 6 and peer.ipv4_mapped:
         peer = peer.ipv4_mapped
     print(peer)
 except (ValueError, IndexError) as error:
-    print('Не удалось определить IP текущего SSH-подключения: %s.' % error, file=sys.stderr)
+    print(failed % error, file=sys.stderr)
     sys.exit(1)
 PY
 }
@@ -1099,8 +1117,9 @@ rish_fw_server_lock_rules() (
   work=$(mktemp -d) || return 1
   trap 'rm -rf -- "$work"' EXIT
   rish_fw_whitelist_read "$work/whitelist" || return 1
-  python3 - "$peer" "$work/whitelist" >"$work/drops" <<'PY'
+  python3 - "$peer" "$work/whitelist" "${MSG[firewall.lock.exceptions_limit]}" "${MSG[firewall.lock.exceptions_failed]}" >"$work/drops" <<'PY'
 import ipaddress, sys
+limit, failed = sys.argv[3:]
 try:
     peer = ipaddress.ip_address(sys.argv[1])
     protected = [ipaddress.ip_network(str(peer))]
@@ -1110,7 +1129,7 @@ try:
     def add_gap(first, last, address_type):
         for net in ipaddress.summarize_address_range(address_type(first), address_type(last)):
             if len(drops) >= 2048:
-                raise ValueError('белый список требует более 2048 правил ограничения; сократите число отдельных адресов')
+                raise ValueError(limit)
             drops.append(net)
     for version in (4, 6):
         address_type = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
@@ -1127,7 +1146,7 @@ try:
     for net in sorted(drops, key=lambda n: (n.version, int(n.network_address), n.prefixlen)):
         print('rule priority="-32000" family="ipv%d" source address="%s" drop' % (net.version, net))
 except (OSError, UnicodeError, ValueError) as error:
-    print('Не удалось подготовить исключения блокировки сервера: %s.' % error, file=sys.stderr)
+    print(failed % error, file=sys.stderr)
     sys.exit(1)
 PY
   [[ $? == 0 ]] || return 1
@@ -1207,11 +1226,12 @@ PY
 rish_fw_server_lock_zone_check() {
   local expected="$1" current active
   current=$(rish_fw_cmd --get-default-zone) && active=$(rish_fw_cmd --get-active-zones) || return 1
-  [[ "$current" == "$expected" ]] || { rish_fw_error "Рабочая зона изменилась. Откройте раздел firewall заново."; return 1; }
-  python3 - "$expected" "$active" <<'PY'
+  [[ "$current" == "$expected" ]] || { rish_fw_error "${MSG[firewall.lock.zone_changed]}"; return 1; }
+  python3 - "$expected" "$active" "${MSG[firewall.lock.unavailable]}" "${MSG[firewall.lock.invalid_zones]}" \
+    "${MSG[firewall.lock.default_mismatch]}" "${MSG[firewall.lock.invalid_bindings]}" "${MSG[firewall.lock.other_zones]}" <<'PY'
 import re, sys
 try:
-    zone, text = sys.argv[1:]
+    zone, text, unavailable, invalid_zones, default_mismatch, invalid_bindings, other_zones = sys.argv[1:]
     seen = set()
     current = None
     for line in text.splitlines():
@@ -1220,18 +1240,18 @@ try:
         if not line[0].isspace():
             match = re.fullmatch(r'([A-Za-z0-9_.-]+)( \(default\))?', line)
             if not match or match[1] in seen:
-                raise ValueError('неизвестный формат активных зон')
+                raise ValueError(invalid_zones)
             current = match[1]
             if match[2] and current != zone:
-                raise ValueError('несогласованная пометка зоны по умолчанию')
+                raise ValueError(default_mismatch)
             seen.add(current)
         elif current is None or not re.match(r'^\s+(interfaces|sources):', line):
-            raise ValueError('неизвестный формат привязок зоны')
+            raise ValueError(invalid_bindings)
     others = seen - {zone}
     if others:
-        raise ValueError('есть другие активные зоны: ' + ', '.join(sorted(others)))
+        raise ValueError(other_zones % ', '.join(sorted(others)))
 except ValueError as error:
-    print('Блокировка сервера недоступна: %s.' % error, file=sys.stderr)
+    print(unavailable % error, file=sys.stderr)
     sys.exit(1)
 PY
 }
@@ -1322,14 +1342,14 @@ rish_fw_server_lock_preflight() {
   local work="$1" own_peer="${2:-}" output help kind
   rish_fw_active && rish_fw_server_lock_zone_check "$RISH_FW_ZONE" || return 1
   for kind in rules chains passthroughs; do
-    output=$(rish_fw_cmd --direct "--get-all-${kind}") || { rish_fw_error "Не удалось проверить direct-правила."; return 1; }
-    [[ -z "${output//[[:space:]]/}" ]] || { rish_fw_error "Есть direct-правила/цепочки. Блокировка сервера требует отдельной проверки."; return 1; }
+    output=$(rish_fw_cmd --direct "--get-all-${kind}") || { rish_fw_error "${MSG[firewall.lock.direct_failed]}"; return 1; }
+    [[ -z "${output//[[:space:]]/}" ]] || { rish_fw_error "${MSG[firewall.lock.direct_present]}"; return 1; }
   done
   rish_fw_cmd --list-all-zones >"${work}/zones" && rish_fw_cmd --get-icmptypes >"${work}/icmptypes" || return 1
   rish_fw_object_snapshot zones "${work}/zones" >/dev/null || return 1
   help=$(LC_ALL=C rish_fw_cmd --help) || return 1
   grep -Eq '^[[:space:]]*--list-all-zones([[:space:]]|$)' <<<"$help" || {
-    rish_fw_error "Не удалось распознать возможности firewall-cmd. Блокировка отменена."; return 1;
+    rish_fw_error "${MSG[firewall.lock.capabilities_failed]}"; return 1;
   }
   : >"${work}/policies" || return 1
   if grep -Eq '^[[:space:]]*--list-all-policies([[:space:]]|$)' <<<"$help"; then
@@ -1339,9 +1359,17 @@ rish_fw_server_lock_preflight() {
   rish_fw_server_lock_icmptypes >"${work}/required-icmp" || return 1
   : >"${work}/own-rules" || return 1
   [[ -z "$own_peer" ]] || rish_fw_server_lock_owned_rules >"${work}/own-rules" || return 1
-  python3 - "$RISH_FW_ZONE" "$work" <<'PY'
+  python3 - "$RISH_FW_ZONE" "$work" "${MSG[firewall.lock.unavailable]}" \
+    "${MSG[firewall.lock.invalid_header]}" "${MSG[firewall.lock.missing_header]}" \
+    "${MSG[firewall.lock.duplicate_field]}" "${MSG[firewall.lock.unknown_field]}" \
+    "${MSG[firewall.lock.icmp_missing]}" "${MSG[firewall.lock.zone_missing]}" \
+    "${MSG[firewall.lock.zone_forward]}" "${MSG[firewall.lock.rich_forward]}" "${MSG[firewall.lock.priority_conflict]}" \
+    "${MSG[firewall.lock.policy_state]}" "${MSG[firewall.lock.policy_forward]}" "${MSG[firewall.lock.policy_direction]}" \
+    "${MSG[firewall.lock.policy_bypass]}" "${MSG[firewall.lock.policy_rule]}" <<'PY'
 import os, re, shlex, sys
-zone, work = sys.argv[1:]
+(zone, work, unavailable, invalid_header, missing_header, duplicate_field, unknown_field,
+ icmp_missing, zone_missing, zone_forward, rich_forward, priority_conflict,
+ policy_state, policy_forward, policy_direction, policy_bypass, policy_rule) = sys.argv[1:]
 def read(name):
     with open(os.path.join(work, name), encoding='utf-8') as handle:
         return handle.read()
@@ -1353,12 +1381,12 @@ def objects(text):
         if not line[0].isspace():
             match = re.fullmatch(r'([A-Za-z0-9_.-]+)(?: \(([^()]*)\))?', line)
             if not match:
-                raise ValueError('неизвестный заголовок зоны/политики')
+                raise ValueError(invalid_header)
             name = match[1]
             item = {'rules': [], 'attributes': set((match[2] or '').split(', ')) - {''}}
             result[name] = item
         elif item is None:
-            raise ValueError('строка без зоны/политики')
+            raise ValueError(missing_header)
         elif line.strip().startswith('rule '):
             item['rules'].append(shlex.split(line.strip()))
         elif line.strip() == 'rich rules:':
@@ -1366,28 +1394,28 @@ def objects(text):
         elif ':' in line:
             key, value = line.strip().split(':', 1)
             if key in item:
-                raise ValueError('повторное поле конфигурации')
+                raise ValueError(duplicate_field)
             item[key] = value.strip()
         else:
-            raise ValueError('неизвестное поле конфигурации')
+            raise ValueError(unknown_field)
     return result
 try:
     required = set(read('required-icmp').split())
     own_rules = {tuple(sorted(shlex.split(line))) for line in read('own-rules').splitlines()}
     if not required <= set(read('icmptypes').split()):
-        raise ValueError('firewalld не поддерживает необходимые служебные типы ICMPv6')
+        raise ValueError(icmp_missing)
     zones = objects(read('zones'))
     if zone not in zones:
-        raise ValueError('рабочая зона не найдена')
+        raise ValueError(zone_missing)
     for name, item in zones.items():
         if 'forward-ports' not in item or item['forward-ports']:
-            raise ValueError('не подтверждено отсутствие перенаправления портов в зоне ' + name)
+            raise ValueError(zone_forward % name)
         for rule in item['rules']:
             if 'forward-port' in rule:
-                raise ValueError('есть rich-перенаправление портов в зоне ' + name)
+                raise ValueError(rich_forward % name)
             priorities = [int(t.split('=', 1)[1]) for t in rule if t.startswith('priority=')]
             if name == zone and any(p <= -32000 for p in priorities) and tuple(sorted(rule)) not in own_rules:
-                raise ValueError('есть конфликтующее приоритетное правило в зоне ' + name)
+                raise ValueError(priority_conflict % name)
     # Policies precede zones. Permit only the strict service-ICMPv6 shape of
     # the standard host policy; its name alone is not a safety guarantee.
     for name, item in objects(read('policies')).items():
@@ -1395,16 +1423,16 @@ try:
         disable = item.get('disable', 'no')
         if (disable not in ('yes', 'no') or disabled != (disable == 'yes') or
                 disabled and 'active' in item['attributes']):
-            raise ValueError('не удалось подтвердить состояние политики ' + name)
+            raise ValueError(policy_state % name)
         # Since firewalld 2.4, bundled gateway templates are listed even when
         # explicitly disabled. They cannot bypass this host's zone rules.
         if disabled:
             continue
         if item.get('forward-ports') or any('forward-port' in r for r in item['rules']):
-            raise ValueError('есть перенаправление портов в политике ' + name)
+            raise ValueError(policy_forward % name)
         egress = item.get('egress-zones', '').split()
         if not egress or not item.get('ingress-zones'):
-            raise ValueError('не удалось определить направление политики ' + name)
+            raise ValueError(policy_direction % name)
         if 'HOST' not in egress:
             continue
         allowed_fields = {'priority', 'target', 'ingress-zones', 'egress-zones',
@@ -1416,13 +1444,13 @@ try:
                 item['ingress-zones'].split() != ['ANY'] or
                 item.get('masquerade', 'no') != 'no' or
                 any(item.get(k) for k in ('services', 'ports', 'protocols', 'source-ports', 'icmp-blocks'))):
-            raise ValueError('политика может обходить ограничение: ' + name)
+            raise ValueError(policy_bypass % name)
         for rule in item['rules']:
             if (len(rule) != 5 or rule[:3] != ['rule', 'family=ipv6', 'icmp-type'] or
                     not rule[3].startswith('name=') or rule[3][5:] not in required or rule[4] != 'accept'):
-                raise ValueError('нестандартное правило политики ' + name)
+                raise ValueError(policy_rule % name)
 except (OSError, UnicodeError, ValueError) as error:
-    print('Блокировка сервера недоступна: %s.' % error, file=sys.stderr)
+    print(unavailable % error, file=sys.stderr)
     sys.exit(1)
 PY
 }
@@ -1443,7 +1471,7 @@ rish_fw_server_lock_cleanup() {
         1)
           if [[ "$RISH_FW_SERVER_LOCK_EXPIRY" != 0 ]]; then
             if [[ "$cancel_absent" == yes ]]; then
-              rish_fw_clear_orphan_timer "$rule" "проверки состояния блокировки сервера" || return 1
+              rish_fw_clear_orphan_timer "$rule" "${MSG[firewall.menu.lock_status]}" || return 1
             else
               pending_timers=1
             fi
@@ -1521,7 +1549,7 @@ rish_fw_server_lock_add_timed() {
   local rule="$1" expiry="$2" remaining=0 output rc
   if [[ "$expiry" != 0 ]]; then
     remaining=$((expiry - $(rish_fw_now)))
-    ((remaining > 0)) || { rish_fw_error "Срок ограничения сервера уже истёк."; return 1; }
+    ((remaining > 0)) || { rish_fw_error "${MSG[firewall.lock.expired]}"; return 1; }
     [[ "$rule" != *' accept' ]] || remaining=$((remaining + 30))
   fi
   output=$(rish_fw_cmd --zone="$RISH_FW_ZONE" --add-rich-rule="$rule" --timeout="${remaining}s" 2>&1); rc=$?
@@ -1539,7 +1567,7 @@ rish_fw_server_lock_whitelist_apply() (
   rish_fw_lock && rish_fw_server_lock_refresh || return 1
   [[ "$RISH_FW_SERVER_LOCK_STATE" != off ]] || return 0
   [[ "$RISH_FW_SERVER_LOCK_STATE" == active ]] || {
-    rish_fw_error "Сначала проверьте или снимите неполную блокировку сервера."; return 1;
+    rish_fw_error "${MSG[firewall.lock.review]}"; return 1;
   }
   local RISH_FW_ZONE="$RISH_FW_SERVER_LOCK_ZONE"
   peer="$RISH_FW_SERVER_LOCK_IP"; expiry="$RISH_FW_SERVER_LOCK_EXPIRY"
@@ -1583,15 +1611,15 @@ rish_fw_server_lock_whitelist_apply() (
   rish_fw_atomic_file "$work/union" "$RISH_FW_SERVER_LOCK_FILE" || rollback_failed=1
   RISH_FW_SERVER_LOCK_RULES="$union"
   if [[ "$expiry" != 0 && "$expiry" -le "$(rish_fw_now)" ]]; then
-    rish_fw_server_lock_cleanup || rish_fw_error "Очистка истёкшего ограничения не завершена; журнал сохранён."
-    rish_fw_error "Ограничение сервера истекло во время изменения белого списка."
+    rish_fw_server_lock_cleanup || rish_fw_error "${MSG[firewall.lock.cleanup_expired]}"
+    rish_fw_error "${MSG[firewall.lock.expired_on_edit]}"
     return 1
   fi
   for rule in "${attempted_add[@]}"; do
     rish_fw_cmd --zone="$RISH_FW_ZONE" --query-rich-rule="$rule" >/dev/null 2>&1; rc=$?
     case "$rc" in
       0) rish_fw_remove_rule_checked "$rule" || rollback_failed=1 ;;
-      1) [[ "$expiry" == 0 ]] || rish_fw_clear_orphan_timer "$rule" "блокировки сервера" || rollback_failed=1 ;;
+      1) [[ "$expiry" == 0 ]] || rish_fw_clear_orphan_timer "$rule" "${MSG[firewall.menu.lock_status]}" || rollback_failed=1 ;;
       *) rollback_failed=1 ;;
     esac
   done
@@ -1600,7 +1628,7 @@ rish_fw_server_lock_whitelist_apply() (
     case "$rc" in
       0) ;;
       1)
-        if [[ "$expiry" != 0 ]] && ! rish_fw_clear_orphan_timer "$rule" "блокировки сервера"; then
+        if [[ "$expiry" != 0 ]] && ! rish_fw_clear_orphan_timer "$rule" "${MSG[firewall.menu.lock_status]}"; then
           rollback_failed=1; continue
         fi
         rish_fw_server_lock_add_timed "$rule" "$expiry" || rollback_failed=1 ;;
@@ -1621,9 +1649,9 @@ rish_fw_server_lock_whitelist_apply() (
     rish_fw_atomic_file "$work/original" "$RISH_FW_SERVER_LOCK_FILE" || rollback_failed=1
   fi
   if [[ "$rollback_failed" != 0 ]]; then
-    rish_fw_error "Откат исключений блокировки сервера не подтверждён; журнал сохранён для очистки."
+    rish_fw_error "${MSG[firewall.lock.exceptions_rollback]}"
   fi
-  rish_fw_error "Исключения блокировки сервера не изменены полностью. Белый список не применён."
+  rish_fw_error "${MSG[firewall.lock.exceptions_incomplete]}"
   return 1
 )
 
@@ -2706,9 +2734,10 @@ rish_fw_temporary_whitelist_apply() (
       printf '%s\t%s\t%s\t%s\n' "$fragment" "$zone" "$expiry" "$(rish_fw_temp_rule "$fragment")" >>"$work/desired.active" || return 1
     done <"$work/filtered"
   done <"$work/before.active"
-  python3 - "$work/before" "$work/replacements" "$work/desired.active" "$work/desired" <<'PY'
+  python3 - "$work/before" "$work/replacements" "$work/desired.active" "$work/desired" \
+    "${MSG[firewall.temporary.limit]}" "${MSG[firewall.allowlist.temporary_failed]}" <<'PY'
 import sys
-before, replacements, active, desired = sys.argv[1:]
+before, replacements, active, desired, limit, failed = sys.argv[1:]
 try:
     with open(replacements, encoding='utf-8') as handle:
         replaced = {tuple(line.rstrip('\n').split('\t')) for line in handle}
@@ -2727,13 +2756,13 @@ try:
                 live[key] = row
     rows.update(live)
     if len(rows) > 8192:
-        raise ValueError('после исключения белого списка больше 8192 временных правил')
+        raise ValueError(limit)
     for path, records in ((desired, rows), (active, live)):
         with open(path, 'w', encoding='utf-8') as handle:
             for row in records.values():
                 handle.write('\t'.join(row) + '\n')
 except (ValueError, OSError, UnicodeError) as error:
-    print('Не удалось исключить белый список из временных правил: %s.' % error, file=sys.stderr)
+    print(failed % error, file=sys.stderr)
     sys.exit(1)
 PY
   [[ $? == 0 ]] || return 1

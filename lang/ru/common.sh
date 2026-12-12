@@ -244,3 +244,6 @@ MSG[common.actions_hint]='Enter или щелчок — действия'
 
 MSG[common.before]='Сейчас'
 MSG[common.after]='После применения'
+
+MSG[common.file]='Файл'
+MSG[common.return_to_editor]='Вернуться в редактор'

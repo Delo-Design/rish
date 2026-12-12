@@ -244,3 +244,6 @@ MSG[common.actions_hint]='Press Enter or click for actions'
 
 MSG[common.before]='Current'
 MSG[common.after]='After applying changes'
+
+MSG[common.file]='File'
+MSG[common.return_to_editor]='Return to the editor'
