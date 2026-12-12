@@ -5,6 +5,7 @@ RISH_HOME="${RISH_HOME:-/root/rish}"
 
 # shellcheck source=create_site.sh
 source "${RISH_HOME}/create_site.sh" || { return 1 2>/dev/null || exit 1; }
+rish_load_messages clonesite || { return 1 2>/dev/null || exit 1; }
 
 GREEN="${GREEN:-$'\033[0;32m'}"
 RED="${RED:-$'\033[0;31m'}"
@@ -30,8 +31,8 @@ function add_clone_server() {
   local server_name=""
 
   while true; do
-    echo "Добавляем новый сервер в список доступных для клонирования."
-    read -r -e -p "Введите IP-адрес или hostname сервера-источника (Enter для выхода): " ip_address
+    printf '%s\n' "${MSG[clone.adding]}"
+    read -r -e -p "${MSG[clone.address]} " ip_address || return 1
     if [[ -z "$ip_address" ]]; then
       echo -e -n "${WHITE}${CURSORUP}${ERASEUNTILLENDOFLINE}"
       return 1
@@ -39,72 +40,83 @@ function add_clone_server() {
 
     # shellcheck disable=SC2016
     if timeout 5 bash -c ':</dev/tcp/$1/22' _ "$ip_address" 2>/dev/null; then
-      echo -e "SSH/TCP порт 22 на ${GREEN}${ip_address}${WHITE} доступен."
+      printf -- "${MSG[clone.reachable]}\n" "$GREEN$ip_address$WHITE"
       break
     fi
 
-    echo -e "SSH/TCP порт 22 на ${RED}${ip_address}${WHITE} недоступен. ICMP/ping не используется."
+    printf -- "${MSG[clone.unreachable]}\n" "$RED$ip_address$WHITE"
   done
 
   echo
-  echo "Как назвать это подключение в списке серверов?"
-  echo "Название сохранится на текущем сервере и не влияет на сервер-источник."
-  echo "Допустимы латинские буквы, цифры, точка и дефис."
-  read -r -e -p "Название подключения: " server_name
+  printf '%s\n' "${MSG[clone.name_hint]}"
+  printf '%s\n' "${MSG[clone.local_name]}"
+  printf '%s\n' "${MSG[clone.name_chars]}"
+  read -r -e -p "${MSG[clone.name]} " server_name || return 1
   while true; do
     if [[ -z "$server_name" ]]; then
       echo -e -n "${WHITE}${CURSORUP}${ERASEUNTILLENDOFLINE}"
       return 1
     fi
     if [[ "$server_name" =~ $regex ]]; then
-      if grep -q -E "^[[:space:]]*Host[[:space:]]+${server_name}([[:space:]]|$)" "$HOME/.ssh/config" 2>/dev/null; then
-        echo -e "SSH host ${RED}${server_name}${WHITE} уже существует. Введите другое имя:"
-        read -r -e -p " " server_name
+      if awk -v name="$server_name" 'tolower($1) == "host" && tolower($2) == tolower(name) { found=1 } END { exit !found }' "$HOME/.ssh/config"; then
+        printf -- "${MSG[clone.host_exists]}\n" "$RED$server_name$WHITE"
+        read -r -e -p " " server_name || return 1
         continue
       fi
       break
     fi
-    echo -e "Имя ${RED}${server_name}${WHITE} некорректное. Введите другое имя:"
-    read -r -e -p " " server_name
+    printf -- "${MSG[clone.name_invalid]}\n" "$RED$server_name$WHITE"
+    read -r -e -p " " server_name || return 1
   done
 
   local comment
   comment="$(hostname)"
-  echo -e -n "${WHITE}Укажите комментарий для ключа:${GREEN}"
-  read -r -e -p " " -i "$comment" comment
-  echo -e "${WHITE}"
+  printf '%s' "${MSG[clone.comment]}$GREEN"
+  read -r -e -p " " -i "$comment" comment || { printf '%s\n' "$WHITE"; return 1; }
+  printf '%s\n' "$WHITE"
 
-  mkdir -p "$HOME/.ssh"
-  touch "$HOME/.ssh/config"
-  ssh-keygen -t ed25519 -C "$comment" -f "$HOME/.ssh/${server_name}-key" -N ''
-  {
+  local key="$HOME/.ssh/${server_name}-key" public_key
+  if [[ -e "$key" || -e "$key.pub" ]]; then
+    printf -- "${MSG[clone.key_exists]}\n" "$YELLOW$key$WHITE"
+    return 1
+  fi
+  if ! ssh-keygen -q -t ed25519 -C "$comment" -f "$key" -N '' ||
+    ! IFS= read -r public_key < "$key.pub" || [[ -z "$public_key" ]]; then
+    printf -- "${MSG[clone.key_failed]}\n" "$RED$server_name$WHITE" >&2
+    return 1
+  fi
+  if ! {
     echo
     echo "Host ${server_name}"
     echo "    Hostname ${ip_address}"
     echo "    User root"
     echo "    Compression yes"
     echo "    IdentityFile ~/.ssh/${server_name}-key"
-  } >> "$HOME/.ssh/config"
+  } >> "$HOME/.ssh/config"; then
+    printf -- "${MSG[common.write_failed]}\n" "$RED$HOME/.ssh/config$WHITE" >&2
+    return 1
+  fi
 
-  echo "Скопируйте команду на удаленный сервер после подключения:"
-  echo -e "${GREEN}echo '$(cat "$HOME/.ssh/${server_name}-key.pub")' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys${WHITE}"
-  echo "После этого можно продолжить клонирование."
+  printf '%s\n' "${MSG[clone.install_key]}"
+  printf "%secho %q >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys%s\n" "$GREEN" "$public_key" "$WHITE"
+  printf '%s\n' "${MSG[clone.key_done]}"
 }
 
 function select_clone_server() {
   local count choice
   local -a servers=()
 
-  mkdir -p "$HOME/.ssh"
-  touch "$HOME/.ssh/config"
+  if [[ ! -f "$HOME/.ssh/config" ]] && { ! mkdir -p "$HOME/.ssh" || ! touch "$HOME/.ssh/config"; }; then
+    printf -- "${MSG[common.write_failed]}\n" "$RED$HOME/.ssh/config$WHITE" >&2
+    return 1
+  fi
 
   while true; do
-    mapfile -t servers < <(awk '$1 == "Host" && $2 != "*" { print $2 }' "$HOME/.ssh/config" | sort)
+    mapfile -t servers < <(awk 'tolower($1) == "host" && NF > 1 && $2 != "*" { print $2 }' "$HOME/.ssh/config" | sort)
     count="${#servers[@]}"
-    servers+=("Добавить сервер")
-    servers+=("Выйти")
+    servers+=("${MSG[clone.add_server]}" "${MSG[common.exit]}")
 
-    echo "Выберите сервер-источник:"
+    printf '%s\n' "${MSG[clone.choose_server]}"
     vertical_menu "current" 2 0 40 "${servers[@]}"
     choice=$?
     if (( choice == 255 )); then
@@ -124,13 +136,13 @@ function select_clone_server() {
 function check_clone_ssh_access() {
   local host="$1"
 
-  echo -e "Проверяем SSH-доступ к ${GREEN}${host}${WHITE}."
+  printf -- "${MSG[clone.checking]}\n" "$GREEN$host$WHITE"
   if ssh -q -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 "$host" 'exit 0'; then
     return 0
   fi
 
-  echo -e "Подключиться к серверу ${RED}${host}${WHITE} по SSH не удалось."
-  echo "Проверка выполнялась прямым SSH/TCP-подключением, без ping."
+  printf -- "${MSG[clone.ssh_failed]}\n" "$RED$host$WHITE"
+  printf '%s\n' "${MSG[clone.ssh_direct]}"
   return 1
 }
 
@@ -142,7 +154,7 @@ function format_document_root_label() {
   local document_root="$1"
 
   if [[ -z "$document_root" ]]; then
-    printf 'site_root'
+    printf '%s' "${MSG[common.site_root]}"
   else
     printf '/%s' "${document_root#/}"
   fi
@@ -159,7 +171,7 @@ function format_php_label() {
   elif [[ -n "$php_full_version" ]]; then
     printf '%s' "$php_full_version"
   else
-    printf 'не определен'
+    printf '%s' "${MSG[common.unknown]}"
   fi
 }
 
@@ -233,9 +245,9 @@ function print_clone_boxes_side_by_side() {
   printf -v arrow_space '%*s' "${#arrow}" ''
   needed_columns=$((left_width + ${#gap} + ${#arrow} + ${#gap} + ${#right_lines_ref[0]}))
   if [[ "$terminal_columns" =~ ^[0-9]+$ ]] && (( terminal_columns > 0 && needed_columns > terminal_columns )); then
-    printf '%b\n' "${left_lines_ref[@]}"
+    printf '%s\n' "${left_lines_ref[@]}"
     echo
-    printf '%b\n' "${right_lines_ref[@]}"
+    printf '%s\n' "${right_lines_ref[@]}"
     return
   fi
 
@@ -246,7 +258,7 @@ function print_clone_boxes_side_by_side() {
     else
       connector="${gap}${arrow_space}${gap}"
     fi
-    printf '%b%s%b\n' "${left_lines_ref[$i]}" "$connector" "${right_lines_ref[$i]}"
+    printf '%s%s%s\n' "${left_lines_ref[$i]}" "$connector" "${right_lines_ref[$i]}"
   done
 }
 
@@ -254,22 +266,22 @@ function print_source_summary_box() {
   local -a source_lines=()
 
   build_source_summary_box_lines source_lines
-  printf '%b\n' "${source_lines[@]}"
+  printf '%s\n' "${source_lines[@]}"
 }
 
 function build_source_summary_box_lines() {
   local result_var="$1"
-  local db_label="нет"
+  local db_label="${MSG[common.none]}"
 
   if [[ "$CLONE_REMOTE_HAS_DB" == "1" ]]; then
     db_label="$CLONE_REMOTE_SITE"
   fi
 
-  build_clone_box_lines "$result_var" "Источник" \
-    "Сайт: ${GREEN}${CLONE_REMOTE_SITE}${WHITE} (${CLONE_REMOTE_USER})" \
+  build_clone_box_lines "$result_var" "${MSG[clone.source]}" \
+    "$(printf -- "${MSG[common.site]}" "$GREEN$CLONE_REMOTE_SITE$WHITE") ($CLONE_REMOTE_USER)" \
     "DocumentRoot: $(format_document_root_label "$CLONE_REMOTE_DOCUMENT_ROOT_REL")" \
     "PHP: $(format_php_label "$CLONE_REMOTE_PHP_VERSION" "$CLONE_REMOTE_PHP_FULL_VERSION")" \
-    "База данных: ${db_label}"
+    "$(printf -- "${MSG[common.database]}" "$db_label")"
 }
 
 function print_target_summary_box() {
@@ -278,7 +290,7 @@ function print_target_summary_box() {
   local -a target_lines=()
 
   build_target_summary_box_lines target_lines "$php_label" "$php_full_version"
-  printf '%b\n' "${target_lines[@]}"
+  printf '%s\n' "${target_lines[@]}"
 }
 
 function build_target_summary_box_lines() {
@@ -286,28 +298,32 @@ function build_target_summary_box_lines() {
   local php_label="$2"
   local php_full_version="$3"
 
-  build_clone_box_lines "$result_var" "Цель" \
-    "Сайт: ${GREEN}${CLONE_LOCAL_SITE}${WHITE} (${CLONE_LOCAL_USER})" \
+  local db_label="${MSG[common.none]}"
+  if [[ "$CLONE_REMOTE_HAS_DB" == 1 ]]; then
+    db_label="$CLONE_LOCAL_SITE"
+  fi
+  build_clone_box_lines "$result_var" "${MSG[clone.target]}" \
+    "$(printf -- "${MSG[common.site]}" "$GREEN$CLONE_LOCAL_SITE$WHITE") ($CLONE_LOCAL_USER)" \
     "DocumentRoot: $(format_document_root_label "$CLONE_REMOTE_DOCUMENT_ROOT_REL")" \
     "PHP: $(format_php_label "$php_label" "$php_full_version")" \
-    "База данных: ${CLONE_LOCAL_SITE}"
+    "$(printf -- "${MSG[common.database]}" "$db_label")"
 }
 
 function print_target_database_summary_box() {
   local -a target_lines=()
 
   build_target_database_summary_box_lines target_lines
-  printf '%b\n' "${target_lines[@]}"
+  printf '%s\n' "${target_lines[@]}"
 }
 
 function build_target_database_summary_box_lines() {
   local result_var="$1"
 
-  build_clone_box_lines "$result_var" "Цель" \
-    "Сайт: ${GREEN}${CLONE_LOCAL_SITE}${WHITE} (${CLONE_LOCAL_USER})" \
+  build_clone_box_lines "$result_var" "${MSG[clone.target]}" \
+    "$(printf -- "${MSG[common.site]}" "$GREEN$CLONE_LOCAL_SITE$WHITE") ($CLONE_LOCAL_USER)" \
     "DocumentRoot: -" \
     "PHP: -" \
-    "База данных: ${CLONE_LOCAL_SITE}"
+    "$(printf -- "${MSG[common.database]}" "$CLONE_LOCAL_SITE")"
 }
 
 function print_clone_summary_pair() {
@@ -357,21 +373,23 @@ function select_remote_site() {
   local -a site_names=()
   local -a site_users=()
 
-  echo -e "Получаем список сайтов удаленного сервера ${GREEN}${host}${WHITE}."
-  mapfile -t sites < <(
-    ssh "$host" 'for site in /var/www/*/www/*; do
+  printf -- "${MSG[clone.list_sites]}\n" "$GREEN$host$WHITE"
+  local listing
+  if ! listing="$(ssh "$host" 'for site in /var/www/*/www/*; do
       [ -d "$site" ] || continue
       case "$(basename "$site")" in 000-default) continue ;; esac
       user="${site#/var/www/}"
       user="${user%%/*}"
       printf "%s\t%s\n" "$(basename "$site")" "$user"
-    done' | sort
-  )
-
-  if (( ${#sites[@]} == 0 )); then
-    echo -e "На сервере ${YELLOW}${host}${WHITE} сайты в /var/www/<user>/www не найдены."
+    done')"; then
+    printf -- "${MSG[clone.list_failed]}\n" "$RED$host$WHITE" >&2
     return 1
   fi
+  if [[ -z "$listing" ]]; then
+    printf -- "${MSG[clone.no_sites]}\n" "$YELLOW$host$WHITE"
+    return 1
+  fi
+  mapfile -t sites < <(sort <<< "$listing")
 
   for site_entry in "${sites[@]}"; do
     site_name="${site_entry%%$'\t'*}"
@@ -398,7 +416,7 @@ function select_remote_site() {
 
   CLONE_REMOTE_SITE="${site_names[$choice]}"
   if ! validate_site_name "$CLONE_REMOTE_SITE"; then
-    echo -e "Выбранная папка ${RED}${CLONE_REMOTE_SITE}${WHITE} не является корректным именем сайта."
+    printf -- "${MSG[clone.invalid_folder]}\n" "$RED$CLONE_REMOTE_SITE$WHITE"
     return 1
   fi
   CLONE_REMOTE_USER="${site_users[$choice]}"
@@ -443,7 +461,9 @@ if [ -n "$vhost_file" ]; then
   ssl_files="$(awk '$1 ~ /^SSLCertificate(File|KeyFile|ChainFile)$/ { print $2 }' "$vhost_file" | paste -sd "," -)"
 fi
 has_db=0
-if mariadb -N -e "SHOW DATABASES LIKE '${site}'" 2>/dev/null | grep -Fxq "$site"; then
+if ! db="$(mariadb -N -e "SHOW DATABASES LIKE '${site}'" 2>/dev/null)"; then
+  has_db=error
+elif [[ "$db" == "$site" ]]; then
   has_db=1
 fi
 printf "site_root=%s\n" "$site_root"
@@ -458,11 +478,11 @@ RISH_REMOTE_CLONE_INSPECT
   CLONE_REMOTE_DOCUMENT_ROOT_REL=""
   CLONE_REMOTE_PHP_VERSION=""
   CLONE_REMOTE_PHP_FULL_VERSION=""
-  CLONE_REMOTE_HAS_DB=0
+  CLONE_REMOTE_HAS_DB=""
   CLONE_REMOTE_SSL_FILES=""
 
   if ! inspect_output="$(ssh "$host" "bash -s -- $(remote_shell_quote "$site") $(remote_shell_quote "$user")" <<< "$remote_script")"; then
-    echo -e "Не удалось получить параметры сайта ${RED}${site}${WHITE} с источника ${RED}${host}${WHITE}."
+    printf -- "${MSG[clone.inspect_failed]}\n" "$RED$site$WHITE" "$RED$host$WHITE"
     return 1
   fi
 
@@ -479,21 +499,26 @@ RISH_REMOTE_CLONE_INSPECT
     esac
   done <<< "$inspect_output"
 
+  if [[ "$CLONE_REMOTE_HAS_DB" != 1 && "$CLONE_REMOTE_HAS_DB" != 0 ]]; then
+    printf -- "${MSG[clone.remote_db_failed]}\n" "$RED$site$WHITE" "$RED$host$WHITE" >&2
+    return 1
+  fi
+
   if [[ -z "$vhost_file" ]]; then
-    echo -e "Vhost для ${YELLOW}${site}${WHITE} на источнике не найден. DocumentRoot будет считаться папкой сайта."
+    printf -- "${MSG[clone.no_vhost]}\n" "$YELLOW$site$WHITE"
     CLONE_REMOTE_DOCUMENT_ROOT_REL=""
   elif [[ -z "$document_root" ]]; then
-    echo -e "В vhost ${YELLOW}${vhost_file}${WHITE} не найден DocumentRoot. Перенос прерван."
+    printf -- "${MSG[create_site.unknown_root]}\n" "$RED$vhost_file$WHITE"
     return 1
   elif [[ "$document_root" == "$site_root" ]]; then
     CLONE_REMOTE_DOCUMENT_ROOT_REL=""
   elif [[ "$document_root" == "$site_root/"* ]]; then
     CLONE_REMOTE_DOCUMENT_ROOT_REL="${document_root#"$site_root"/}"
   else
-    echo -e "DocumentRoot источника указывает вне site_root:"
-    echo -e "  site_root: ${YELLOW}${site_root}${WHITE}"
-    echo -e "  DocumentRoot: ${RED}${document_root}${WHITE}"
-    echo "Перенос в первом этапе поддерживает только DocumentRoot внутри site_root."
+    printf '%s\n' "${MSG[clone.outside]}"
+    printf '  %s: %s\n' "${MSG[common.site_root]}" "$YELLOW$site_root$WHITE"
+    printf '  DocumentRoot: %s\n' "$RED$document_root$WHITE"
+    printf '%s\n' "${MSG[clone.inside_only]}"
     return 1
   fi
 
@@ -528,10 +553,10 @@ function select_local_user() {
   local -a users=()
 
   echo
-  echo "Выберите пользователя на текущем сервере, куда надо копировать сайт."
+  printf '%s\n' "${MSG[clone.choose_user]}"
   mapfile -t users < <(find /var/www -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | grep -Ev '^(cgi-bin|html)$' | sort)
   if (( ${#users[@]} == 0 )); then
-    echo -e "Локальные пользователи в ${RED}/var/www${WHITE} не найдены."
+    printf -- "${MSG[clone.no_users]}\n" "$RED/var/www$WHITE"
     return 1
   fi
 
@@ -548,21 +573,21 @@ function confirm_local_site_name() {
   local site_name="$proposed"
 
   while true; do
-    echo -e "${WHITE}Подтвердите имя сайта для клонирования:${GREEN}"
-    read -r -e -i "$site_name" site_name
-    echo -e "${WHITE}"
+    printf '%s\n%s' "${MSG[clone.confirm_name]}" "$GREEN"
+    read -r -e -i "$site_name" site_name || site_name=""
+    printf '%s\n' "$WHITE"
 
     if [[ -z "$site_name" ]]; then
       return 1
     fi
     site_name="${site_name,,}"
 
-    if echo "$site_name" | grep -qP '[А-Яа-яЁё]'; then
+    if [[ "$site_name" =~ [А-Яа-яЁё] ]]; then
       local punycode_input
 
       punycode_input="$(idn2 --quiet "$site_name" 2>/dev/null)"
       if [[ -n "$punycode_input" && "$punycode_input" != "$site_name" ]]; then
-        echo -e "${GREEN}${site_name}${WHITE}  --->  ${GREEN}${punycode_input}${WHITE}"
+        printf '%s  --->  %s\n' "$GREEN$site_name$WHITE" "$GREEN$punycode_input$WHITE"
         site_name="$punycode_input"
       fi
     fi
@@ -571,35 +596,40 @@ function confirm_local_site_name() {
       break
     fi
 
-    echo -e "Имя сайта ${RED}${site_name}${WHITE} некорректное."
-    echo -e "Введите корректное имя сайта или очистите строку и нажмите ${YELLOW}Enter${WHITE} для выхода."
+    printf -- "${MSG[create_site.invalid]}\n" "$RED$site_name$WHITE"
+    printf -- "${MSG[clone.retry_name]}\n" "${YELLOW}Enter$WHITE"
   done
 
   CLONE_LOCAL_SITE="$site_name"
 }
 
-function is_directory_empty() {
-  local directory="$1"
-
+function check_clone_target_directory() {
+  local directory="$1" first_entry
+  if [[ -L "$directory" || ( -e "$directory" && ! -d "$directory" ) ]]; then
+    printf -- "${MSG[common.directory_unavailable]}\n" "$RED$directory$WHITE" >&2
+    return 1
+  fi
   [[ -d "$directory" ]] || return 0
-  [[ -z "$(find "$directory" -mindepth 1 -print -quit 2>/dev/null)" ]]
+  if ! first_entry="$(find "$directory" -mindepth 1 -print -quit)"; then
+    printf -- "${MSG[common.directory_unavailable]}\n" "$RED$directory$WHITE" >&2
+    return 1
+  fi
+  [[ -z "$first_entry" ]] || handle_non_empty_target_site_root "$directory"
 }
 
 function handle_non_empty_target_site_root() {
   local site_root="$1"
   local target_action
 
-  echo -e "Целевая папка сайта уже содержит файлы: ${RED}${site_root}${WHITE}"
+  printf -- "${MSG[clone.not_empty]}\n" "$YELLOW$site_root$WHITE"
   vertical_menu "current" 2 0 44 \
-    "Очистить папку и продолжить клонирование" \
-    "Не очищать папку и перезаписать содержимое" \
-    "Выйти"
+    "${MSG[clone.clear]}" "${MSG[clone.overwrite]}" "${MSG[common.exit]}"
   target_action=$?
 
   case "$target_action" in
     0)
       if ! find "$site_root" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; then
-        echo -e "Не удалось очистить папку ${RED}${site_root}${WHITE}."
+        printf -- "${MSG[common.clear_failed]}\n" "$RED$site_root$WHITE"
         return 1
       fi
       CLONE_TARGET_CLEARED=1
@@ -607,7 +637,7 @@ function handle_non_empty_target_site_root() {
     1)
       ;;
     *)
-      echo "Перенос остановлен."
+      printf '%s\n' "${MSG[clone.stopped]}"
       return 1
       ;;
   esac
@@ -628,14 +658,14 @@ function check_existing_vhost_php_available() {
 
   php_label="$(get_local_vhost_php_version "$site_name")"
   if [[ -z "$php_label" ]]; then
-    echo -e "Версию PHP в существующем vhost ${YELLOW}${site_name}.conf${WHITE} определить не удалось."
+    printf -- "${MSG[clone.php_unknown]}\n" "$YELLOW$site_name.conf$WHITE"
     return 1
   fi
 
   php_fpm_bin="/opt/remi/${php_label}/root/usr/sbin/php-fpm"
   if [[ ! -x "$php_fpm_bin" ]]; then
-    echo -e "Существующий сайт ${GREEN}$(format_site_name_label "$site_name")${WHITE} использует ${YELLOW}${php_label}${WHITE}, но PHP-FPM ${RED}${php_label}${WHITE} не установлен."
-    echo -e "Установите ${YELLOW}${php_label}${WHITE} или измените версию PHP сайта перед клонированием."
+    printf -- "${MSG[clone.fpm_missing]}\n" "$GREEN$(format_site_name_label "$site_name")$WHITE" "$YELLOW$php_label$WHITE"
+    printf -- "${MSG[clone.install_php]}\n" "$YELLOW$php_label$WHITE"
     return 1
   fi
 }
@@ -676,28 +706,26 @@ function can_use_existing_target_site() {
   fi
 
   if ! document_root="$(rish_read_vhost_document_roots "$site_name" --inherit "$conf_file")" || [[ -z "$document_root" ]]; then
-    echo -e "В существующем vhost не найден DocumentRoot: ${RED}${conf_file}${WHITE}"
+    printf -- "${MSG[create_site.unknown_root]}\n" "$RED$conf_file$WHITE"
     return 1
   fi
   document_root="${document_root%%$'\n'*}"
 
   if [[ "$document_root" != "$expected_document_root" ]]; then
-    echo -e "DocumentRoot существующего vhost не совпадает с ожидаемым:"
-    echo -e "  ожидается: ${YELLOW}${expected_document_root}${WHITE}"
-    echo -e "  DocumentRoot: ${RED}${document_root}${WHITE}"
+    printf '%s\n' "${MSG[clone.root_mismatch]}"
+    printf -- "${MSG[clone.expected]}\n" "$YELLOW$expected_document_root$WHITE"
+    printf 'DocumentRoot: %s\n' "$RED$document_root$WHITE"
     return 1
   fi
 
   check_existing_vhost_php_available "$site_name" || return 1
 
-  if ! is_directory_empty "$site_root"; then
-    handle_non_empty_target_site_root "$site_root" || return 1
-  fi
+  check_clone_target_directory "$site_root" || return 1
 
   if [[ ! -d "$site_root" ]]; then
-    echo -e "Создаем пустой site_root для существующего vhost: ${GREEN}${site_root}${WHITE}"
+    printf -- "${MSG[clone.make_root]}\n" "$GREEN$site_root$WHITE"
     if ! mkdir -p "$site_root"; then
-      echo -e "Не удалось создать site_root: ${RED}${site_root}${WHITE}"
+      printf -- "${MSG[create_site.folder_failed]}\n" "$RED$site_root$WHITE"
       return 1
     fi
   fi
@@ -719,23 +747,18 @@ function normalize_clone_exclude_dir() {
 
   value="${value#"${value%%[![:space:]]*}"}"
   value="${value%"${value##*[![:space:]]}"}"
+  [[ -n "$value" ]] || return 1
   while [[ "$value" == ./* ]]; do
     value="${value#./}"
   done
-  while [[ "$value" == */ ]]; do
-    value="${value%/}"
-  done
-
-  if [[ -z "$value" ]]; then
-    return 1
-  fi
-  if [[ "$value" == /* || "$value" == "." || "$value" == ".." || "$value" == *"/../"* || "$value" == ../* || "$value" == */.. ]]; then
-    echo -e "Путь исключения ${RED}${value}${WHITE} некорректный. Укажите папку относительно site_root." >&2
+  if [[ -z "$value" || "$value" == /* || "$value" == *//* || "/$value/" == *"/./"* || "/$value/" == *"/../"* ]]; then
+    printf -- "${MSG[clone.invalid_exclude]}\n" "$RED$value$WHITE" >&2
     return 2
   fi
+  value="${value%/}"
   if [[ ! "$value" =~ ^[A-Za-z0-9._@+/-]+$ ]]; then
-    echo -e "Путь исключения ${RED}${value}${WHITE} содержит недопустимые символы." >&2
-    echo -e "Разрешены только буквы, цифры, ${YELLOW}.${WHITE}, ${YELLOW}_${WHITE}, ${YELLOW}-${WHITE}, ${YELLOW}+${WHITE}, ${YELLOW}@${WHITE} и ${YELLOW}/${WHITE}." >&2
+    printf -- "${MSG[clone.bad_chars]}\n" "$RED$value$WHITE" >&2
+    printf -- "${MSG[clone.allowed_chars]}\n" "$YELLOW. _ - + @ /$WHITE" >&2
     return 2
   fi
 
@@ -766,19 +789,18 @@ function select_clone_exclude_dirs() {
   local invalid_exclude
 
   while true; do
-    echo -e "Типовые примеры исключений:"
-    echo -e "Для Joomla: ${YELLOW}administrator/cache,administrator/logs,cache,tmp${WHITE}"
-    echo -e "Для Joomla Yootheme: ${YELLOW}administrator/cache,administrator/logs,cache,tmp,templates/yootheme/cache${WHITE}"
-    echo -e "Для Joomla Akeeba: ${YELLOW}administrator/cache,administrator/logs,cache,tmp,administrator/components/com_akeeba/backup${WHITE}"
+    printf '%s\n' "${MSG[clone.examples]}"
+    printf -- "${MSG[clone.example]}\n" Joomla "${YELLOW}administrator/cache,administrator/logs,cache,tmp$WHITE"
+    printf -- "${MSG[clone.example]}\n" "Joomla + YOOtheme" "${YELLOW}administrator/cache,administrator/logs,cache,tmp,templates/yootheme/cache$WHITE"
+    printf -- "${MSG[clone.example]}\n" "Joomla + Akeeba" "${YELLOW}administrator/cache,administrator/logs,cache,tmp,administrator/components/com_akeeba/backup$WHITE"
     echo
-    echo -e "Введите папки, содержимое которых надо исключить из клонирования (через запятую):${YELLOW}"
-    read -r -e -i "$default_exclude" exclude_input
-    echo -e "${WHITE}"
+    printf '%s\n%s' "${MSG[clone.folders]}" "$YELLOW"
+    read -r -e -i "$default_exclude" exclude_input || { printf '%s\n' "$WHITE"; return 1; }
+    printf '%s\n' "$WHITE"
 
     CLONE_EXCLUDE_DIRS=()
     invalid_exclude=0
-    local IFS=','
-    read -ra exclude_arr <<< "$exclude_input"
+    IFS=',' read -ra exclude_arr <<< "$exclude_input"
     for excl in "${exclude_arr[@]}"; do
       normalized="$(normalize_clone_exclude_dir "$excl")"
       case "$?" in
@@ -800,12 +822,15 @@ function select_clone_exclude_dirs() {
     if (( ${#CLONE_EXCLUDE_DIRS[@]} > 0 )); then
       local IFS=','
       normalized_input="${CLONE_EXCLUDE_DIRS[*]}"
-      save_clone_archive_exclude "$normalized_input"
+      if ! save_clone_archive_exclude "$normalized_input"; then
+        printf -- "${MSG[common.write_failed]}\n" "$RED$RISH_HOME/rish_config.sh$WHITE" >&2
+        return 1
+      fi
       return 0
     fi
 
     CLONE_USE_EXCLUDES=0
-    echo -e "Список исключений ${YELLOW}пустой${WHITE}. Клонирование продолжится без исключения папок."
+    printf '%s\n' "${MSG[clone.empty_exclude]}"
     return 0
   done
 }
@@ -813,13 +838,13 @@ function select_clone_exclude_dirs() {
 function append_remote_args_from_array() {
   local result_var="$1"
   shift
-  local -n result_ref="$result_var"
+  local -n args_ref="$result_var"
   local arg
   local quoted
 
   for arg in "$@"; do
     quoted="$(remote_shell_quote "$arg")"
-    result_ref+=" ${quoted}"
+    args_ref+=" ${quoted}"
   done
 }
 
@@ -842,13 +867,13 @@ function copy_site_files() {
 
   echo
   local_site_name="$(basename -- "$local_site_root")"
-  echo -e "Переносим файлы сайта в site_root: ${GREEN}${local_site_name}${WHITE}"
+  printf -- "${MSG[clone.copying]}\n" "$GREEN$local_site_name$WHITE"
   remote_root_quoted="$(remote_shell_quote "$remote_site_root")"
 
   if [[ "${CLONE_USE_EXCLUDES:-0}" == "1" && ${#CLONE_EXCLUDE_DIRS[@]} -gt 0 ]]; then
-    echo -e "Содержимое этих папок не переносится:"
+    printf '%s\n' "${MSG[clone.skipping]}"
     for excl in "${CLONE_EXCLUDE_DIRS[@]}"; do
-      echo -e " ${YELLOW}${excl}${WHITE}"
+      printf ' %s\n' "$YELLOW$excl$WHITE"
       du_exclude_args+=("--exclude=${remote_site_root}/${excl}/*")
       du_exclude_args+=("--exclude=${remote_site_root}/${excl}/.*")
       tar_exclude_args+=("--exclude=./${excl}/*")
@@ -862,9 +887,9 @@ function copy_site_files() {
   size_bytes="$(ssh "$host" "du -sb${remote_du_exclude_args} ${remote_root_quoted} 2>/dev/null | awk '{print \$1}'")"
   if [[ "$size_bytes" =~ ^[0-9]+$ ]]; then
     size_mb=$(( (size_bytes + 1024 * 1024 - 1) / (1024 * 1024) ))
-    echo -e "Размер исходного сайта: ${YELLOW}${size_mb} MB${WHITE}"
+    printf -- "${MSG[clone.size]}\n" "$YELLOW$size_mb MiB$WHITE"
   else
-    echo -e "Размер исходного сайта ${YELLOW}определить не удалось${WHITE}."
+    printf '%s\n' "${MSG[clone.size_unknown]}"
   fi
 
   if command -v pv >/dev/null 2>&1 && [[ "$size_bytes" =~ ^[0-9]+$ ]]; then
@@ -875,14 +900,14 @@ function copy_site_files() {
     fi
     remote_tar_status="${transfer_status[0]}"
     if (( (remote_tar_status != 0 && remote_tar_status != 1) || transfer_status[1] != 0 || transfer_status[2] != 0 )); then
-      echo -e "Ошибка при переносе файлов сайта tar-потоком."
+      printf '%s\n' "${MSG[clone.transfer_failed]}"
       return 1
     fi
   else
     if ! command -v pv >/dev/null 2>&1; then
-      echo -e "${YELLOW}pv не установлен${WHITE}, прогресс передачи не будет показан."
+      printf -- "${MSG[clone.no_pv]}\n" "${YELLOW}pv$WHITE"
     fi
-    echo "Перенос продолжается, дождитесь завершения."
+    printf '%s\n' "${MSG[clone.wait]}"
     if ssh -C "$host" "tar -C ${remote_root_quoted}${remote_tar_exclude_args} -cf - ." | tar -C "$local_site_root" -xf -; then
       transfer_status=("${PIPESTATUS[@]}")
     else
@@ -890,21 +915,21 @@ function copy_site_files() {
     fi
     remote_tar_status="${transfer_status[0]}"
     if (( (remote_tar_status != 0 && remote_tar_status != 1) || transfer_status[1] != 0 )); then
-      echo -e "Ошибка при переносе файлов сайта tar-потоком."
+      printf '%s\n' "${MSG[clone.transfer_failed]}"
       return 1
     fi
   fi
 
   if (( remote_tar_status == 1 )); then
-    echo "Некоторые файлы изменились на исходном сервере во время переноса."
-    echo -e "Копии этих файлов могут быть ${YELLOW}неточными${WHITE}, но перенос будет продолжен."
+    printf '%s\n' "${MSG[clone.changed]}"
+    printf '%s\n' "${MSG[clone.incomplete]}"
   fi
 
   if ! chown -R "${local_user}:${local_user}" "$local_site_root"; then
-    echo -e "Не удалось назначить владельца ${RED}${local_user}:${local_user}${WHITE} для ${RED}${local_site_root}${WHITE}."
+    printf -- "${MSG[common.owner_failed]}\n" "$RED$local_user:$local_user$WHITE" "$RED$local_site_root$WHITE"
     return 1
   fi
-  echo -e "Файлы сайта перенесены в ${GREEN}${local_site_root}${WHITE}."
+  printf -- "${MSG[clone.copied]}\n" "$GREEN$local_site_root$WHITE"
 }
 
 function clone_database() {
@@ -916,10 +941,15 @@ function clone_database() {
   local remote_dump_command
 
   echo
-  echo -e "Переносим базу данных ${GREEN}${remote_db}${WHITE} (${YELLOW}${host}${WHITE}) -> ${GREEN}${local_db}${WHITE}."
-  remote_dump_command="mariadb-dump --extended-insert --single-transaction --quick --routines --events --triggers --quote-names --order-by-primary --hex-blob $(remote_shell_quote "$remote_db") | sed '1{/999999.*sandbox/d}' | sed '/NOTE_VERBOSITY/d' | gzip -c"
+  printf -- "${MSG[clone.db_copying]}\n" "$GREEN$remote_db$WHITE" "$YELLOW$host$WHITE" "$GREEN$local_db$WHITE"
+  remote_dump_command="mariadb-dump --extended-insert --single-transaction --quick --routines --events --triggers --quote-names --order-by-primary --hex-blob $(remote_shell_quote "$remote_db") | sed -E '1{/999999.*sandbox/d;}; /^[/][*]M?![0-9]+ SET (@OLD_)?NOTE_VERBOSITY[ =]/d' | gzip -c"
   if ! ssh "$host" "bash -o pipefail -c $(remote_shell_quote "$remote_dump_command")" > "$dump_file"; then
-    echo -e "Не удалось получить дамп базы ${RED}${remote_db}${WHITE} с источника."
+    printf -- "${MSG[clone.dump_failed]}\n" "$RED$remote_db$WHITE"
+    return 1
+  fi
+  # Проверяем весь поток до создания базы и выдачи прав.
+  if ! (set -o pipefail; gzip -dc -- "$dump_file" | { IFS= read -r -N 1 && cat >/dev/null; }); then
+    printf -- "${MSG[common.db_dump_invalid]}\n" "$RED$(basename "$dump_file")$WHITE" >&2
     return 1
   fi
 
@@ -934,7 +964,7 @@ function clone_site_validate_flag() {
   local value="$2"
 
   if [[ "$value" != "0" && "$value" != "1" ]]; then
-    echo -e "Параметр ${RED}${name}${WHITE} некорректный: ${value}"
+    printf -- "${MSG[common.invalid_parameter]}\n" "$name" "$RED$value$WHITE"
     return 1
   fi
 }
@@ -951,62 +981,59 @@ function clone_site_validate_core_params() {
   clone_site_validate_flag "CLONE_UPDATE_HOTLIST" "${CLONE_UPDATE_HOTLIST:-1}" || return 1
 
   if [[ "${CLONE_COPY_FILES:-1}" == "0" && "${CLONE_COPY_DB:-1}" == "0" ]]; then
-    echo -e "Нечего клонировать: ${RED}CLONE_COPY_FILES=0${WHITE} и ${RED}CLONE_COPY_DB=0${WHITE}."
+    printf -- "${MSG[clone.nothing]}\n" "${RED}CLONE_COPY_FILES=0$WHITE" "${RED}CLONE_COPY_DB=0$WHITE"
     return 1
   fi
 
   if [[ "${CLONE_COPY_DB:-1}" == "1" ]]; then
     if [[ -z "${CLONE_REMOTE_HAS_DB+x}" || -z "$CLONE_REMOTE_HAS_DB" ]]; then
-      echo -e "Не задан ${RED}CLONE_REMOTE_HAS_DB${WHITE} для переноса базы данных."
+      printf -- "${MSG[common.parameter_missing]}\n" "${RED}CLONE_REMOTE_HAS_DB$WHITE"
       return 1
     fi
     clone_site_validate_flag "CLONE_REMOTE_HAS_DB" "$CLONE_REMOTE_HAS_DB" || return 1
   fi
 
-  if [[ "${CLONE_RELOAD_APACHE:-1}" != "0" && "${CLONE_RELOAD_APACHE:-1}" != "1" ]]; then
-    echo -e "Параметр ${RED}CLONE_RELOAD_APACHE${WHITE} некорректный для core: ${CLONE_RELOAD_APACHE:-1}"
-    return 1
-  fi
+  clone_site_validate_flag CLONE_RELOAD_APACHE "${CLONE_RELOAD_APACHE:-1}" || return 1
 
   if [[ -z "${CLONE_SOURCE_HOST:-}" ]]; then
-    echo -e "Не задан ${RED}CLONE_SOURCE_HOST${WHITE}."
+    printf -- "${MSG[common.parameter_missing]}\n" "${RED}CLONE_SOURCE_HOST$WHITE"
     return 1
   fi
 
   if ! validate_site_name "${CLONE_REMOTE_SITE:-}"; then
-    echo -e "Имя исходного сайта ${RED}некорректное${WHITE}: ${CLONE_REMOTE_SITE:-}"
+    printf -- "${MSG[clone.invalid_source]}\n" "$RED${CLONE_REMOTE_SITE:-}$WHITE"
     return 1
   fi
 
   if [[ -z "${CLONE_REMOTE_USER:-}" ]]; then
-    echo -e "Не задан ${RED}CLONE_REMOTE_USER${WHITE}."
+    printf -- "${MSG[common.parameter_missing]}\n" "${RED}CLONE_REMOTE_USER$WHITE"
     return 1
   fi
 
   if [[ "${CLONE_COPY_FILES:-1}" == "1" ]]; then
     if [[ -z "${CLONE_REMOTE_SITE_ROOT:-}" ]]; then
-      echo -e "Не задан ${RED}CLONE_REMOTE_SITE_ROOT${WHITE}."
+      printf -- "${MSG[common.parameter_missing]}\n" "${RED}CLONE_REMOTE_SITE_ROOT$WHITE"
       return 1
     fi
     if [[ "$CLONE_REMOTE_SITE_ROOT" != "/var/www/${CLONE_REMOTE_USER}/www/${CLONE_REMOTE_SITE}" ]]; then
-      echo -e "Исходный site_root ${RED}некорректный${WHITE}: ${CLONE_REMOTE_SITE_ROOT}"
-      echo -e "Ожидается: ${YELLOW}/var/www/${CLONE_REMOTE_USER}/www/${CLONE_REMOTE_SITE}${WHITE}"
+      printf -- "${MSG[clone.invalid_root]}\n" "$RED$CLONE_REMOTE_SITE_ROOT$WHITE"
+      printf -- "${MSG[clone.expected]}\n" "$YELLOW/var/www/$CLONE_REMOTE_USER/www/$CLONE_REMOTE_SITE$WHITE"
       return 1
     fi
   fi
 
   if [[ -z "${CLONE_LOCAL_USER:-}" ]]; then
-    echo -e "Не задан ${RED}CLONE_LOCAL_USER${WHITE}."
+    printf -- "${MSG[common.parameter_missing]}\n" "${RED}CLONE_LOCAL_USER$WHITE"
     return 1
   fi
 
   if ! validate_site_name "${CLONE_LOCAL_SITE:-}"; then
-    echo -e "Имя целевого сайта ${RED}некорректное${WHITE}: ${CLONE_LOCAL_SITE:-}"
+    printf -- "${MSG[clone.invalid_target]}\n" "$RED${CLONE_LOCAL_SITE:-}$WHITE"
     return 1
   fi
 
   if [[ ! -d "/var/www/${CLONE_LOCAL_USER}" ]]; then
-    echo -e "Локальный пользователь ${RED}${CLONE_LOCAL_USER}${WHITE} не найден в /var/www."
+    printf -- "${MSG[clone.user_missing]}\n" "$RED$CLONE_LOCAL_USER$WHITE"
     return 1
   fi
 
@@ -1024,7 +1051,7 @@ function clone_site_check_remote_source() {
   if [[ "${CLONE_COPY_FILES:-1}" == "1" ]]; then
     remote_root_quoted="$(remote_shell_quote "$CLONE_REMOTE_SITE_ROOT")"
     if ! ssh "$CLONE_SOURCE_HOST" "[ -d ${remote_root_quoted} ]"; then
-      echo -e "Исходный site_root не найден на сервере ${RED}${CLONE_SOURCE_HOST}${WHITE}: ${RED}${CLONE_REMOTE_SITE_ROOT}${WHITE}"
+      printf -- "${MSG[clone.root_missing]}\n" "$RED$CLONE_SOURCE_HOST$WHITE" "$RED$CLONE_REMOTE_SITE_ROOT$WHITE"
       return 1
     fi
   fi
@@ -1048,9 +1075,9 @@ function clone_site_prepare_target() {
   fi
 
   if [[ -e "/etc/httpd/conf.d/${CLONE_LOCAL_SITE}.conf" ]]; then
-    echo -e "Целевой vhost уже существует: ${YELLOW}${CLONE_LOCAL_SITE}.conf${WHITE}"
+    printf -- "${MSG[clone.vhost_exists]}\n" "$YELLOW$CLONE_LOCAL_SITE.conf$WHITE"
     if [[ "${CLONE_REUSE_EXISTING_TARGET:-1}" != "1" ]]; then
-      echo "Политика core запрещает использовать существующий vhost."
+      printf '%s\n' "${MSG[clone.reuse_disabled]}"
       return 1
     fi
     if can_use_existing_target_site "$CLONE_LOCAL_SITE" "$CLONE_LOCAL_SITE_ROOT" "$CLONE_EXPECTED_DOCUMENT_ROOT"; then
@@ -1061,8 +1088,8 @@ function clone_site_prepare_target() {
       return 1
     fi
   elif [[ "${CLONE_CREATE_SITE:-1}" != "1" ]]; then
-    echo -e "Целевой vhost ${RED}/etc/httpd/conf.d/${CLONE_LOCAL_SITE}.conf${WHITE} не найден."
-    echo "Политика core запрещает создавать новый сайт."
+    printf -- "${MSG[clone.vhost_missing]}\n" "$RED/etc/httpd/conf.d/$CLONE_LOCAL_SITE.conf$WHITE"
+    printf '%s\n' "${MSG[clone.creation_disabled]}"
     return 1
   else
     # До возможной очистки папки пользователь ещё может отменить выбор PHP.
@@ -1072,9 +1099,7 @@ function clone_site_prepare_target() {
       select_clone_php_mode || return 1
     fi
     check_site_php_installation "${CLONE_LOCAL_PHP:-}" || return 1
-    if [[ -d "$CLONE_LOCAL_SITE_ROOT" ]] && ! is_directory_empty "$CLONE_LOCAL_SITE_ROOT"; then
-      handle_non_empty_target_site_root "$CLONE_LOCAL_SITE_ROOT" || return 1
-    fi
+    check_clone_target_directory "$CLONE_LOCAL_SITE_ROOT" || return 1
   fi
 
   CLONE_TARGET_PREPARED=1
@@ -1094,7 +1119,7 @@ function clone_site_create_or_reuse_target() {
   echo
   printf "${MSG[create_site.creating]}\n" "${GREEN}$(format_site_name_label "$CLONE_LOCAL_SITE")${WHITE}"
   if ! create_site_core "$CLONE_LOCAL_SITE" "$CLONE_LOCAL_PATH" "$CLONE_LOCAL_PHP" "$CLONE_REMOTE_DOCUMENT_ROOT_REL" "$CLONE_PHP_MODE" "$CLONE_RESTART_PHP_FPM" "$CLONE_RELOAD_APACHE" "$CLONE_UPDATE_HOTLIST"; then
-    echo -e "Создание целевого сайта ${RED}${CLONE_LOCAL_SITE}${WHITE} не удалось. Перенос файлов не выполнялся."
+    printf -- "${MSG[clone.create_failed]}\n" "$RED$CLONE_LOCAL_SITE$WHITE"
     return 1
   fi
   CLONE_TARGET_CREATED=1
@@ -1125,6 +1150,10 @@ function clone_site_core() {
   clone_site_validate_flag "CLONE_TARGET_PREPARED" "$target_prepared" || return 1
 
   clone_site_validate_core_params || return 1
+  if [[ "$CLONE_COPY_DB" == 1 && "$CLONE_REMOTE_HAS_DB" != 1 && ( "$CLONE_REQUIRE_DB" == 1 || "$CLONE_COPY_FILES" != 1 ) ]]; then
+    printf -- "${MSG[clone.no_db]}\n" "$YELLOW$CLONE_REMOTE_SITE$WHITE" >&2
+    return 1
+  fi
   clone_site_check_remote_source || return 1
 
   if [[ "$target_prepared" != "1" ]]; then
@@ -1133,7 +1162,7 @@ function clone_site_core() {
 
   if [[ "$CLONE_COPY_DB" == "1" && -z "$CLONE_TMP_DIR" ]]; then
     CLONE_TMP_DIR="$(mktemp -d /tmp/rish-clone.XXXXXX)" || {
-      echo -e "Не удалось создать временную папку для клонирования."
+      printf '%s\n' "${MSG[common.temp_dir_failed]}"
       CLONE_TARGET_PREPARED=0
       return 1
     }
@@ -1146,8 +1175,8 @@ function clone_site_core() {
 
   if [[ "$rc" -eq 0 && "$CLONE_COPY_FILES" == "1" ]]; then
     if ! copy_site_files "$CLONE_SOURCE_HOST" "$CLONE_REMOTE_SITE_ROOT" "$CLONE_LOCAL_SITE_ROOT" "$CLONE_LOCAL_USER"; then
-      echo -e "Сайт ${YELLOW}${CLONE_LOCAL_SITE}${WHITE} уже был создан, но перенос файлов не завершился."
-      echo -e "Проверьте ${YELLOW}${CLONE_LOCAL_SITE_ROOT}${WHITE} и vhost ${YELLOW}/etc/httpd/conf.d/${CLONE_LOCAL_SITE}.conf${WHITE}."
+      printf -- "${MSG[clone.copy_failed]}\n" "$YELLOW$CLONE_LOCAL_SITE$WHITE"
+      printf -- "${MSG[clone.check_target]}\n" "$YELLOW$CLONE_LOCAL_SITE_ROOT$WHITE" "$YELLOW/etc/httpd/conf.d/$CLONE_LOCAL_SITE.conf$WHITE"
       rc=1
     fi
   fi
@@ -1156,15 +1185,12 @@ function clone_site_core() {
     if [[ "$CLONE_REMOTE_HAS_DB" == "1" ]]; then
       if ! clone_database "$CLONE_SOURCE_HOST" "$CLONE_REMOTE_SITE" "$CLONE_LOCAL_SITE" "$CLONE_LOCAL_USER"; then
         if [[ "$CLONE_COPY_FILES" == "1" ]]; then
-          echo -e "Сайт и файлы уже перенесены, но база данных не была импортирована."
+          printf '%s\n' "${MSG[clone.partial]}"
         fi
         rc=1
       fi
-    elif [[ "$CLONE_REQUIRE_DB" == "1" ]]; then
-      echo -e "У сайта ${YELLOW}${CLONE_REMOTE_SITE}${WHITE} база данных не найдена."
-      rc=1
     else
-      echo -e "База данных для ${YELLOW}${CLONE_REMOTE_SITE}${WHITE} на источнике не найдена."
+      printf -- "${MSG[clone.files_only]}\n" "$YELLOW$CLONE_REMOTE_SITE$WHITE"
     fi
   fi
 
@@ -1176,7 +1202,7 @@ function clone_site_core() {
       offer_local_self_signed_ssl "$CLONE_LOCAL_SITE" || rc=1
     elif [[ -n "$CLONE_REMOTE_SSL_FILES" ]]; then
       echo
-      echo "SSL сертификаты с источника не переносились автоматически."
+      printf '%s\n' "${MSG[clone.ssl_skipped]}"
     fi
   fi
 
@@ -1190,40 +1216,73 @@ function clone_site_core() {
     echo
     if [[ "$CLONE_COPY_FILES" == "1" ]]; then
       if [[ "$CLONE_TARGET_CREATED" == "1" ]]; then
-        echo -e "Создан сайт ${GREEN}$(format_site_name_label "$CLONE_LOCAL_SITE")${WHITE} (vhost: ${YELLOW}${CLONE_LOCAL_SITE}.conf${WHITE})."
+        printf -- "${MSG[clone.created]}\n" "$GREEN$(format_site_name_label "$CLONE_LOCAL_SITE")$WHITE" "$YELLOW$CLONE_LOCAL_SITE.conf$WHITE"
       elif [[ "$CLONE_USE_EXISTING_TARGET" -eq 1 ]]; then
-        echo -e "Использован существующий сайт ${GREEN}$(format_site_name_label "$CLONE_LOCAL_SITE")${WHITE} (vhost: ${YELLOW}${CLONE_LOCAL_SITE}.conf${WHITE})."
+        printf -- "${MSG[clone.reused]}\n" "$GREEN$(format_site_name_label "$CLONE_LOCAL_SITE")$WHITE" "$YELLOW$CLONE_LOCAL_SITE.conf$WHITE"
       fi
       if [[ "$CLONE_TARGET_CLEARED" == "1" ]]; then
-        echo -e "Папка сайта ${GREEN}$(format_site_name_label "$CLONE_LOCAL_SITE")${WHITE} была ${YELLOW}очищена${WHITE} перед переносом файлов."
+        printf -- "${MSG[clone.cleared]}\n" "$GREEN$(format_site_name_label "$CLONE_LOCAL_SITE")$WHITE"
       fi
-      echo -e "Клонирование сайта ${GREEN}$(format_site_name_label "$CLONE_LOCAL_SITE")${WHITE} завершено."
+      printf -- "${MSG[clone.site_done]}\n" "$GREEN$(format_site_name_label "$CLONE_LOCAL_SITE")$WHITE"
     else
-      echo -e "Клонирование базы данных ${GREEN}${CLONE_LOCAL_SITE}${WHITE} завершено."
+      printf -- "${MSG[clone.db_done]}\n" "$GREEN$CLONE_LOCAL_SITE$WHITE"
     fi
   fi
 
   return "$rc"
 }
 
+# Проверяем назначение до возможной очистки папки сайта.
+function confirm_clone_database() {
+  local rc=0
+  if [[ "$CLONE_REMOTE_HAS_DB" != 1 ]]; then
+    return 0
+  fi
+  if ((${#CLONE_LOCAL_SITE} > 64)); then
+    printf -- "${MSG[common.db_name_long]}\n" "$RED$CLONE_LOCAL_SITE$WHITE" >&2
+    return 1
+  fi
+  db_exists "$CLONE_LOCAL_SITE" || rc=$?
+  case "$rc" in
+    0)
+      printf -- "${MSG[clone.db_confirm]}\n" "$YELLOW$CLONE_LOCAL_SITE$WHITE" "$YELLOW$CLONE_LOCAL_USER$WHITE"
+      vertical_menu current 2 0 5 "${MSG[common.no]}" "${MSG[common.yes]}" || rc=$?
+      if ((rc != 1)); then
+        printf '%s\n' "${MSG[common.action_cancelled]}"
+        return 1
+      fi
+      ;;
+    1) return 0 ;;
+    *)
+      printf -- "${MSG[common.db_check_failed]}\n" "$RED$CLONE_LOCAL_SITE$WHITE" >&2
+      return 1
+      ;;
+  esac
+}
+
 function clone_site_interactive() {
-  local mode="$1"
+  local mode="${1:-}"
   local proposed_site
   local target_php_label
   local target_php_full_version
 
   if [[ "$mode" == "Mysql" ]]; then
-    echo "Клонируем только базу данных."
+    printf '%s\n' "${MSG[clone.db_mode]}"
   fi
 
   select_clone_server || return 1
   check_clone_ssh_access "$CLONE_SOURCE_HOST" || return 1
   select_remote_site "$CLONE_SOURCE_HOST" || return 1
   inspect_remote_site "$CLONE_SOURCE_HOST" "$CLONE_REMOTE_SITE" "$CLONE_REMOTE_USER" || return 1
+  if [[ "$mode" == Mysql && "$CLONE_REMOTE_HAS_DB" != 1 ]]; then
+    printf -- "${MSG[clone.no_db]}\n" "$YELLOW$CLONE_REMOTE_SITE$WHITE" >&2
+    return 1
+  fi
   select_local_user || return 1
 
   proposed_site="$(default_local_site_name "$CLONE_REMOTE_SITE")"
   confirm_local_site_name "$proposed_site" || return 1
+  confirm_clone_database || return 1
 
   CLONE_COPY_FILES=1
   CLONE_COPY_DB=1
@@ -1278,7 +1337,7 @@ function CloneSite() {
 
   clear
   CLONE_TMP_DIR="$(mktemp -d /tmp/rish-clone.XXXXXX)" || {
-    echo -e "Не удалось создать временную папку для клонирования."
+    printf '%s\n' "${MSG[common.temp_dir_failed]}"
     return 1
   }
 
@@ -1293,8 +1352,8 @@ function clone_site_menu() {
   local choice rc=0
 
   clear
-  echo "Выберите сценарий клонирования:"
-  vertical_menu "current" 2 0 45 "Клонирование сайта" "Клонирование сайта с исключением выбранных папок" "Клонирование только базы данных сайта" "Выйти"
+  printf '%s\n' "${MSG[clone.menu]}"
+  vertical_menu current 2 0 45 "${MSG[clone.full]}" "${MSG[clone.exclude]}" "${MSG[clone.db_only]}" "${MSG[common.exit]}"
   choice=$?
   case "$choice" in
     0) CloneSite || rc=$? ;;

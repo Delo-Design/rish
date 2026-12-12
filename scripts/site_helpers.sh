@@ -14,7 +14,7 @@ function normalize_relative_document_root() {
   document_root="${document_root#/}"
   if [[ -n "$document_root" ]]; then
     if [[ "$document_root" == "." || "$document_root" == ".." || "$document_root" == *"/../"* || "$document_root" == "../"* || "$document_root" == *"/.." ]]; then
-      echo -e "DocumentRoot ${RED}некорректный${WHITE}: ${document_root}" >&2
+      printf -- "${MSG[create_site.invalid_root]}\n" "$RED$document_root$WHITE" >&2
       return 1
     fi
   fi
@@ -168,7 +168,7 @@ function db_exists() {
   local dbname="$1"
   local found
 
-  found="$(mariadb -N -e "SHOW DATABASES LIKE '${dbname}'" 2>/dev/null)"
+  found="$(mariadb -N -e "SHOW DATABASES LIKE '${dbname}'" 2>/dev/null)" || return 2
   [[ "$found" == "$dbname" ]]
 }
 
@@ -177,30 +177,36 @@ function create_database_for_user() {
   local user="$2"
 
   if db_exists "$dbname"; then
-    echo -e "База данных ${GREEN}${dbname}${WHITE} уже существует."
-  else
-    echo -e "Создаем базу данных ${GREEN}${dbname}${WHITE}."
+    printf -- "${MSG[common.db_exists]}\n" "$GREEN$dbname$WHITE"
+  elif [[ $? == 1 ]]; then
+    printf -- "${MSG[common.db_creating]}\n" "$GREEN$dbname$WHITE"
     if ! mariadb -e "CREATE DATABASE \`${dbname}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"; then
-      echo -e "Не удалось создать базу данных ${RED}${dbname}${WHITE}."
+      printf -- "${MSG[common.db_create_failed]}\n" "$RED$dbname$WHITE"
       return 1
     fi
-  fi
-
-  echo -e "Выдаем права на базу ${GREEN}${dbname}${WHITE} пользователю ${GREEN}${user}${WHITE}."
-  if ! mariadb -e "GRANT ALL PRIVILEGES ON \`${dbname}\`.* TO '${user}'@'localhost';"; then
-    echo -e "Не удалось выдать права на базу ${RED}${dbname}${WHITE} пользователю ${RED}${user}${WHITE}."
+  else
+    printf -- "${MSG[common.db_check_failed]}\n" "$RED$dbname$WHITE" >&2
     return 1
   fi
-  mariadb -e "FLUSH PRIVILEGES;"
+
+  printf -- "${MSG[common.db_grant]}\n" "$GREEN$dbname$WHITE" "$GREEN$user$WHITE"
+  if ! mariadb -e "GRANT ALL PRIVILEGES ON \`${dbname}\`.* TO '${user}'@'localhost';"; then
+    printf -- "${MSG[common.db_grant_failed]}\n" "$RED$dbname$WHITE" "$RED$user$WHITE"
+    return 1
+  fi
+  mariadb -e "FLUSH PRIVILEGES;" || {
+    printf -- "${MSG[common.command_failed]}\n" "${RED}FLUSH PRIVILEGES$WHITE" >&2
+    return 1
+  }
 }
 
 function import_database_file() {
   local file="$1"
-  local dbname="$2"
+  local dbname="$2" rc=0
   local -a import_cmd=(mariadb)
 
   if [[ ! -f "$file" ]]; then
-    echo -e "Файл дампа базы не найден: ${RED}${file}${WHITE}"
+    printf -- "${MSG[common.file_missing]}\n" "$RED$file$WHITE"
     return 1
   fi
 
@@ -209,25 +215,19 @@ function import_database_file() {
   fi
   import_cmd+=("$dbname")
 
-  echo -e "Импортируем базу ${GREEN}${dbname}${WHITE} из файла ${GREEN}$(basename "$file")${WHITE}."
+  printf -- "${MSG[common.db_importing]}\n" "$GREEN$dbname$WHITE" "$GREEN$(basename "$file")$WHITE"
 
   if [[ "$file" == *.gz ]]; then
-    if ! gzip -t "$file"; then
-      echo -e "Файл ${RED}$(basename "$file")${WHITE} поврежден или не является gzip-архивом."
-      return 1
-    fi
-    if ! (set -o pipefail; gunzip -c "$file" | "${import_cmd[@]}"); then
-      echo -e "Произошла ${RED}ошибка${WHITE} при импорте базы ${RED}${dbname}${WHITE}."
-      return 1
-    fi
+    (set -o pipefail; gunzip -c "$file" | "${import_cmd[@]}") || rc=$?
   else
-    if ! "${import_cmd[@]}" < "$file"; then
-      echo -e "Произошла ${RED}ошибка${WHITE} при импорте базы ${RED}${dbname}${WHITE}."
-      return 1
-    fi
+    "${import_cmd[@]}" < "$file" || rc=$?
+  fi
+  if ((rc)); then
+    printf -- "${MSG[common.db_import_failed]}\n" "$RED$dbname$WHITE" >&2
+    return 1
   fi
 
-  echo -e "База данных ${GREEN}${dbname}${WHITE} успешно импортирована."
+  printf -- "${MSG[common.db_imported]}\n" "$GREEN$dbname$WHITE"
 }
 
 # Читаем configuration.php как текст. Пароль не попадает в аргументы процесса.
