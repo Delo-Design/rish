@@ -6,7 +6,7 @@ SCRIPTVERSION='1.0.1'
 GREEN=$'\033[0;32m'
 RED=$'\033[0;31m'
 LRED='\033[1;31m'
-VIOLET='\033[0;35m'
+VIOLET=$'\033[0;35m'
 WHITE=$'\033[0m'
 YELLOW=$'\033[0;33m'
 CURSORUP='\033[1A'
@@ -1467,6 +1467,11 @@ EOF
     mark_step_completed "$STEP"
   fi
 
+  if ! rish_load_messages ssh; then
+    RemoveRim
+    exit 1
+  fi
+
   STEP=4700
   if ! check_step "$STEP"; then
     effective_settings=""
@@ -1481,14 +1486,14 @@ EOF
     effective_settings="$(get_effective_ssh_authentication)" || effective_settings=""
     read -r password_authentication _ <<<"$effective_settings"
     if [[ "$password_authentication" != "yes" && "$password_authentication" != "no" ]]; then
-      echo -e "${RED}Не удалось определить фактическое значение PasswordAuthentication.${WHITE}"
-      echo "Настройка SFTP остановлена."
+      printf -- "${MSG[ssh.install.auth_failed]}\n" "${RED}PasswordAuthentication${WHITE}"
+      printf '%s\n' "${MSG[ssh.install.sftp_stopped]}"
       exit 1
     fi
 
-    echo "Записываем обязательные ограничения SFTP в /etc/ssh/sshd_config.d/00-rish.conf."
+    printf -- "${MSG[ssh.install.sftp_write]}\n" "$RISH_SSH_CONFIG_FILE"
     if ! configure_ssh_password_authentication "$password_authentication"; then
-      echo -e "${RED}Не удалось применить обязательные ограничения SFTP.${WHITE}"
+      printf -- "${MSG[ssh.install.sftp_failed]}\n" "${RED}SFTP${WHITE}"
       exit 1
     fi
     mark_step_completed "$STEP"
@@ -1518,32 +1523,26 @@ EOF
 
   STEP=5100
   if ! check_step "$STEP"; then
-    echo -e "${RED}Не забудьте${WHITE} добавить свой открытый (public) ключ для авторизации без пароля."
-    echo -e ""
-    echo -e "Скрипт может добавить ваш публичный ключ доступа на сервер самостоятельно, а приватный показать здесь,"
-    echo -e "Чтобы вы смогли скопировать его на свой компьютер через буфер обмена."
-    echo -e "Показать? "
-    if vertical_menu "current" 2 0 5 "Да" "Нет"; then
+    printf -- "${MSG[ssh.install.add_key]}\n\n" "$YELLOW" "$WHITE"
+    printf '%s\n' "${MSG[ssh.install.generate]}" "${MSG[ssh.install.copy]}" "${MSG[ssh.install.show]}"
+    if vertical_menu "current" 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
       clear
       ssh-keygen -t ed25519 -C "rish-key" -f "/root/.ssh/rish-key" -N '' >/dev/null 2>&1
       cat "/root/.ssh/rish-key"
       cat "/root/.ssh/rish-key.pub" >>/root/.ssh/authorized_keys 2>/dev/null
       echo
       echo
-      echo -e "${VIOLET}Внимание!${WHITE}"
-      echo -e "Копировать ключ надо целиком, включая пустую строку за ним!"
-      echo -e "Последняя строка обязательно должна заканчиваться переводом строки!"
-      echo -e "Иначе при подключении вы получите сообщение о неверном формате ключа."
+      printf '%s\n' "${VIOLET}${MSG[common.warning]}!${WHITE}"
+      printf '%s\n' "${MSG[ssh.install.copy_all]}" "${MSG[ssh.install.newline]}" "${MSG[ssh.install.invalid_key]}"
       echo
-      echo -e "После того как скопируете этот ключ, нажмите Enter, чтобы очистить экран"
-      echo -e "Оба файла ключа после этого будут уничтожены, но вы сможете подключиться с сохраненным ключом."
-      vertical_menu "current" 2 0 5 nomouse "Очистить экран"
+      printf '%s\n' "${MSG[ssh.install.clear_hint]}" "${MSG[ssh.install.key_files]}"
+      vertical_menu "current" 2 0 5 nomouse "${MSG[ssh.install.clear]}"
       rm -f /root/.ssh/rish-key /root/.ssh/rish-key.pub
       clear
-      echo -e "Советуем сейчас подключиться к серверу заново в ${VIOLET}соседнем окне.${WHITE}"
-      echo -e "${VIOLET}Это окно оставьте открытым,${WHITE} чтобы решить проблемы с доступом, если у вас не получится подключиться."
+      printf -- "${MSG[ssh.install.reconnect]}\n" "$VIOLET" "$WHITE"
+      printf -- "${MSG[ssh.install.keep_open]}\n" "$VIOLET" "$WHITE"
     else
-      echo -e "С помощью команды ${GREEN}mcedit /root/.ssh/authorized_keys${WHITE} откройте файл и добавьте туда свой открытый ключ."
+      printf -- "${MSG[ssh.install.manual]}\n" "${GREEN}mcedit /root/.ssh/authorized_keys${WHITE}"
     fi
     mark_step_completed "$STEP"
   fi
@@ -1551,36 +1550,38 @@ EOF
   STEP=5200
   if ! check_step "$STEP"; then
     echo
-    echo -e "Советуем запретить авторизацию по паролю при доступе по ${GREEN}SSH${WHITE}."
-    echo -e "Вы всегда сможете авторизоваться по паролю на сервере через VNC."
-    echo -e "Запретить авторизацию по ${VIOLET}паролю${WHITE} для SSH?"
-    if vertical_menu "current" 2 0 5 "Да" "Нет"; then
-      echo -e -n "${CURSORUP}"
+    printf -- "${MSG[ssh.install.recommend]}\n" "${GREEN}SSH${WHITE}"
+    printf '%s\n' "${MSG[ssh.install.vnc]}"
+    printf -- "${MSG[ssh.install.disable_question]}\n" "$VIOLET" "$WHITE"
+    if vertical_menu "current" 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+      printf '%b' "$CURSORUP"
       if configure_ssh_password_authentication no; then
-        echo -e "Авторизация по паролю для SSH ${GREEN}запрещена${WHITE}.${ERASEUNTILLENDOFLINE}"
-        echo -e "SFTP-пользователи подключаются только по ключам из ${GREEN}/etc/ssh/authorized_keys${WHITE}."
+        printf -- "${MSG[ssh.disabled]}%b\n" "$GREEN" "$WHITE" "$ERASEUNTILLENDOFLINE"
+        printf -- "${MSG[ssh.install.keys_only]}\n" "${GREEN}${RISH_SFTP_AUTHORIZED_KEYS_DIR}${WHITE}"
         mark_step_completed "$STEP"
         if ! check_step 4800; then
           mark_step_completed 4800
         fi
       else
-        echo -e "${RED}Не удалось применить выбранные настройки авторизации SSH.${WHITE}"
-        echo "Установка остановлена. После устранения ошибки запустите /root/rish/ri.sh повторно."
+        printf -- "${MSG[ssh.config.apply_failed]}\n" "${RED}SSH${WHITE}"
+        printf '%s\n' "${MSG[common.install_failed]}"
+        printf -- "${MSG[common.rerun_installer]}\n" "/root/rish/ri.sh"
         RemoveRim
         exit 1
       fi
     else
-      echo -e -n "${CURSORUP}"
+      printf '%b' "$CURSORUP"
       if configure_ssh_password_authentication yes; then
-        echo -e "Авторизация по паролю для SSH ${YELLOW}разрешена${WHITE}.${ERASEUNTILLENDOFLINE}"
-        echo -e "Для SFTP-пользователей пароль всё равно запрещён: они подключаются только по ключам."
+        printf -- "${MSG[ssh.enabled]}%b\n" "$YELLOW" "$WHITE" "$ERASEUNTILLENDOFLINE"
+        printf '%s\n' "${MSG[ssh.install.sftp_password]}"
         mark_step_completed "$STEP"
         if ! check_step 4800; then
           mark_step_completed 4800
         fi
       else
-        echo -e "${RED}Не удалось применить выбранные настройки авторизации SSH.${WHITE}"
-        echo "Установка остановлена. После устранения ошибки запустите /root/rish/ri.sh повторно."
+        printf -- "${MSG[ssh.config.apply_failed]}\n" "${RED}SSH${WHITE}"
+        printf '%s\n' "${MSG[common.install_failed]}"
+        printf -- "${MSG[common.rerun_installer]}\n" "/root/rish/ri.sh"
         RemoveRim
         exit 1
       fi

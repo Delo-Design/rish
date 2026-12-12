@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+WHITE=$'\033[0m'
+YELLOW=$'\033[0;33m'
 CYAN='\033[0;36m'
 
 MODE="check"
@@ -1206,9 +1206,9 @@ print_ssh_password_auth_warning() {
 
   if [[ "$password_authentication" == "yes" || "$kbd_interactive_authentication" == "yes" ]]; then
     log
-    log "В SSH ${YELLOW}способы аутентификации${WHITE} с вводом пароля ${YELLOW}разрешены${WHITE}."
-    log "Это повышает риск подбора учетных данных и несанкционированного доступа."
-    log "Рекомендуется использовать SSH-ключи и отключить PasswordAuthentication и KbdInteractiveAuthentication."
+    printf -- "${MSG[ssh.check.password]}\n" "$YELLOW" "$WHITE"
+    log "${MSG[ssh.password_risk]}"
+    log "${MSG[ssh.check.use_keys]}"
   fi
 }
 
@@ -1352,13 +1352,15 @@ print_certbot_certificate_renewal_warning() {
 check_sftp_security() {
   local effective_settings
   local password_authentication
+  local issue
   local user
   local issue_found=0
 
   effective_settings="$(get_effective_ssh_authentication)" || effective_settings=""
   read -r password_authentication _ <<<"$effective_settings"
   if [[ "$password_authentication" != "yes" && "$password_authentication" != "no" ]]; then
-    add_issue "Не удалось определить фактические настройки SSH/SFTP через sshd -T" "" ""
+    printf -v issue -- "${MSG[ssh.check.read_failed]}" "sshd -T"
+    add_issue "$issue" "" ""
     return
   fi
 
@@ -1375,7 +1377,8 @@ check_sftp_security() {
   done < <(get_sftp_users)
 
   if [[ "$issue_found" -eq 1 ]]; then
-    add_issue "Ограничения SFTP или каталог $(highlight_path_file "${RISH_SFTP_AUTHORIZED_KEYS_DIR}") не соответствуют настройкам RISH" "fix_sftp_security" "$password_authentication"
+    printf -v issue -- "${MSG[ssh.check.mismatch]}" "$(highlight_path_file "$RISH_SFTP_AUTHORIZED_KEYS_DIR")"
+    add_issue "$issue" "fix_sftp_security" "$password_authentication"
   fi
 }
 
@@ -1942,6 +1945,14 @@ if [[ "$#" -gt 0 ]]; then
   usage
   exit 2
 fi
+
+RISH_LANG=ru
+if [[ -f "${SCRIPT_DIR}/rish_config.sh" ]]; then
+  # Не переносим остальные настройки сервера в окружение проверки.
+  RISH_LANG="$(source "${SCRIPT_DIR}/rish_config.sh" >/dev/null && printf '%s' "$RISH_LANG")" || exit 2
+fi
+source "${SCRIPT_DIR}/scripts/i18n.sh" || exit 2
+RISH_HOME="$SCRIPT_DIR" rish_load_messages ssh || exit 2
 
 if [[ "$MODE" == "fix" ]]; then
   run_fix

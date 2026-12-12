@@ -139,36 +139,39 @@ ServerManagementMenu() {
       fi
       ;;
     9)
+      if ! rish_load_messages ssh; then
+        vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
+        continue
+      fi
       effective_settings="$(get_effective_ssh_authentication)" || effective_settings=""
       read -r password_authentication kbd_interactive_authentication <<<"$effective_settings"
 
       if [[ -z "$password_authentication" || -z "$kbd_interactive_authentication" ]]; then
-        echo -e "${RED}Не удалось определить${WHITE} текущие настройки авторизации SSH."
+        printf -- "${MSG[ssh.read_failed]}\n" "${RED}SSH${WHITE}"
         echo
         continue
       fi
 
       if [[ "$password_authentication" == "yes" || "$kbd_interactive_authentication" == "yes" ]]; then
         target_value="no"
-        question_text="Запретить способы авторизации с вводом ${YELLOW}пароля${WHITE} для SSH?"
-        result_text="запрещена"
+        printf -- "${MSG[ssh.disable_question]}\n" "$YELLOW" "$WHITE"
+        result_text="${MSG[ssh.disabled]}"
         result_color="$GREEN"
       else
         target_value="yes"
-        question_text="Разрешить авторизацию по паролю для SSH?"
-        result_text="разрешена"
+        printf '%s\n' "${MSG[ssh.enable_question]}"
+        result_text="${MSG[ssh.enabled]}"
         result_color="$YELLOW"
       fi
 
-      echo -e "$question_text"
-      if vertical_menu "current" 2 0 5 "Да" "Нет"; then
-        echo -e -n "${CURSORUP}"
+      if vertical_menu "current" 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+        printf '%b' "$CURSORUP" "$ERASEUNTILLENDOFLINE"
         if configure_ssh_password_authentication "$target_value"; then
-          echo -e "Авторизация по паролю для SSH ${result_color}${result_text}${WHITE}.${ERASEUNTILLENDOFLINE}"
+          printf -- "${result_text}\n" "$result_color" "$WHITE"
           print_effective_ssh_authentication
         fi
       else
-        echo -e "${CURSORUP}Настройки авторизации SSH ${VIOLET}не изменены${WHITE}.${ERASEUNTILLENDOFLINE}"
+        printf "%b${MSG[ssh.unchanged]}%b\n" "$CURSORUP" "$VIOLET" "$WHITE" "$ERASEUNTILLENDOFLINE"
         echo
       fi
       ;;

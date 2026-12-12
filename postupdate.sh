@@ -8,10 +8,10 @@ fi
 if ! initialize_completed_steps; then
   exit 1
 fi
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+WHITE=$'\033[0m'
+YELLOW=$'\033[0;33m'
 version_gt() {
   test "$(printf '%s\n' "$@" | sort -V | head -n 1)" != "$1"
 }
@@ -518,6 +518,22 @@ if ! check_step "$STEP"; then
   fi
 fi
 
+source /root/rish/scripts/i18n.sh || exit 1
+RISH_HOME=/root/rish rish_load_messages ssh || exit 1
+
+print_sftp_key_location() {
+  echo
+  printf '%s\n' "${MSG[ssh.update.location]}"
+  printf "  ${MSG[ssh.update.directory]}\n" "${YELLOW}${RISH_SFTP_AUTHORIZED_KEYS_DIR}${WHITE}"
+  printf "  ${MSG[ssh.update.edit]}\n" "${YELLOW}${RISH_SFTP_AUTHORIZED_KEYS_DIR}${WHITE}"
+  printf "  ${MSG[ssh.update.hotlist]}\n" 'Ctrl+\' "$RISH_SFTP_AUTHORIZED_KEYS_DIR"
+  if [[ "${SFTP_KEYS_MIGRATED:-0}" -eq 1 ]]; then
+    echo
+    printf '%s\n' "${MSG[ssh.update.review]}"
+    printf -- "${MSG[ssh.update.no_comment]}\n" "$YELLOW" "$WHITE"
+  fi
+}
+
 STEP=5200
 if ! check_step "$STEP"; then
   if rish_sftp_configuration_is_secure; then
@@ -531,41 +547,31 @@ if ! check_step "$STEP"; then
 
     if [[ "$password_authentication" == "yes" || "$password_authentication" == "no" ]]; then
       echo
-      echo -e "${GREEN}SFTP${WHITE} — усиление ограничений"
+      printf -- "${MSG[ssh.update.title]}\n" "${GREEN}SFTP${WHITE}"
       echo
-      echo "Переносим настройки авторизации SSH в /etc/ssh/sshd_config.d/00-rish.conf."
+      printf -- "${MSG[ssh.update.move]}\n" "$RISH_SSH_CONFIG_FILE"
       if configure_ssh_password_authentication "$password_authentication"; then
         echo
-        echo "Фактические параметры SSH:"
+        printf '%s\n' "${MSG[ssh.update.effective]}"
         print_effective_ssh_authentication
         echo
-        echo -e "Ограничения SFTP ${GREEN}применены${WHITE}."
+        printf -- "${MSG[ssh.update.applied]}\n" "$GREEN" "$WHITE"
         if [[ "$password_authentication" == "yes" ]]; then
           echo
-          echo -e "Авторизация по паролю для SSH ${YELLOW}разрешена${WHITE}."
-          echo "Это повышает риск подбора учётных данных и несанкционированного доступа."
-          echo "Рекомендуется использовать SSH-ключи и запретить авторизацию по паролю через меню управления сервером."
+          printf -- "${MSG[ssh.enabled]}\n" "$YELLOW" "$WHITE"
+          printf '%s\n' "${MSG[ssh.password_risk]}" "${MSG[ssh.update.recommend]}"
         fi
-        echo
-        echo "Расположение ключей SFTP изменилось:"
-        echo -e "  Каталог: ${YELLOW}/etc/ssh/authorized_keys${WHITE}"
-        echo -e "  Добавление и замена: ${YELLOW}/etc/ssh/authorized_keys/<имя пользователя>${WHITE}"
-        echo "  Быстрый переход в Midnight Commander: нажмите Ctrl+\ и выберите «Ключи SFTP»."
-        if [[ "${SFTP_KEYS_MIGRATED:-0}" -eq 1 ]]; then
-          echo
-          echo "Проверьте, кому принадлежат перенесённые ключи."
-          echo -e "Особенно внимательно проверьте ключи ${YELLOW}без комментария${WHITE}."
-        fi
+        print_sftp_key_location
         mark_step_completed "$STEP"
         if ! check_step 4800; then
           mark_step_completed 4800
         fi
       else
-        echo -e "${YELLOW}Шаг не помечен выполненным, повторим при следующем обновлении RISH.${WHITE}"
+        printf '%s\n' "${MSG[ssh.update.retry]}"
       fi
     else
-      echo -e "${YELLOW}Не удалось определить PasswordAuthentication через sshd -T.${WHITE}"
-      echo -e "${YELLOW}Шаг не помечен выполненным, повторим при следующем обновлении RISH.${WHITE}"
+      printf -- "${MSG[ssh.update.auth_failed]}\n" "${YELLOW}PasswordAuthentication${WHITE}" "sshd -T"
+      printf '%s\n' "${MSG[ssh.update.retry]}"
     fi
   fi
 fi
@@ -580,30 +586,22 @@ if ! check_step "$STEP"; then
 
     if [[ "$password_authentication" == "yes" || "$password_authentication" == "no" ]]; then
       echo
-      echo -e "${GREEN}SFTP${WHITE} — усиление ограничений"
+      printf -- "${MSG[ssh.update.title]}\n" "${GREEN}SFTP${WHITE}"
       echo
-      echo "Закрываем для SFTP-пользователей парольный вход, forwarding, TTY и пользовательские команды."
-      echo "Проверяем существующие публичные ключи SFTP и при наличии переносим их в /etc/ssh/authorized_keys."
+      printf '%s\n' "${MSG[ssh.update.restrict]}"
+      printf -- "${MSG[ssh.update.check_keys]}\n" "$RISH_SFTP_AUTHORIZED_KEYS_DIR"
       if configure_ssh_password_authentication "$password_authentication"; then
         echo
-        echo -e "Ограничения SFTP ${GREEN}применены${WHITE}."
-        echo
-        echo "Расположение ключей SFTP изменилось:"
-        echo -e "  Каталог: ${YELLOW}/etc/ssh/authorized_keys${WHITE}"
-        echo -e "  Добавление и замена: ${YELLOW}/etc/ssh/authorized_keys/<имя пользователя>${WHITE}"
-        echo "  Быстрый переход в Midnight Commander: нажмите Ctrl+\ и выберите «Ключи SFTP»."
-        if [[ "${SFTP_KEYS_MIGRATED:-0}" -eq 1 ]]; then
-          echo
-          echo "Проверьте, кому принадлежат перенесённые ключи."
-          echo -e "Особенно внимательно проверьте ключи ${YELLOW}без комментария${WHITE}."
-        fi
+        printf -- "${MSG[ssh.update.applied]}\n" "$GREEN" "$WHITE"
+        print_sftp_key_location
         mark_step_completed "$STEP"
       else
-        echo -e "${YELLOW}Не удалось применить ограничения SFTP. Шаг будет повторен при следующем обновлении RISH.${WHITE}"
+        printf -- "${MSG[ssh.install.sftp_failed]}\n" "${YELLOW}SFTP${WHITE}"
+        printf '%s\n' "${MSG[ssh.update.retry]}"
       fi
     else
-      echo -e "${YELLOW}Не удалось определить PasswordAuthentication через sshd -T.${WHITE}"
-      echo -e "${YELLOW}Шаг не помечен выполненным, повторим при следующем обновлении RISH.${WHITE}"
+      printf -- "${MSG[ssh.update.auth_failed]}\n" "${YELLOW}PasswordAuthentication${WHITE}" "sshd -T"
+      printf '%s\n' "${MSG[ssh.update.retry]}"
     fi
   fi
 fi

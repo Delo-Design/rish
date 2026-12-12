@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# This module is sourced by ri.sh, postupdate.sh and rish_check.sh and uses their color globals.
+# Callers that configure SSH load the ssh catalog and supply the terminal colors.
 # shellcheck disable=SC2154
 RISH_SSH_CONFIG_DIR="/etc/ssh/sshd_config.d"
 RISH_SSH_CONFIG_FILE="${RISH_SSH_CONFIG_DIR}/00-rish.conf"
@@ -185,7 +185,7 @@ prepare_sftp_authorized_keys() {
   while IFS= read -r user; do
     [[ -n "$user" ]] || continue
     if ! ensure_sftp_authorized_keys_file "$user"; then
-      echo -e "${RED}Не удалось подготовить ключи SFTP для пользователя ${user}.${WHITE}"
+      printf -- "${MSG[ssh.keys.prepare_failed]}\n" "${RED}${user}${WHITE}"
       return 1
     fi
   done < <(get_sftp_users)
@@ -222,7 +222,7 @@ print_sftp_authorized_key_summary() {
   parsed_count="$(printf '%s\n' "$summary" | awk 'NF { count++ } END { print count + 0 }')"
 
   if [[ "$parsed_count" -eq 0 ]]; then
-    echo "  - ключи отсутствуют"
+    printf '  - %s\n' "${MSG[ssh.keys.empty]}"
   else
     while IFS= read -r line; do
       [[ -n "$line" ]] || continue
@@ -234,15 +234,14 @@ print_sftp_authorized_key_summary() {
       comment="${details% (${key_type})}"
 
       if [[ -z "$comment" || "$comment" == "no comment" ]]; then
-        printf '  - %s — %b (%s)\n' "$fingerprint" "${YELLOW}комментарий отсутствует${WHITE}" "$key_type"
-      else
-        printf '  - %s — %b (%s)\n' "$fingerprint" "${YELLOW}${comment}${WHITE}" "$key_type"
+        comment="${MSG[ssh.keys.no_comment]}"
       fi
+      printf '  - %s — %s (%s)\n' "$fingerprint" "${YELLOW}${comment}${WHITE}" "$key_type"
     done <<<"$summary"
   fi
 
   if [[ "$parsed_count" -lt "$source_count" ]]; then
-    echo -e "  - ${YELLOW}часть строк не распознана как публичные SSH-ключи; требуется ручная проверка${WHITE}"
+    printf "  - ${MSG[ssh.keys.unparsed]}\n" "${YELLOW}SSH${WHITE}"
   fi
 }
 
@@ -260,12 +259,12 @@ remove_old_sftp_authorized_keys() {
         if [[ -n "$source_summary" ]]; then
           SFTP_KEYS_MIGRATED=1
           echo
-          echo -e "Перенос ключей пользователя ${YELLOW}${user}${WHITE}:"
-          echo -e "  Файл: ${YELLOW}${RISH_SFTP_AUTHORIZED_KEYS_DIR}/${user}${WHITE}"
+          printf -- "${MSG[ssh.keys.moved]}\n" "${YELLOW}${user}${WHITE}"
+          printf "  ${MSG[ssh.keys.file]}\n" "${YELLOW}${RISH_SFTP_AUTHORIZED_KEYS_DIR}/${user}${WHITE}"
           print_sftp_authorized_key_summary "${RISH_SFTP_AUTHORIZED_KEYS_DIR}/${user}"
         fi
       else
-        echo -e "${YELLOW}Старый файл ${source_file} не удалён, но SSH больше его не использует.${WHITE}"
+        printf -- "${MSG[ssh.keys.old_kept]}\n" "${YELLOW}${source_file}${WHITE}"
       fi
     fi
   done < <(get_sftp_users)
@@ -426,12 +425,20 @@ restore_rish_ssh_files() {
 }
 
 print_ssh_config_priority_error() {
-  echo -e "${RED}Не удалось применить${WHITE} настройки авторизации SSH."
-  echo -e "Файлы конфигурации SSH читаются из ${YELLOW}/etc/ssh${WHITE}, включая ${YELLOW}/etc/ssh/sshd_config${WHITE}"
-  echo -e "и файлы ${YELLOW}/etc/ssh/sshd_config.d/*.conf${WHITE}. Для большинства параметров используется первое найденное значение."
-  echo -e "Возможно, существует файл с именем, имеющим более высокий приоритет, чем ${YELLOW}00-rish.conf${WHITE},"
-  echo -e "либо настройка задана в основном ${YELLOW}sshd_config${WHITE} до директивы ${YELLOW}Include${WHITE}."
-  echo -e "Проверьте фактическую конфигурацию командой ${YELLOW}sshd -T${WHITE}."
+  printf -- "${MSG[ssh.config.apply_failed]}\n" "${RED}SSH${WHITE}"
+  printf -- "${MSG[ssh.config.locations]}\n" "${YELLOW}/etc/ssh${WHITE}" "${YELLOW}/etc/ssh/sshd_config${WHITE}"
+  printf -- "${MSG[ssh.config.files]}\n" "${YELLOW}/etc/ssh/sshd_config.d/*.conf${WHITE}"
+  printf -- "${MSG[ssh.config.priority]}\n" "${YELLOW}00-rish.conf${WHITE}"
+  printf -- "${MSG[ssh.config.include]}\n" "${YELLOW}sshd_config${WHITE}" "${YELLOW}Include${WHITE}"
+  printf -- "${MSG[ssh.config.check]}\n" "${YELLOW}sshd -T${WHITE}"
+}
+
+print_ssh_restore_result() {
+  if (( $1 == 0 )); then
+    printf '%s\n' "${MSG[ssh.restored]}"
+  else
+    printf -- "${MSG[ssh.restore_failed]}\n" "${RED}SSH${WHITE}"
+  fi
 }
 
 configure_ssh_password_authentication() {
@@ -443,6 +450,7 @@ configure_ssh_password_authentication() {
   local sshd_backup="${sshd_config}.rish-bak.$$"
   local had_config=0
   local changed_sshd_config=0
+  local restore_status=0
   local effective_settings
   local effective_password
   local effective_kbd_interactive
@@ -490,41 +498,43 @@ configure_ssh_password_authentication() {
     return 1
   fi
   if [[ "$changed_sshd_config" -eq 1 ]] && ! mv -f "$sshd_temp" "$sshd_config"; then
-    restore_rish_ssh_files "$had_config" "$backup_file" 0 "$sshd_backup" || true
+    restore_rish_ssh_files "$had_config" "$backup_file" 0 "$sshd_backup" || print_ssh_restore_result "$?"
     rm -f "$sshd_temp" "$sshd_backup"
     return 1
   fi
 
   if ! sshd -t; then
-    restore_rish_ssh_files "$had_config" "$backup_file" "$changed_sshd_config" "$sshd_backup" || true
-    echo -e "${RED}Ошибка конфигурации SSH.${WHITE} Предыдущие настройки восстановлены."
+    restore_rish_ssh_files "$had_config" "$backup_file" "$changed_sshd_config" "$sshd_backup" || restore_status=$?
+    printf -- "${MSG[ssh.config.invalid]}\n" "${RED}SSH${WHITE}"
+    print_ssh_restore_result "$restore_status"
     return 1
   fi
 
   effective_settings="$(get_effective_ssh_authentication)" || effective_settings=""
   read -r effective_password effective_kbd_interactive <<<"$effective_settings"
   if [[ "$effective_password" != "$target_value" || "$effective_kbd_interactive" != "no" ]]; then
-    restore_rish_ssh_files "$had_config" "$backup_file" "$changed_sshd_config" "$sshd_backup" || true
+    restore_rish_ssh_files "$had_config" "$backup_file" "$changed_sshd_config" "$sshd_backup" || restore_status=$?
     print_ssh_config_priority_error
-    echo "Предыдущие настройки восстановлены."
+    print_ssh_restore_result "$restore_status"
     return 1
   fi
 
   while IFS= read -r user; do
     [[ -n "$user" ]] || continue
     if ! sftp_security_is_effective "$user"; then
-      restore_rish_ssh_files "$had_config" "$backup_file" "$changed_sshd_config" "$sshd_backup" || true
+      restore_rish_ssh_files "$had_config" "$backup_file" "$changed_sshd_config" "$sshd_backup" || restore_status=$?
       print_ssh_config_priority_error
-      echo -e "Ограничения SFTP для пользователя ${YELLOW}${user}${WHITE} не применились."
-      echo "Предыдущие настройки восстановлены."
+      printf -- "${MSG[ssh.config.sftp_failed]}\n" "${YELLOW}${user}${WHITE}"
+      print_ssh_restore_result "$restore_status"
       return 1
     fi
   done < <(get_sftp_users)
 
   if ! systemctl reload sshd.service; then
-    restore_rish_ssh_files "$had_config" "$backup_file" "$changed_sshd_config" "$sshd_backup" || true
+    restore_rish_ssh_files "$had_config" "$backup_file" "$changed_sshd_config" "$sshd_backup" || restore_status=$?
     systemctl reload sshd.service >/dev/null 2>&1 || true
-    echo -e "${RED}Не удалось перечитать конфигурацию SSH.${WHITE} Предыдущие настройки восстановлены."
+    printf -- "${MSG[ssh.config.reload_failed]}\n" "${RED}SSH${WHITE}"
+    print_ssh_restore_result "$restore_status"
     return 1
   fi
 
