@@ -264,3 +264,12 @@ MSG[backup.crypto.ssh_verify]='Подтверждение владения SSH-�
 MSG[backup.crypto.ssh_check]='Проверяем соответствие приватного и публичного SSH-ключей.'
 MSG[backup.crypto.ssh_mismatch]='Приватный SSH-ключ не соответствует выбранному публичному ключу.'
 MSG[backup.crypto.ssh_verified]='Владение SSH-ключом подтверждено.'
+
+MSG[backup.joomla.create_list]='Сначала создайте список резервного копирования в меню RISH.'
+MSG[backup.joomla.no_sites]='В списке нет сайтов с включённым резервным копированием и указанной базой данных.'
+MSG[backup.joomla.choose]='Выберите сайт для настройки резервного копирования из админки.'
+MSG[backup.joomla.legend]='%s включено, %s отключено'
+MSG[backup.joomla.enabling]='Включаем резервное копирование из админки сайта %s. База данных — %s.'
+MSG[backup.joomla.enabled]='Резервное копирование из админки сайта %s включено.'
+MSG[backup.joomla.disabled]='Резервное копирование из админки сайта %s отключено.'
+MSG[backup.joomla.changed]='Запись сайта в списке резервного копирования изменилась. Выберите сайт заново.'

@@ -4,6 +4,17 @@ umask 077
 export LC_ALL=C
 
 RISH_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || exit 1
+# Обработчику systemd и команде отключения нужен только язык панели.
+# Остальные настройки сервера не должны влиять на приём и отмену заявок.
+RISH_LANG=ru
+if [[ -r "$RISH_DIR/rish_config.sh" ]]; then
+    RISH_LANG="$(sed -nE "s/^[[:space:]]*RISH_LANG=['\"]?([a-zA-Z0-9_-]+)['\"]?[[:space:]]*(#.*)?$/\1/p" \
+        "$RISH_DIR/rish_config.sh" | tail -n 1)"
+fi
+# shellcheck source=scripts/i18n.sh
+source "$RISH_DIR/scripts/i18n.sh" || exit 1
+RISH_HOME="$RISH_DIR" rish_load_messages common || exit 1
+RISH_HOME="$RISH_DIR" rish_load_messages joomla_backup || exit 1
 # shellcheck source=scripts/backup_source.sh
 source "$RISH_DIR/scripts/backup_source.sh" || exit 1
 SITE_ROOT=/var/www
@@ -13,7 +24,8 @@ DISK_RESERVE=536870912
 REQUEST_COOLDOWN=60
 
 fail() {
-    printf '%s\n' "$*" >&2
+    # shellcheck disable=SC2059
+    printf -- "$1\n" "${@:2}" >&2
     exit 1
 }
 
@@ -22,11 +34,11 @@ site_paths() {
     SITE_NAME="$2"
     [[ "$SITE_USER" =~ ^[a-z_][a-z0-9_-]*$ &&
        "$SITE_NAME" =~ ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] ||
-        fail 'Некорректное имя пользователя или сайта.'
+        fail "${MSG[joomla_backup.site_invalid]}"
     if ! SITE_UID="$(id -u -- "$SITE_USER")" || [[ "$SITE_UID" == 0 ]]; then
-        fail 'Нужен отдельный Unix-пользователь сайта.'
+        fail "${MSG[joomla_backup.user_required]}"
     fi
-    SITE_GID="$(id -g -- "$SITE_USER")" || fail 'Не удалось определить группу сайта.'
+    SITE_GID="$(id -g -- "$SITE_USER")" || fail "${MSG[joomla_backup.group_unknown]}"
     SITE_PARENT="$SITE_ROOT/$SITE_USER/www"
     USER_BACKUPS="$SITE_ROOT/$SITE_USER/backups"
     JOB_DIR="$USER_BACKUPS/$SITE_NAME"
@@ -45,16 +57,16 @@ prepare_directory() {
     local path="$1" gid="$2" mode="$3"
     if [[ ! -e "$path" && ! -L "$path" ]]; then
         if ! mkdir -m 0700 -- "$path" || ! chgrp -- "$gid" "$path" || ! chmod -- "$mode" "$path"; then
-            fail "Не удалось создать $path."
+            fail "${MSG[common.folder_create_failed]}" "$path"
         fi
     fi
-    trusted_directory "$path" "$gid" "$mode" || fail "Проверьте владельца и права каталога $path."
+    trusted_directory "$path" "$gid" "$mode" || fail "${MSG[common.folder_permissions]}" "$path"
 }
 
 check_user_directory() {
     if ! trusted_directory "$SITE_ROOT" 0 751 ||
        ! trusted_directory "$SITE_ROOT/$SITE_USER" "$SITE_GID" 750; then
-        fail 'Ожидаются штатные права RISH на /var/www и каталог пользователя.'
+        fail "${MSG[joomla_backup.user_permissions]}"
     fi
 }
 
@@ -78,26 +90,26 @@ refresh_backup_php_fpm_groups() {
         service="$version-php-fpm.service"
         systemctl is-active --quiet "$service" || continue
         master_pid="$(systemctl show --property=MainPID --value "$service")" ||
-            fail "Не удалось определить основной процесс $service."
-        [[ "$master_pid" =~ ^[1-9][0-9]*$ ]] || fail "Основной процесс $service не запущен."
+            fail "${MSG[joomla_backup.master_unknown]}" "$service"
+        [[ "$master_pid" =~ ^[1-9][0-9]*$ ]] || fail "${MSG[joomla_backup.master_stopped]}" "$service"
         php_fpm_workers_need_backup_group "$master_pid" "$backup_gid" || continue
         /opt/remi/"$version"/root/usr/sbin/php-fpm -t ||
-            fail "Исправьте конфигурацию $service и повторите включение бэкапов."
+            fail "${MSG[joomla_backup.fpm_config]}" "$service"
         reload_masters["$service"]="$master_pid"
     done
 
     for service in "${!reload_masters[@]}"; do
-        systemctl reload "$service" || fail "Не удалось обновить процессы $service для доступа к бэкапам."
+        systemctl reload "$service" || fail "${MSG[joomla_backup.fpm_reload]}" "$service"
     done
 
     # Remi отправляет сигнал асинхронно. Ждём ухода воркеров без новой группы.
     deadline=$((SECONDS + 30))
     for service in "${!reload_masters[@]}"; do
         while php_fpm_workers_need_backup_group "${reload_masters[$service]}" "$backup_gid"; do
-            ((SECONDS < deadline)) || fail "Процессы $service ещё обновляются. Повторите включение бэкапов."
+            ((SECONDS < deadline)) || fail "${MSG[joomla_backup.fpm_wait]}" "$service"
             sleep 1
         done
-        systemctl is-active --quiet "$service" || fail "Служба $service не работает после перечитывания конфигурации."
+        systemctl is-active --quiet "$service" || fail "${MSG[joomla_backup.fpm_stopped]}" "$service"
     done
 }
 
@@ -105,18 +117,18 @@ prepare_user_backups() {
     local group="rish-backup-$SITE_UID" backup_gid
     if [[ -e "$USER_BACKUPS" || -L "$USER_BACKUPS" ]]; then
         backup_gid="$(site_backup_group_gid "$SITE_USER" "$SITE_UID" "$SITE_GID")" ||
-            fail 'Проверьте отдельную группу для каталога бэкапов пользователя.'
+            fail "${MSG[joomla_backup.group_invalid]}"
     else
-        groupadd --system --force -- "$group" || fail 'Не удалось создать группу бэкапов.'
+        groupadd --system --force -- "$group" || fail "${MSG[joomla_backup.group_create_failed]}"
         backup_gid="$(site_backup_group_gid "$SITE_USER" "$SITE_UID" "$SITE_GID" 1)" ||
-            fail 'Группа бэкапов уже используется.'
+            fail "${MSG[joomla_backup.group_in_use]}"
         if ! (set -o pipefail; getent passwd | awk -F: -v gid="$backup_gid" '$4 == gid { used = 1 } END { exit used }'); then
-            fail 'Группа бэкапов используется как основная или её не удалось проверить.'
+            fail "${MSG[joomla_backup.group_primary]}"
         fi
         if ! backup_gid="$(site_backup_group_gid "$SITE_USER" "$SITE_UID" "$SITE_GID")"; then
-            usermod --append --groups "$group" -- "$SITE_USER" || fail 'Не удалось добавить пользователя в группу бэкапов.'
+            usermod --append --groups "$group" -- "$SITE_USER" || fail "${MSG[joomla_backup.group_add_failed]}"
             backup_gid="$(site_backup_group_gid "$SITE_USER" "$SITE_UID" "$SITE_GID")" ||
-                fail 'Не удалось подтвердить состав группы бэкапов.'
+                fail "${MSG[joomla_backup.group_check_failed]}"
         fi
 
         refresh_backup_php_fpm_groups "$backup_gid"
@@ -218,7 +230,19 @@ prepare_cloud_fetch_lock() {
 
 rollback_activation() {
     local unit="$1" active="$2" enabled="$3" activation_started="$4" inbox_was_open="$5"
-    local path_unit="rish-joomla-backup@$unit.path"
+    local path_unit="rish-joomla-backup@$unit.path" previous_db="$6"
+
+    # Восстанавливаем привязку БД до возобновления приёма заявок.
+    if [[ -n "$previous_db" ]]; then
+        if [[ -f "$previous_db" ]]; then
+            mv -fT -- "$previous_db" "$JOB_DIR/database"
+        else
+            rm -f -- "$JOB_DIR/database"
+        fi || {
+            printf '%s\n' "${MSG[joomla_backup.db_restore]}" >&2
+            return 1
+        }
+    fi
 
     if ((activation_started)); then
         if ((!active)); then
@@ -229,29 +253,29 @@ rollback_activation() {
         fi
         if ((active)) && ! systemctl is-active --quiet "$path_unit"; then
             if ! systemctl start "$path_unit" || ! systemctl is-active --quiet "$path_unit"; then
-                printf '%s\n' 'Не удалось восстановить наблюдатель заявок. Приём заявок закрыт.' >&2
+                printf '%s\n' "${MSG[joomla_backup.watcher_restore]}" >&2
                 return 1
             fi
         fi
     fi
 
     if ((inbox_was_open)) && ! chmod 0730 -- "$INBOX"; then
-        printf '%s\n' 'Не удалось восстановить права каталога приёма заявок.' >&2
+        printf '%s\n' "${MSG[joomla_backup.inbox_restore]}" >&2
         return 1
     fi
 }
 
 enable_site() (
     local database="$3" unit template temporary access_lock active=0 enabled=0
-    local activation_started=0 inbox_was_open=0
+    local activation_started=0 inbox_was_open=0 previous_db=""
     site_paths "$1" "$2"
-    valid_database "$database" || fail 'Некорректное имя базы данных.'
+    valid_database "$database" || fail "${MSG[common.db_name_invalid]}" "$database"
     check_user_directory
-    (open_site_source) || fail 'Не удалось открыть каталог сайта в пределах каталога пользователя.'
-    unit="$(systemd-escape --path -- "$JOB_DIR")" || fail 'Не удалось определить имя службы.'
+    (open_site_source) || exit 1
+    unit="$(systemd-escape --path -- "$JOB_DIR")" || fail "${MSG[joomla_backup.unit_name]}"
 
-    exec {access_lock}>>"/run/lock/rish-backup-access-$SITE_UID.lock" || fail 'Не удалось открыть блокировку настройки бэкапов.'
-    flock -x "$access_lock" || fail 'Не удалось заблокировать настройку бэкапов.'
+    exec {access_lock}>>"/run/lock/rish-backup-access-$SITE_UID.lock" || fail "${MSG[joomla_backup.lock_open]}"
+    flock -x "$access_lock" || fail "${MSG[joomla_backup.lock_failed]}"
     prepare_user_backups
     prepare_directory "$JOB_DIR" "$SITE_GID" 750
     prepare_directory "$STATUS_DIR" "$SITE_GID" 750
@@ -259,44 +283,53 @@ enable_site() (
     prepare_directory "$WORK_DIR" 0 700
     systemctl is-active --quiet "rish-joomla-backup@$unit.path" && active=1
     systemctl is-enabled --quiet "rish-joomla-backup@$unit.path" && enabled=1
-    trap 'rollback_activation "$unit" "$active" "$enabled" "$activation_started" "$inbox_was_open"' EXIT
+    trap 'rollback_activation "$unit" "$active" "$enabled" "$activation_started" "$inbox_was_open" "$previous_db"' EXIT
     trap 'exit 1' HUP INT TERM
     if trusted_directory "$INBOX" "$SITE_GID" 730; then
         inbox_was_open=1
-        chmod 0710 -- "$INBOX" || fail 'Не удалось временно закрыть приём заявок.'
+        chmod 0710 -- "$INBOX" || fail "${MSG[joomla_backup.inbox_pause]}"
     fi
     prepare_directory "$INBOX" "$SITE_GID" 710
-    temporary="$(mktemp -- "$WORK_DIR/database.XXXXXXXX")" || fail 'Не удалось создать настройку БД.'
-    if ! printf '%s\n' "$database" > "$temporary" ||
-       ! mv -fT -- "$temporary" "$JOB_DIR/database"; then
-        rm -f -- "$temporary"
-        fail 'Не удалось сохранить настройку БД.'
+    if [[ -L "$JOB_DIR/database" || ( -e "$JOB_DIR/database" && ! -f "$JOB_DIR/database" ) ]]; then
+        fail "${MSG[joomla_backup.db_prepare]}"
     fi
-    publish_schedule || fail 'Не удалось опубликовать расписание бэкапов.'
-    prepare_cloud_fetch_lock || fail 'Не удалось подготовить блокировку запросов скачивания.'
-    temporary="$(mktemp -- "$WORK_DIR/cloud-enabled.XXXXXXXX")" || fail 'Не удалось подготовить доступ к хранилищу.'
+    publish_schedule || fail "${MSG[joomla_backup.schedule_failed]}"
+    prepare_cloud_fetch_lock || fail "${MSG[joomla_backup.download_lock]}"
+    temporary="$(mktemp -- "$WORK_DIR/cloud-enabled.XXXXXXXX")" || fail "${MSG[joomla_backup.cloud_prepare]}"
     if ! chgrp -- "$SITE_GID" "$temporary" || ! chmod 0640 -- "$temporary" ||
        ! mv -fT -- "$temporary" "$JOB_DIR/cloud-enabled"; then
         rm -f -- "$temporary"
-        fail 'Не удалось сохранить настройку доступа к хранилищу.'
+        fail "${MSG[joomla_backup.cloud_save]}"
     fi
     for template in path service; do
         install -o root -g root -m 0644 -- \
             "$RISH_DIR/templates/systemd/rish-joomla-backup@.$template" \
-            "$SYSTEMD_DIR/rish-joomla-backup@.$template" || fail 'Не удалось установить шаблоны systemd.'
+            "$SYSTEMD_DIR/rish-joomla-backup@.$template" || fail "${MSG[joomla_backup.install_units]}"
     done
     if ! stop_legacy_timer "$unit" || ! systemctl daemon-reload; then
-        fail 'Не удалось загрузить шаблоны systemd.'
+        fail "${MSG[joomla_backup.load_units]}"
     fi
     activation_started=1
     if ! systemctl enable "rish-joomla-backup@$unit.path" ||
        ! systemctl restart "rish-joomla-backup@$unit.path" ||
-       ! systemctl is-active --quiet "rish-joomla-backup@$unit.path" ||
-       ! chmod 0730 -- "$INBOX"; then
-        fail 'Не удалось включить бэкапы из админки сайта.'
+       ! systemctl is-active --quiet "rish-joomla-backup@$unit.path"; then
+        fail "${MSG[joomla_backup.enable_failed]}"
     fi
+
+    # Меняем привязку БД только после запуска обработчика. Пока приём заявок
+    # не открыт, прежний файл доступен для отката через жёсткую ссылку.
+    temporary="$(mktemp -- "$WORK_DIR/database.XXXXXXXX")" || fail "${MSG[joomla_backup.db_prepare]}"
+    if ! printf '%s\n' "$database" > "$temporary" ||
+       { [[ -f "$JOB_DIR/database" ]] && ! ln -T -- "$JOB_DIR/database" "$temporary.old"; } ||
+       ! mv -fT -- "$temporary" "$JOB_DIR/database"; then
+        rm -f -- "$temporary" "$temporary.old"
+        fail "${MSG[joomla_backup.db_save]}"
+    fi
+    previous_db="$temporary.old"
+    chmod 0730 -- "$INBOX" || fail "${MSG[joomla_backup.enable_failed]}"
     trap - EXIT HUP INT TERM
-    printf 'Каталог заданий для настройки интеграции: %s\n' "$JOB_DIR"
+    rm -f -- "$previous_db"
+    printf -- "${MSG[joomla_backup.job_dir]}\n" "$JOB_DIR"
 )
 
 disable_site() {
@@ -306,26 +339,26 @@ disable_site() {
     if ! backup_gid="$(site_backup_group_gid "$SITE_USER" "$SITE_UID" "$SITE_GID")" ||
        ! trusted_directory "$USER_BACKUPS" "$backup_gid" 750 ||
        ! trusted_directory "$JOB_DIR" "$SITE_GID" 750; then
-        fail 'Каталог заданий не найден или имеет некорректные права.'
+        fail "${MSG[joomla_backup.job_unavailable]}"
     fi
-    unit="$(systemd-escape --path -- "$JOB_DIR")" || fail 'Не удалось определить имя службы.'
+    unit="$(systemd-escape --path -- "$JOB_DIR")" || fail "${MSG[joomla_backup.unit_name]}"
     if trusted_directory "$INBOX" "$SITE_GID" 730; then
-        chmod 0710 -- "$INBOX" || fail 'Не удалось закрыть приём заявок.'
+        chmod 0710 -- "$INBOX" || fail "${MSG[joomla_backup.inbox_close]}"
     fi
-    stop_legacy_timer "$unit" || fail 'Не удалось остановить прежний таймер бэкапов.'
+    stop_legacy_timer "$unit" || fail "${MSG[joomla_backup.timer_stop]}"
     path_unit="rish-joomla-backup@$unit.path"
     service_unit="rish-joomla-backup@$unit.service"
     load_state="$(systemctl show -p LoadState --value "$path_unit")" || [[ "$load_state" == not-found ]] ||
-        fail 'Не удалось проверить наблюдатель заявок.'
+        fail "${MSG[joomla_backup.watcher_check]}"
     if [[ "$load_state" != not-found ]]; then
-        systemctl disable --now "$path_unit" || fail 'Не удалось остановить наблюдатель заявок.'
+        systemctl disable --now "$path_unit" || fail "${MSG[joomla_backup.watcher_stop]}"
     fi
     load_state="$(systemctl show -p LoadState --value "$service_unit")" || [[ "$load_state" == not-found ]] ||
-        fail 'Не удалось проверить службу бэкапов.'
+        fail "${MSG[joomla_backup.service_check]}"
     if [[ "$load_state" != not-found ]]; then
-        systemctl stop "$service_unit" || fail 'Не удалось остановить службу бэкапов.'
+        systemctl stop "$service_unit" || fail "${MSG[joomla_backup.service_stop]}"
     fi
-    cancel_pending_requests || fail 'Не удалось очистить очередь бэкапов.'
+    cancel_pending_requests || fail "${MSG[joomla_backup.queue_failed]}"
 }
 
 write_status() {
@@ -364,7 +397,7 @@ discard_claim() {
     if [[ -d "$claim" && ! -L "$claim" ]]; then
         quarantine="$(mktemp -d -- "$WORK_DIR/rejected.XXXXXXXX")" || return 1
         mv -T -- "$claim" "$quarantine/request" || return 1
-        printf 'Недопустимый каталог заявки перемещён в %s\n' "$quarantine" >&2
+        printf -- "${MSG[joomla_backup.quarantined]}\n" "$quarantine" >&2
     else
         rm -f -- "$claim"
     fi
@@ -414,7 +447,7 @@ free_export_blocks() {
     local available
     available="$(df -B1 --output=avail -- "$DOWNLOADS" | awk 'NR == 2 {print $1}')" || return 1
     if [[ ! "$available" =~ ^[0-9]+$ ]] || ((available <= DISK_RESERVE)); then
-        printf 'Для экспорта нужно сохранить резерв 512 МиБ на диске.\n' >&2
+        printf -- "${MSG[joomla_backup.reserve]}\n" "$((DISK_RESERVE / 1024 / 1024))" >&2
         return 1
     fi
     printf '%s\n' "$(((available - DISK_RESERVE) / 1024))"
@@ -441,10 +474,7 @@ make_export() (
     blocks="$(free_export_blocks)" || return 1
     if ! (
         ulimit -f "$blocks" || exit 1
-        if ! open_site_source; then
-            printf 'Не удалось открыть проверенный каталог сайта %s.\n' "$SITE_NAME" >&2
-            exit 1
-        fi
+        open_site_source || exit 1
         # Преобразуем имена файлов и жёстких ссылок, сохраняя цели симлинков.
         /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/tar -cf - \
             --transform="flags=rh;s|^\\./|$SITE_NAME/|;s|^\\.$|$SITE_NAME/|" \
@@ -558,7 +588,7 @@ process_delete_claim() {
         write_status delete running 'Архив удаляется.' || return 1
         if [[ -L "$archive" || ( -e "$archive" && ( ! -f "$archive" || ! -O "$archive" ) ) ]] ||
            ! rm -f -- "$archive"; then
-            printf 'Не удалось удалить архив %s.\n' "$archive" >&2
+            printf -- "${MSG[joomla_backup.archive_remove]}\n" "$archive" >&2
             write_status delete failed 'Не удалось удалить архив. Подробности в журнале RISH.' || return 1
         else
             write_status delete ready 'Архив удалён.' || return 1
@@ -699,10 +729,10 @@ process_cloud_requests() (
 
 run_site() {
     local path="$1" worker_lock backup_gid status=0
-    [[ "$path" == "$SITE_ROOT/"* ]] || fail 'Некорректный каталог заданий.'
+    [[ "$path" == "$SITE_ROOT/"* ]] || fail "${MSG[joomla_backup.job_invalid]}"
     local relative="${path#"$SITE_ROOT/"}"
     site_paths "${relative%%/*}" "${relative##*/}"
-    [[ "$path" == "$JOB_DIR" ]] || fail 'Некорректный каталог заданий.'
+    [[ "$path" == "$JOB_DIR" ]] || fail "${MSG[joomla_backup.job_invalid]}"
     check_user_directory
     if ! backup_gid="$(site_backup_group_gid "$SITE_USER" "$SITE_UID" "$SITE_GID")" ||
        ! trusted_directory "$USER_BACKUPS" "$backup_gid" 750 ||
@@ -711,14 +741,14 @@ run_site() {
        ! trusted_directory "$STATUS_DIR" "$SITE_GID" 750 ||
        ! trusted_directory "$DOWNLOADS" "$SITE_GID" 750 ||
        ! trusted_directory "$WORK_DIR" 0 700; then
-        fail 'Небезопасные права каталога заданий.'
+        fail "${MSG[joomla_backup.job_permissions]}"
     fi
     [[ "$(stat -c %d -- "$INBOX")" == "$(stat -c %d -- "$WORK_DIR")" ]] ||
-        fail 'Каталоги приёма и обработки заявок должны находиться на одной файловой системе.'
+        fail "${MSG[joomla_backup.different_fs]}"
     exec {worker_lock}>>"$WORK_DIR/worker.lock" || return 1
     flock -n -E 75 "$worker_lock" || return "$?"
     if ! publish_schedule; then
-        printf '%s\n' 'Не удалось обновить расписание бэкапов.' >&2
+        printf '%s\n' "${MSG[joomla_backup.schedule_failed]}" >&2
         status=1
     fi
     find "$JOB_DIR" "$DOWNLOADS" -mindepth 1 -maxdepth 1 -type d -uid 0 -name '.export.????????' \
@@ -730,14 +760,14 @@ run_site() {
     return "$status"
 }
 
-((EUID == 0)) || fail 'Команда предназначена для администратора сервера.'
+((EUID == 0)) || fail "${MSG[common.root_required]}"
 case "${1:-}:$#" in
     enable:4) enable_site "$2" "$3" "$4" ;;
     disable:3) disable_site "$2" "$3" ;;
     run:2) run_site "$2" ;;
     *)
-        printf 'Использование: %s enable <пользователь> <сайт> <база>\n' "${0##*/}" >&2
-        printf '               %s disable <пользователь> <сайт>\n' "${0##*/}" >&2
+        printf -- "${MSG[joomla_backup.usage_enable]}\n" "${0##*/}" >&2
+        printf -- "${MSG[joomla_backup.usage_disable]}\n" "${0##*/}" >&2
         exit 2
         ;;
 esac

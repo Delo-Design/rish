@@ -182,3 +182,8 @@ MSG[common.enter_value]='Введите %s'
 MSG[common.info]='Сведения'
 MSG[common.status]='Состояние'
 MSG[common.source]='Источник'
+
+MSG[common.enable]='Включить'
+MSG[common.disable]='Отключить'
+MSG[common.db_missing]='База данных %s не найдена в MariaDB.'
+MSG[common.folder_permissions]='Проверьте владельца и права каталога %s.'

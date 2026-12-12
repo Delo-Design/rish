@@ -5,16 +5,6 @@ BACKUP_JOOMLA_MODE=0
 BACKUP_NEW_SITE_MODE=0
 BACKUP_SNAPSHOT_TIME_PATTERN='[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}(-[0-9]{2}(-[0-9]{9})?)?'
 if [[ "${1:-}" == --joomla-site ]]; then
-    if ((EUID != 0)); then
-        printf 'Серверный обработчик бэкапов из админки сайта запускается от root.\n' >&2
-        exit 2
-    fi
-    if [[ "$#" -ne 4 || ! "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*[$]?$ ||
-          ! "$3" =~ ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ||
-          ! "$4" =~ ^[A-Za-z0-9_][A-Za-z0-9_\$.-]{0,63}$ ]]; then
-        printf 'Использование: %s --joomla-site <пользователь> <сайт> <база-данных>\n' "${0##*/}" >&2
-        exit 2
-    fi
     BACKUP_JOOMLA_MODE=1
 elif [[ "${1:-}" == --new-site ]]; then
     BACKUP_NEW_SITE_MODE=1
@@ -128,9 +118,9 @@ source "$SCRIPT_DIR/scripts/i18n.sh" || exit 1
 RISH_HOME="$SCRIPT_DIR" rish_load_messages common || exit 1
 
 # До создания конфига действует русский язык. Фоновые задания не открывают меню.
-if [[ ! -f "$config_file" && -z "$BACKUP_REMOTE_MENU_MODE" && "$BACKUP_NEW_SITE_MODE" == 0 ]]; then
+if [[ ! -f "$config_file" && -z "$BACKUP_REMOTE_MENU_MODE" && "$BACKUP_NEW_SITE_MODE" == 0 && "$BACKUP_JOOMLA_MODE" == 0 ]]; then
     printf -- "${MSG[common.file_missing]}\n" "$LRED$config_file$WHITE" >&2
-    [[ "$BACKUP_JOOMLA_MODE" == 0 && "${1:-}" != auto ]] || exit 1
+    [[ "${1:-}" != auto ]] || exit 1
     vertical_menu current 1 0 5 default=0 "${MSG[common.create_config]}" "${MSG[common.exit]}" || exit 0
     if ! mkdir -p -- "${config_file%/*}" || ! printf 'RISH_LANG=ru\n' > "$config_file"; then
         printf -- "${MSG[common.write_failed]}\n" "$LRED$config_file$WHITE" >&2
@@ -224,6 +214,21 @@ if [[ "$BACKUP_NEW_SITE_MODE" == 1 ]]; then
     rclone_remote="${rclone_remote-ydisk}"
 fi
 if [[ "$BACKUP_JOOMLA_MODE" == 1 ]]; then
+    if ((EUID != 0)); then
+        printf '%s\n' "${MSG[common.root_required]}" >&2
+        exit 2
+    fi
+    RISH_HOME="$SCRIPT_DIR" rish_load_messages joomla_backup || exit 1
+    if [[ "$#" -ne 4 || ! "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*[$]?$ ||
+          ! "$3" =~ ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] ||
+       ! valid_backup_database_name "$4"; then
+        printf -- "${MSG[joomla_backup.usage_site]}\n" "${0##*/}" >&2
+        exit 2
+    fi
+    if [[ ! -f "$config_file" ]]; then
+        printf -- "${MSG[common.file_missing]}\n" "$config_file" >&2
+        exit 1
+    fi
     DIR_BACKUP="${DIR_BACKUP:-/root/backup}"
     splitarchive="${splitarchive:-500m}"
     backup_queue_mib="${backup_queue_mib:-5000}"
@@ -346,7 +351,7 @@ backup_joomla_site_records() {
     local list_path site_user="${1:-}" site_name="${2:-}" site_db="${3:-}"
     if [[ ! -f "$backupall2" || -L "$backupall2" ]] ||
        ! list_path="$(realpath -e -- "$backupall2")" || ! backup_root_managed_path "$list_path"; then
-        printf 'Для бэкапа из админки сайта нужен список объектов, доступный на запись только root.\n' >&2
+        printf '%s\n' "${MSG[common.backup_list_owner]}" >&2
         return 1
     fi
     awk -F';' -v user="$site_user" -v site="$site_name" -v db="$site_db" '
@@ -370,17 +375,17 @@ backup_joomla_site() {
     local site_user="$1" site_name="$2" site_db="$3" site_uid selected_record row_policy
 
     if ! site_uid="$(id -u -- "$site_user")" || [[ "$site_uid" == 0 ]]; then
-        printf 'Для бэкапа нужен существующий непривилегированный пользователь сайта.\n' >&2
+        printf '%s\n' "${MSG[joomla_backup.user_required]}" >&2
         return 1
     fi
     selected_record="$(backup_joomla_site_records "$site_user" "$site_name" "$site_db")" || return 1
     if [[ -z "$selected_record" ]]; then
-        printf 'В списке бэкапов нужна одна запись сайта %s с базой %s.\n' "$site_name" "$site_db" >&2
+        printf -- "${MSG[common.backup_list_entry]}\n" "$site_name" "$site_db" >&2
         return 1
     fi
     IFS=';' read -r _ _ _ _ _ row_policy _ <<< "$selected_record"
     if ! backup_parse_archive_policy "$row_policy" || [[ "$BACKUP_ARCHIVE_MODE" == disabled ]]; then
-        printf 'Резервное копирование сайта %s не включено в списке RISH.\n' "$site_name" >&2
+        printf -- "${MSG[joomla_backup.policy_invalid]}\n" "$site_name" >&2
         return 1
     fi
 
@@ -444,6 +449,7 @@ backup_joomla_setup_menu() (
     local -a records=() labels=() page_labels=()
     local -A site_actions=()
 
+    RISH_HOME="$SCRIPT_DIR" rish_load_messages joomla_backup || return 1
     if [[ -f "$backupall2" || -L "$backupall2" ]]; then
         rows="$(backup_joomla_site_records)" || { list_status=$?; rows=""; }
     fi
@@ -482,15 +488,16 @@ backup_joomla_setup_menu() (
 
     if ((${#records[@]} == 0)); then
         if [[ ! -f "$backupall2" && ! -L "$backupall2" ]]; then
-            printf 'Сначала создайте список бэкапов в меню RISH.\n'
+            printf '%s\n' "${MSG[backup.joomla.create_list]}"
         elif ((list_status == 0)); then
-            printf 'В списке бэкапов нет сайтов с включённой архивацией и указанной БД.\n'
+            printf '%s\n' "${MSG[backup.joomla.no_sites]}"
         fi
-        vertical_menu "current" 2 0 5 "Назад"
+        vertical_menu "current" 2 0 5 "${MSG[common.back]}"
         return "$list_status"
     fi
 
-    printf 'Выберите сайт для настройки бэкапов из админки.\n[+] включены, [-] отключены\n'
+    printf '%s\n' "${MSG[backup.joomla.choose]}"
+    printf -- "${MSG[backup.joomla.legend]}\n" '[+]' '[-]'
     page_start=$((default_index / page_size * page_size))
     while true; do
         page_end=$((page_start + page_size))
@@ -500,13 +507,13 @@ backup_joomla_setup_menu() (
         next_index=-1
         if ((page_start > 0)); then
             previous_index=${#page_labels[@]}
-            page_labels+=("Предыдущая страница")
+            page_labels+=("${MSG[common.previous_page]}")
         fi
         if ((page_end < ${#labels[@]})); then
             next_index=${#page_labels[@]}
-            page_labels+=("Следующая страница")
+            page_labels+=("${MSG[common.next_page]}")
         fi
-        page_labels+=("Назад")
+        page_labels+=("${MSG[common.back]}")
 
         terminal_size="$(stty size)"
         read -r terminal_lines terminal_columns <<< "$terminal_size"
@@ -535,11 +542,12 @@ backup_joomla_setup_menu() (
         site_key="$site_user/$site_name"
         action=${site_actions[$site_key]}
         if [[ "$action" == disable ]]; then
-            action_label="Отключить"
+            action_label="${MSG[common.disable]}"
         else
-            action_label="Включить"
+            action_label="${MSG[common.enable]}"
         fi
         action_width=${#action_label}
+        ((action_width < ${#MSG[common.back]})) && action_width=${#MSG[common.back]}
         menu_x=$VERTICAL_MENU_LAST_X
         menu_height=$VERTICAL_MENU_LAST_HEIGHT
         menu_width=$VERTICAL_MENU_LAST_OUTER_WIDTH
@@ -557,7 +565,7 @@ backup_joomla_setup_menu() (
             action_x=$menu_x
             action_y=$((menu_y + menu_height))
         fi
-        vertical_menu "$action_y" "$action_x" 0 "$action_width" nomouse "default=1" "$action_label" "Назад"
+        vertical_menu "$action_y" "$action_x" 0 "$action_width" nomouse "default=1" "$action_label" "${MSG[common.back]}"
         choice=$?
 
         # Подменю снизу может прокрутить терминал вместе со списком.
@@ -572,36 +580,42 @@ backup_joomla_setup_menu() (
 
         if [[ "$action" == disable ]]; then
             if /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" disable "$site_user" "$site_name"; then
-                printf 'Бэкапы из админки сайта %b%s%b отключены.\n' "$GREEN" "$site_name" "$WHITE"
+                printf -- "${MSG[backup.joomla.disabled]}\n" "$GREEN$site_name$WHITE"
             else
                 status=$?
-                vertical_menu "current" 2 0 5 "Нажмите Enter"
+                vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
             fi
             return "$status"
         fi
 
-        printf 'Включение бэкапов из админки сайта %b%s%b. База данных %b%s%b.\n' \
-            "$GREEN" "$site_name" "$WHITE" "$GREEN" "$site_db" "$WHITE"
+        printf -- "${MSG[backup.joomla.enabling]}\n" "$GREEN$site_name$WHITE" "$GREEN$site_db$WHITE"
 
         if ! verified_record="$(backup_joomla_site_records "$site_user" "$site_name" "$site_db")" ||
            [[ -z "$verified_record" ]]; then
-            printf 'Запись сайта в списке бэкапов изменилась. Выберите сайт заново.\n' >&2
+            printf '%s\n' "${MSG[backup.joomla.changed]}" >&2
             status=1
         else
             IFS=';' read -r _user _site _type _db _remote policy _rest <<< "$verified_record"
             if ! backup_parse_archive_policy "$policy" || [[ "$BACKUP_ARCHIVE_MODE" == disabled ]]; then
-                printf 'Резервное копирование сайта %s отключено или настроено неверно.\n' "$site_name" >&2
+                printf -- "${MSG[joomla_backup.policy_invalid]}\n" "$site_name" >&2
                 status=1
-            elif ! db_exists "$site_db" exact; then
-                printf 'База данных %s недоступна в MariaDB.\n' "$site_db" >&2
-                status=1
-            else
-                /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" enable "$site_user" "$site_name" "$site_db" ||
+            elif db_exists "$site_db" exact; then
+                if /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" enable "$site_user" "$site_name" "$site_db"; then
+                    printf -- "${MSG[backup.joomla.enabled]}\n" "$GREEN$site_name$WHITE"
+                else
                     status=$?
+                fi
+            else
+                if [[ $? == 2 ]]; then
+                    printf -- "${MSG[common.db_check_failed]}\n" "$site_db" >&2
+                else
+                    printf -- "${MSG[common.db_missing]}\n" "$site_db" >&2
+                fi
+                status=1
             fi
         fi
         if ((status != 0)); then
-            vertical_menu "current" 2 0 5 "Нажмите Enter"
+            vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
         fi
         return "$status"
     done

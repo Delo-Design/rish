@@ -182,3 +182,8 @@ MSG[common.enter_value]='Enter %s'
 MSG[common.info]='Details'
 MSG[common.status]='Status'
 MSG[common.source]='Source'
+
+MSG[common.enable]='Enable'
+MSG[common.disable]='Disable'
+MSG[common.db_missing]='Database %s was not found in MariaDB.'
+MSG[common.folder_permissions]='Check the owner and permissions of directory %s.'
