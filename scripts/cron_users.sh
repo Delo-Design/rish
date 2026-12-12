@@ -1,14 +1,5 @@
 #!/usr/bin/env bash
 
-source /root/rish/windows.sh
-source /root/rish/scripts/cron_access.sh
-
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
-ROOT_COLOR='\033[1;36m'
-
 function cron_users_edit() {
   local user="$1"
   local editor="${VISUAL:-${EDITOR:-/usr/bin/vi}}"
@@ -73,46 +64,61 @@ function cron_users_show_edit_error() {
     name_color="$ROOT_COLOR"
   fi
   if ((edit_status != 0 || install_failed)) || [[ -n "$draft_path" ]]; then
-    printf '\nИзменения CRON для %b%s%b %bне сохранены%b\n' \
-      "$name_color" "$user" "$WHITE" "$RED" "$WHITE"
+    printf "\n${MSG[cron.edit.not_saved]}\n" "${name_color}${user}${WHITE}" "$RED" "$WHITE"
   else
-    printf '\nДиагностика CRON для %b%s%b\n' "$name_color" "$user" "$WHITE"
+    printf "\n${MSG[cron.edit.diagnostics]}\n" "${name_color}${user}${WHITE}"
   fi
 
   if ((missing_newline)) && [[ -n "$draft_path" ]]; then
-    echo 'В конце последней строки отсутствует перевод строки.'
+    printf '%s\n' "${MSG[cron.edit.missing_newline]}"
   elif ((${#diagnostics[@]})); then
     printf '  %s\n' "${diagnostics[@]}"
   elif ((edit_status != 0)); then
-    printf 'Код завершения crontab %s\n' "$edit_status"
+    printf -- "${MSG[cron.edit.exit_code]}\n" "$edit_status"
   fi
 
   if [[ -n "$draft_path" ]]; then
-    printf 'Черновик %b%s%b\n' "$YELLOW" "$draft_path" "$WHITE"
+    printf -- "${MSG[cron.edit.draft]}\n" "${YELLOW}${draft_path}${WHITE}"
   fi
   echo
 }
 
 function cron_users() {
+  local RISH_HOME RISH_LANG=ru
+  local RED=$'\033[0;31m' WHITE=$'\033[0m' YELLOW=$'\033[0;33m' ROOT_COLOR=$'\033[1;36m'
+  local edit_label open_label
   local context_directory="${1:-$PWD}"
   context_directory="${context_directory%/}/"
   local target_user=""
   local edit_output=""
   local edit_status=0
 
+  RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
+  if [[ -f "${RISH_HOME}/rish_config.sh" ]]; then
+    source "${RISH_HOME}/rish_config.sh" || return 1
+  fi
+  source "${RISH_HOME}/scripts/i18n.sh" || return 1
+  rish_load_messages common || return 1
+  source "${RISH_HOME}/windows.sh" || return 1
+  source "${RISH_HOME}/scripts/cron_access.sh" || return 1
+  if ! rish_load_messages cron; then
+    vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
+    return 1
+  fi
+
   while true; do
     clear
-    echo -e "${WHITE}CRON для пользователей (/home/*) и root:${WHITE}"
+    printf '%s\n' "${MSG[cron.title]}"
     if cron_allow_is_secure; then
-      echo -e "Управление crontab разрешено только пользователю ${ROOT_COLOR}root${WHITE}."
+      printf -- "${MSG[cron.root_only]}\n" "${ROOT_COLOR}root${WHITE}"
     else
-      echo -e "${RED}Внимание:${WHITE} /etc/cron.allow не соответствует безопасной конфигурации RISH."
+      printf "%s: ${MSG[cron.access_warning]}\n" "${RED}${MSG[common.warning]}${WHITE}" "$RISH_CRON_ALLOW_FILE"
     fi
     echo
 
     local users=("root")
     local home_users=()
-    local menu_items=("Выход" "Вывести все cron-задания всех пользователей")
+    local menu_items=("${MSG[common.exit]}" "${MSG[cron.menu.show_all]}")
     local menu_users=()
     local default_index=0
     local user
@@ -140,7 +146,8 @@ function cron_users() {
         if [[ "$context_directory" == "/var/www/${user}/"* || "$context_directory" == "/home/${user}/"* ]]; then
           default_index=${#menu_items[@]}
         fi
-        menu_items+=("Создать/отредактировать CRON для ${user}")
+        printf -v edit_label -- "${MSG[cron.menu.edit]}" "$user"
+        menu_items+=("$edit_label")
         menu_users+=("$user")
 
         if cron_content="$(LC_ALL=C crontab -l -u "$user" 2>&1)"; then
@@ -149,7 +156,7 @@ function cron_users() {
           cron_content=""
         else
           read_errors=1
-          echo -e "Не удалось прочитать CRON пользователя ${YELLOW}${user}${WHITE}:"
+          printf -- "${MSG[cron.read_error]}\n" "${YELLOW}${user}${WHITE}"
           printf '  %s\n\n' "$cron_content"
           continue
         fi
@@ -175,7 +182,7 @@ function cron_users() {
           if [[ "$user" == "root" ]]; then
             name_color="${ROOT_COLOR}"
           fi
-          printf "─ %b%s%b %s\n" \
+          printf "─ %s%s%s %s\n" \
             "${name_color}" "${user}" "${WHITE}" \
             "$(printf '─%.0s' $(seq 1 $pad_total))"
 
@@ -188,14 +195,12 @@ function cron_users() {
 
     if [ "$any_jobs" -eq 0 ]; then
       if [[ "$read_errors" -eq 0 ]]; then
-        echo -e "Не создано ни одного ${YELLOW}cron-задания${WHITE} у root и пользователей из /home."
-        echo
+        printf '%s\n\n' "${MSG[cron.empty]}"
       fi
     fi
 
     if [[ "$read_errors" -eq 1 ]]; then
-      echo -e "${YELLOW}Список CRON может быть неполным из-за ошибок чтения.${WHITE}"
-      echo
+      printf '%s: %s\n\n' "${YELLOW}${MSG[common.warning]}${WHITE}" "${MSG[cron.incomplete]}"
     fi
 
     local menu_height=0
@@ -211,7 +216,7 @@ function cron_users() {
       edit_status=0
     fi
 
-    echo -e "${WHITE}Выберите действие:${WHITE}"
+    printf '%s\n' "${MSG[common.choose_action]}"
     vertical_menu "current" 2 "$menu_height" 5 "default=$default_index" "${menu_items[@]}"
     local choice=$?
     if ((choice == 255)) || ((choice == 0)); then
@@ -225,39 +230,31 @@ function cron_users() {
     target_user="${menu_users[$idx]}"
     if [ -n "$target_user" ]; then
       clear
-      echo -e "${WHITE}Сейчас откроется редактор crontab для пользователя ${YELLOW}${target_user}${WHITE}."
-      echo
-      echo "Каждая задача — это отдельная строка."
-      echo "Важно: каждая строка должна заканчиваться Enter,"
-      echo "и последняя строка тоже должна оканчиваться переводом строки."
-      echo
-      echo "Схема полей (пример из crontab):"
-      echo ""
-      echo "# ┌──────── минуты (0 - 59)"
-      echo "# │ ┌────── часы (0 - 23)"
-      echo "# │ │ ┌──── день месяца (1 - 31)"
-      echo "# │ │ │ ┌── месяц (1 - 12) или jan,feb,mar,apr ..."
-      echo "# │ │ │ │ ┌ день недели (0 - 6) (Sunday=0 или 7) или sun,mon,tue,wed,thu,fri,sat"
-      echo "# │ │ │ │ │"
-      echo "# * * * * * команда для исполнения"
-      echo
-      echo "Звездочка (*) означает «каждое значение» этого поля"
-      echo "(например, в минутах — каждую минуту, в часах — каждый час)."
-      echo
-      echo "Пример (вызывает скрипт php в 3:05 ночи каждый день):"
+      printf -- "${MSG[cron.help.title]}\n\n" "${YELLOW}${target_user}${WHITE}"
+      printf '%s\n%s\n\n' "${MSG[cron.help.line]}" "${MSG[cron.help.newline]}"
+      printf '%s\n\n' "${MSG[cron.help.fields]}"
+      printf '# ┌──────── %s\n' "${MSG[cron.help.minute]}"
+      printf '# │ ┌────── %s\n' "${MSG[cron.help.hour]}"
+      printf '# │ │ ┌──── %s\n' "${MSG[cron.help.day]}"
+      printf '# │ │ │ ┌── %s\n' "${MSG[cron.help.month]}"
+      printf '# │ │ │ │ ┌ %s\n' "${MSG[cron.help.weekday]}"
+      printf '# │ │ │ │ │\n'
+      printf '# * * * * * %s\n\n' "${MSG[cron.help.command]}"
+      printf '%s\n%s\n\n' "${MSG[cron.help.star]}" "${MSG[cron.help.star_example]}"
+      printf '%s\n' "${MSG[cron.help.example]}"
       echo "5 3 * * * /bin/php82 /var/www/siteuser/www/rish.su/cli/joomla.php radicalsitemap:scan --live-site=https://rish.su/"
       echo
-      echo "Если вы не справитесь самостоятельно, то вот понятный генератор cron в интернете:"
+      printf '%s\n' "${MSG[cron.help.generator]}"
       echo "https://crontab-generator.org/"
       echo
-      vertical_menu "current" 2 0 5 "Открыть редактор crontab для ${target_user}" "Выйти"
+      printf -v open_label -- "${MSG[cron.menu.open]}" "$target_user"
+      vertical_menu "current" 2 0 5 "$open_label" "${MSG[common.exit]}"
       local edit_choice=$?
       if ((edit_choice == 0)); then
         clear
-        printf 'Если Cronie предложит повторить редактирование, введите %bY%b и нажмите Enter.\n' \
-          "$YELLOW" "$WHITE"
-        printf '%s\n' 'Откроется тот же черновик.'
-        printf '%s\n\n' 'При ошибке premature EOF нажмите Enter в конце последней строки задания.'
+        printf -- "${MSG[cron.help.retry]}\n" "${YELLOW}Y${WHITE}"
+        printf '%s\n' "${MSG[cron.help.same_draft]}"
+        printf -- "${MSG[cron.help.premature_eof]}\n\n" 'premature EOF'
         {
           edit_output="$(cron_users_edit "$target_user")" || edit_status=$?
         } 3>&1 4>&2
