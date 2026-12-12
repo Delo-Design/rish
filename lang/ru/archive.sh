@@ -153,3 +153,9 @@ MSG[archive.ssh_passphrase]='Если ключ защищён паролем, %s
 MSG[archive.key_required]='Для восстановления зашифрованных копий понадобятся файл приватного ключа и пароль к нему.'
 MSG[archive.key_check]='Проверяем защищённый приватный ключ.'
 MSG[archive.key_save_failed]='Не удалось сохранить защищённый ключ в %s.'
+
+MSG[archive.creating_files]='Создаём архив файлов…'
+MSG[archive.creating_dump]='Создаём дамп базы данных %s…'
+MSG[archive.encryption]='Шифрование — %s. Публичных ключей — %s.'
+MSG[archive.files_changed]='Файлы %s изменились во время архивации. Их копии могут быть неполными.'
+MSG[archive.last_part_failed]='Не удалось определить последнюю часть архива.'

@@ -3,6 +3,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKUP_MENU_ARGS=("$@")
 BACKUP_JOOMLA_MODE=0
 BACKUP_NEW_SITE_MODE=0
+BACKUP_USAGE_ERROR=0
 BACKUP_SNAPSHOT_TIME_PATTERN='[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}(-[0-9]{2}(-[0-9]{9})?)?'
 if [[ "${1:-}" == --joomla-site ]]; then
     BACKUP_JOOMLA_MODE=1
@@ -15,8 +16,7 @@ if [[ "${1:-}" == --no-dereference ]]; then
     shift
     if ! { [[ "${1:-}" == auto && "$#" -le 2 ]] ||
            [[ "${1:-}" == --mc && "$#" -eq 3 && -n "$2" && -n "$3" ]]; }; then
-        printf 'После --no-dereference укажите auto [список] или --mc <имя-папки> <родительский-каталог>.\n' >&2
-        exit 2
+        BACKUP_USAGE_ERROR=1
     fi
 fi
 BACKUP_MC_NAME=""
@@ -117,8 +117,12 @@ RISH_LANG=ru
 source "$SCRIPT_DIR/scripts/i18n.sh" || exit 1
 RISH_HOME="$SCRIPT_DIR" rish_load_messages common || exit 1
 
-# До создания конфига действует русский язык. Фоновые задания не открывают меню.
-if [[ ! -f "$config_file" && -z "$BACKUP_REMOTE_MENU_MODE" && "$BACKUP_NEW_SITE_MODE" == 0 && "$BACKUP_JOOMLA_MODE" == 0 ]]; then
+# Только штатные режимы настройки и архивации создают и дополняют конфиг.
+config_writable=0
+if [[ -z "$BACKUP_REMOTE_MENU_MODE" && "$BACKUP_NEW_SITE_MODE" == 0 && "$BACKUP_JOOMLA_MODE" == 0 && "$BACKUP_USAGE_ERROR" == 0 ]]; then
+    config_writable=1
+fi
+if [[ ! -f "$config_file" && "$config_writable" == 1 ]]; then
     printf -- "${MSG[common.file_missing]}\n" "$LRED$config_file$WHITE" >&2
     [[ "${1:-}" != auto ]] || exit 1
     vertical_menu current 1 0 5 default=0 "${MSG[common.create_config]}" "${MSG[common.exit]}" || exit 0
@@ -181,9 +185,8 @@ set_config_var() {
     fi
 }
 
-# Только штатные режимы настройки и архивации дополняют файл конфигурации.
 config_write_failed=0
-if [[ -z "$BACKUP_REMOTE_MENU_MODE" && "$BACKUP_JOOMLA_MODE" == 0 && "$BACKUP_NEW_SITE_MODE" == 0 ]]; then
+if ((config_writable)); then
     for var in "${!vars[@]}"; do
         if ! add_var_if_not_exists "$var" "${vars[$var]}"; then
             config_write_failed=1
@@ -206,6 +209,11 @@ if ((config_write_failed)); then
     exit 1
 fi
 RISH_HOME="$SCRIPT_DIR" rish_load_messages archive || exit 1
+RISH_HOME="$SCRIPT_DIR" rish_load_messages backup || exit 1
+if ((BACKUP_USAGE_ERROR)); then
+    printf '%s\n' "${MSG[backup.run.usage]}" >&2
+    exit 2
+fi
 if [[ -n "$BACKUP_REMOTE_MENU_MODE" ]]; then
     server="${server:-backup_server}"
 fi
@@ -304,14 +312,14 @@ backup_single_record() (
     local selected_record="$1" backup_scope="$2" temp_list
 
     if ! temp_list="$(mktemp)"; then
-        echo "Не удалось подготовить список для одиночной архивации."
+        printf '%s\n' "${MSG[backup.run.single_create_failed]}"
         return 1
     fi
     trap 'rm -f -- "$temp_list"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     if ! printf '%s\n' "$selected_record" > "$temp_list"; then
-        echo "Не удалось сохранить список для одиночной архивации."
+        printf '%s\n' "${MSG[backup.run.single_save_failed]}"
         return 1
     fi
 
@@ -323,7 +331,7 @@ backup_selected_object() {
     local selected_record
 
     if ! selected_record="$(selected_backup_record)"; then
-        echo -e "Архивация ${YELLOW}${BACKUP_MC_NAME}${WHITE} недоступна: проверьте каталог и запись в списке бэкапов."
+        printf -- "${MSG[backup.run.selection_unavailable]}\n" "$YELLOW$BACKUP_MC_NAME$WHITE"
         return 1
     fi
     backup_single_record "$selected_record" selected
@@ -1023,7 +1031,8 @@ backupall() (
     local BACKUP_REMOVE_ERROR
     local current_year current_month current_month_index oldest_month_index
     local keep_last_count keep_monthly_count retention_limit=10000 failed_count failed_limit failed_more
-    local -a EXCLUDE_OPTS EXCLUDE_DIRS REMOTE_DIRS DATE_DIRS FAILED_REMOVALS VALID_REMOTES
+    local valid_remotes requested_remote
+    local -a EXCLUDE_OPTS EXCLUDE_DIRS REMOTE_DIRS DATE_DIRS FAILED_REMOVALS
     local -A KEEP_DIRS MONTHLY_MONTHS DATE_DIR_HAS_FILES RETENTION_GROUPS GROUP_DATES
 
     backup_log() {
@@ -1033,16 +1042,18 @@ backupall() (
     }
 
     backup_error_detail() {
-        printf '%s\n' "$1" >&2
-        backup_log "$1"
+        local message
+        printf -v message -- "$@"
+        printf '%s\n' "$message" >&2
+        backup_log "$message"
     }
 
     if ! command -v flock >/dev/null 2>&1; then
-        echo -e "Не удалось запустить архивацию: команда ${LRED}flock${WHITE} не найдена."
+        printf -- "${MSG[common.command_missing]}\n" "${LRED}flock$WHITE"
         return 1
     fi
     if [[ -L "$backup_lock_file" || ( -e "$backup_lock_file" && ! -f "$backup_lock_file" ) ]]; then
-        echo -e "Небезопасный файл блокировки: ${LRED}${backup_lock_file}${WHITE}."
+        printf -- "${MSG[backup.run.lock_unsafe]}\n" "$LRED$backup_lock_file$WHITE"
         return 1
     fi
 
@@ -1051,44 +1062,40 @@ backupall() (
     umask 077
     if ! exec {backup_lock_fd}>> "$backup_lock_file"; then
         umask "$backup_lock_umask"
-        echo -e "Не удалось открыть файл блокировки: ${LRED}${backup_lock_file}${WHITE}."
+        printf -- "${MSG[backup.run.lock_open_failed]}\n" "$LRED$backup_lock_file$WHITE"
         return 1
     fi
     umask "$backup_lock_umask"
 
     flock -n -E 75 "$backup_lock_fd" || backup_lock_status=$?
     if [[ "$backup_lock_status" -eq 75 ]]; then
-        echo -e "Архивация уже ${YELLOW}выполняется${WHITE}. Повторите позже."
-        backup_log "Архивация пропущена: другой процесс уже выполняет резервное копирование."
+        printf '%s\n' "${MSG[backup.run.busy]}"
+        backup_log "${MSG[backup.run.busy]}"
         return 75
     fi
     if [[ "$backup_lock_status" -ne 0 ]]; then
-        echo -e "Не удалось установить блокировку: ${LRED}${backup_lock_file}${WHITE}."
+        printf -- "${MSG[backup.run.lock_failed]}\n" "$LRED$backup_lock_file$WHITE"
         return 1
     fi
 
-    mapfile -t VALID_REMOTES < <(rclone listremotes 2>/dev/null | sed 's/:$//')
-
-    remote_exists() {
-        local remote_name="$1"
-        local r
-        for r in "${VALID_REMOTES[@]}"; do
-            if [ "$r" = "$remote_name" ]; then
-                return 0
-            fi
-        done
+    if ! valid_remotes="$(rclone listremotes 2>/dev/null)"; then
+        backup_error_detail "${MSG[backup.list_failed]}"
+        [[ "$backup_scope" != joomla ]] || return 23
         return 1
-    }
-
-    if [[ -n "$remote_override" ]] && ! remote_exists "$remote_override"; then
-        backup_error_detail "Выбранное подключение '${remote_override}' не найдено в rclone. Архивация отменена."
+    elif [[ -z "$valid_remotes" ]]; then
+        backup_error_detail "${MSG[backup.no_remotes]}"
+        [[ "$backup_scope" != joomla ]] || return 23
+        return 1
+    fi
+    if [[ -n "$remote_override" ]] && ! is_remote_configured "$remote_override" "$valid_remotes"; then
+        backup_error_detail "${MSG[backup.site.remote_missing]}" "$remote_override"
         return 1
     fi
 
     # Время относится к запуску архивации, а не к моменту открытия меню.
     if ! site_date_ts="$(/bin/date '+%Y-%m-%d_%H-%M-%S')" ||
        [[ ! "$site_date_ts" =~ ^${BACKUP_SNAPSHOT_TIME_PATTERN}$ ]]; then
-        echo "Не удалось определить дату и время для имени архива."
+        printf '%s\n' "${MSG[backup.run.date_failed]}"
         return 1
     fi
     DATE_TS="${site_date_ts:0:16}"
@@ -1096,7 +1103,7 @@ backupall() (
     DATE_DIR="${DATE_DIR//-/.}"
 
     if [[ -z "${DIR_BACKUP:-}" ]] || ! backup_dir="$(realpath -m -- "$DIR_BACKUP")" || [[ "$backup_dir" == "/" ]]; then
-        echo -e "Небезопасное значение ${LRED}DIR_BACKUP${WHITE}: временная папка не задана или указывает на корневой каталог."
+        printf -- "${MSG[backup.run.unsafe_dir]}\n" "${LRED}DIR_BACKUP$WHITE"
         return 1
     fi
     DIR_BACKUP="$backup_dir"
@@ -1108,17 +1115,17 @@ backupall() (
             backup_parent="${backup_parent:-/}"
         done
         if [[ ! -d "$backup_parent" ]] || ! backup_root_managed_path "$backup_parent"; then
-            backup_error_detail "Для бэкапов из админки сайта нужен временный каталог под управлением root."
+            backup_error_detail "${MSG[backup.run.root_dir]}"
             return 1
         fi
     fi
     if ! mkdir -p -- "$DIR_BACKUP"; then
-        echo "Не удалось создать временный каталог бэкапов: ${DIR_BACKUP}." >&2
+        printf -- "${MSG[common.folder_create_failed]}\n" "$DIR_BACKUP" >&2
         return 1
     fi
 
     if [[ ! "$backup_queue_mib" =~ ^[0-9]{1,9}$ || ! "$backup_min_free_mib" =~ ^[0-9]{1,9}$ ]]; then
-        backup_error_detail "Настройки backup_queue_mib и backup_min_free_mib должны быть целыми числами в МиБ."
+        backup_error_detail "${MSG[backup.run.invalid_limits]}"
         return 1
     fi
     if [[ "$splitarchive" =~ ^([0-9]{1,15})b$ ]]; then
@@ -1135,20 +1142,20 @@ backupall() (
         part_size=""
     fi
     if [[ ! "$part_size" =~ ^[0-9]{1,18}$ ]] || ((part_size == 0)); then
-        backup_error_detail "Некорректный размер части splitarchive: ${splitarchive}."
+        backup_error_detail "${MSG[backup.run.invalid_split]}" "$splitarchive"
         return 1
     fi
     queue_slots=$((10#$backup_queue_mib * 1024 * 1024 / part_size))
     reserve_bytes=$((10#$backup_min_free_mib * 1024 * 1024))
     if ((queue_slots < 1)); then
-        backup_error_detail "Лимит backup_queue_mib (${backup_queue_mib} МиБ) меньше размера одной части архива (${splitarchive})."
+        backup_error_detail "${MSG[backup.run.queue_small]}" "$backup_queue_mib" "$splitarchive"
         return 1
     fi
     for stale_spool in "$DIR_BACKUP"/.rish-stream-*; do
         if [[ "${stale_spool##*/}" =~ ^\.rish-stream-[[:alnum:]]{10}$ &&
               -d "$stale_spool" && ! -L "$stale_spool" && -O "$stale_spool" ]]; then
             if ! rm -rf -- "$stale_spool"; then
-                echo "Не удалось удалить временный каталог предыдущего запуска: ${stale_spool}." >&2
+                printf -- "${MSG[backup.run.stale_failed]}\n" "$stale_spool" >&2
                 return 1
             fi
         fi
@@ -1157,10 +1164,12 @@ backupall() (
     declare -A CLEANUP_TARGETS CLEANUP_REMOTES
 
     backup_show_stage() {
+        local message
+        printf -v message -- "$@"
         if [[ -t 2 ]]; then
-            printf '\r\033[K%b' "$1" >&2
+            printf '\r\033[K%s' "$message" >&2
         else
-            printf '%b\n' "$1"
+            printf '%s\n' "$message"
         fi
     }
 
@@ -1171,16 +1180,18 @@ backupall() (
     }
 
     backup_object_error() {
-        local message="$1"
+        local message
+        printf -v message -- "$@"
         overall_status=1
         backup_clear_stage
-        echo -e "${LRED}${MSG[common.error]}:${WHITE} ${message}"
+        printf '%s: %s\n' "$LRED${MSG[common.error]}$WHITE" "$message"
         backup_log "$message"
     }
 
     backup_cleanup_warning() {
-        local message="$1"
-        echo -e "${YELLOW}Предупреждение:${WHITE} ${message}"
+        local message
+        printf -v message -- "$@"
+        printf '%s: %s\n' "$YELLOW${MSG[common.warning]}$WHITE" "$message"
         backup_log "$message"
     }
 
@@ -1191,7 +1202,7 @@ backupall() (
         error_text="${error_text//$'\r'/}"
         error_text="${error_text//$'\t'/ }"
         if [[ -z "$error_text" ]]; then
-            error_text="неизвестная ошибка"
+            error_text="${MSG[common.unknown_error]}"
         fi
         printf '%.400s' "$error_text"
     }
@@ -1219,7 +1230,7 @@ backupall() (
 
         if ! remaining_dirs="$(rclone lsf --dirs-only "$parent_path" 2>&1)"; then
             verify_error="$(backup_cleanup_error_summary "$remaining_dirs")"
-            BACKUP_REMOVE_ERROR="не удалось проверить результат удаления: ${verify_error}"
+            printf -v BACKUP_REMOVE_ERROR -- "${MSG[backup.run.verify_removal_failed]}" "$verify_error"
             return 1
         fi
         while IFS= read -r listed_dir; do
@@ -1268,7 +1279,7 @@ backupall() (
             ready=("$spool"/parts/*)
             if ((${#ready[@]} < RISH_BACKUP_QUEUE_SLOTS)); then
                 if ! available="$(backup_free_bytes "$spool")"; then
-                    backup_error_detail "Не удалось проверить свободное место в ${spool%/*} для части ${FILE}."
+                    backup_error_detail "$RISH_BACKUP_SPACE_CHECK_FAILED" "${spool%/*}" "$FILE"
                     return 1
                 fi
                 if ((available >= RISH_BACKUP_RESERVE + RISH_BACKUP_PART_SIZE)); then
@@ -1281,7 +1292,8 @@ backupall() (
                     return $?
                 fi
                 if ((${#ready[@]} == 0)); then
-                    backup_error_detail "Мало места в ${spool%/*} для части ${FILE}. Свободно $((available / 1048576)) МиБ, с резервом нужно $(((RISH_BACKUP_RESERVE + RISH_BACKUP_PART_SIZE + 1048575) / 1048576)) МиБ."
+                    backup_error_detail "$RISH_BACKUP_LOW_SPACE" "${spool%/*}" "$FILE" \
+                        "$((available / 1048576))" "$(((RISH_BACKUP_RESERVE + RISH_BACKUP_PART_SIZE + 1048575) / 1048576))"
                     return 1
                 fi
             fi
@@ -1297,6 +1309,7 @@ backupall() (
     }
 
     report_storage_progress() {
+        # Статусы для админки Joomla не зависят от языка панели RISH.
         if [[ "$backup_scope" == joomla ]] && declare -F report_joomla_backup_progress >/dev/null; then
             report_joomla_backup_progress "$1" || true
         fi
@@ -1354,7 +1367,7 @@ backupall() (
             else
                 printf '%s\n' "$part" >> "$spool/attempted-parts" || exit 1
             fi
-            printf '%sВыгрузка части %b%s%b.\n' "$clear_progress" "$GREEN" "$part" "$WHITE" >&2
+            printf -- "%s${MSG[backup.run.uploading_part]}\n" "$clear_progress" "$GREEN$part$WHITE" >&2
             report_storage_progress "Отправляется часть $((uploaded + 1))."
             rclone copy --files-from-raw "$spool/upload-list" --no-traverse \
                 "${progress_opts[@]}" \
@@ -1401,19 +1414,20 @@ backupall() (
                 include_db=1
             elif [[ $? == 2 ]]; then
                 backup_clear_stage
-                backup_error_detail "$(printf -- "${MSG[common.db_check_failed]}" "$DB")"
+                backup_error_detail "${MSG[common.db_check_failed]}" "$DB"
                 [[ "$backup_scope" != joomla ]] || return 24
                 return 1
             fi
         fi
         if ! available="$(backup_free_bytes "$DIR_BACKUP")"; then
             backup_clear_stage
-            backup_error_detail "Не удалось проверить свободное место в ${DIR_BACKUP} для ${TARGET}."
+            backup_error_detail "${MSG[backup.run.space_check_failed]}" "$DIR_BACKUP" "$TARGET"
             return 1
         fi
         if ((available < reserve_bytes + part_size)); then
             backup_clear_stage
-            backup_error_detail "Мало места в ${DIR_BACKUP} для ${TARGET}. Свободно $((available / 1048576)) МиБ, для части с резервом нужно $(((reserve_bytes + part_size + 1048575) / 1048576)) МиБ."
+            backup_error_detail "${MSG[backup.run.low_space]}" "$DIR_BACKUP" "$TARGET" \
+                "$((available / 1048576))" "$(((reserve_bytes + part_size + 1048575) / 1048576))"
             return 1
         fi
         snapshot_remote="${REMOTE}:${server}/${USER}/${DATE_DIR}"
@@ -1422,11 +1436,11 @@ backupall() (
                 --contimeout 30s --timeout 2m --retries 3 --low-level-retries 3 \
                 "$snapshot_remote/" </dev/null 2>/dev/null)" || listing_status=$?
             if ((listing_status != 0 && listing_status != 3)); then
-                backup_error_detail "Не удалось проверить имя резервной копии ${name} в хранилище."
+                backup_error_detail "${MSG[backup.run.name_check_failed]}" "$name"
                 return 23
             fi
             if [[ -n "$existing_parts" ]]; then
-                backup_error_detail "Имя резервной копии ${name} уже занято в хранилище."
+                backup_error_detail "${MSG[backup.run.name_taken]}" "$name"
                 return 23
             fi
         fi
@@ -1441,19 +1455,20 @@ backupall() (
             if ((archive_file_status == 1)) && [[ "$backup_scope" != joomla ]]; then
                 # После остановки загрузчика предупреждение не смешается с прогрессом.
                 backup_clear_stage
-                backup_cleanup_warning "Файлы ${TARGET} изменились во время архивации. Копии этих файлов могут быть неточными."
+                backup_cleanup_warning "${MSG[archive.files_changed]}" "$TARGET"
             fi
             if ((upload_complete == 0)) && [[ -s "$spool/attempted-parts" ]]; then
                 backup_clear_stage
                 if [[ -e "$spool/end-started" ]]; then
                     # Хранилище могло принять .end даже при обрыве ответа.
-                    backup_cleanup_warning "Части ${TARGET} сохранены: результат передачи последней части .end не подтверждён."
+                    backup_cleanup_warning "${MSG[backup.run.parts_kept]}" "$TARGET"
                 else
                     delete_error="$(rclone delete --max-depth 1 --files-from-raw "$spool/attempted-parts" \
                         --contimeout 30s --timeout 2m --retries 3 --low-level-retries 3 \
                         "$snapshot_remote/" </dev/null 2>&1)" || delete_status=$?
                     if ((delete_status != 0 && delete_status != 3)); then
-                        backup_cleanup_warning "Не удалось убрать части неудачного бэкапа ${TARGET} на ${REMOTE}: $(backup_cleanup_error_summary "$delete_error")."
+                        backup_cleanup_warning "${MSG[backup.run.parts_remove_failed]}" "$TARGET" "$REMOTE" \
+                            "$(backup_cleanup_error_summary "$delete_error")"
                     fi
                 fi
             fi
@@ -1465,6 +1480,9 @@ backupall() (
         mkdir -- "$spool/parts" "$spool/pending" || return 1
         export RISH_BACKUP_SPOOL="$spool" RISH_BACKUP_PART_SIZE="$part_size"
         export RISH_BACKUP_QUEUE_SLOTS="$queue_slots" RISH_BACKUP_RESERVE="$reserve_bytes"
+        # Фильтр split запускается в отдельном Bash без массива MSG.
+        export RISH_BACKUP_SPACE_CHECK_FAILED="${MSG[backup.run.space_check_failed]}"
+        export RISH_BACKUP_LOW_SPACE="${MSG[backup.run.low_space]}"
         export -f backup_log backup_error_detail backup_free_bytes backup_stage_part
         owner_pid="$BASHPID"
         upload_stream_parts "$snapshot_remote" "$owner_pid" </dev/null &
@@ -1477,12 +1495,12 @@ backupall() (
                 return 2
             elif ((cron_status != 0)); then
                 backup_clear_stage
-                backup_error_detail "Архивация CRON ${USER} пропущена: ${cron_message}."
+                backup_error_detail "${MSG[backup.run.cron_failed]}" "$USER" "$cron_message"
                 return 1
             fi
         else
             if ((include_db)); then
-                backup_show_stage "Создаём дамп базы ${GREEN}${DB}${WHITE}..."
+                backup_show_stage "${MSG[archive.creating_dump]}" "$GREEN$DB$WHITE"
                 report_storage_progress 'Создаётся дамп базы данных.'
                 if ! create_database_parts "$DB" "${name}.sql.gz${age_suffix}-part-"; then
                     if [[ "$backup_scope" == joomla ]]; then
@@ -1495,11 +1513,11 @@ backupall() (
                     IFS= read -r sql_next_part < "$spool/part-number" || return 1
                 fi
             elif [[ "$backup_scope" == joomla ]]; then
-                backup_error_detail "База данных сайта ${TARGET} недоступна. Полная копия не создана."
+                backup_error_detail "${MSG[backup.run.db_unavailable]}" "$TARGET"
                 return 24
             elif [[ -n "$DB" ]]; then
                 backup_clear_stage
-                echo -e "${YELLOW}База ${DB} не найдена: архивируем только файлы сайта.${WHITE}"
+                printf -- "${MSG[backup.run.files_only]}\n" "$YELLOW$DB$WHITE"
             fi
             if [[ "$TYPE" == db ]]; then
                 archive_extension=sql.gz
@@ -1507,7 +1525,7 @@ backupall() (
                 report_storage_progress 'Создаётся архив файлов сайта.'
                 create_file_parts "${name}.tar.gz${age_suffix}-part-" "$spool/progress.lock" || archive_file_status=$?
                 if [[ "$backup_scope" == joomla && "$archive_file_status" -ne 0 ]]; then
-                    backup_error_detail "Не удалось получить полный архив файлов ${TARGET} (код tar: ${archive_file_status})."
+                    backup_error_detail "${MSG[archive.tar_failed]}" "$TARGET" "$archive_file_status"
                     [[ ! -e "$spool/storage-error" ]] || return 23
                     ((archive_file_status != 1)) || return 22
                     return 21
@@ -1520,7 +1538,7 @@ backupall() (
         if ((${#pending[@]} != 1)) ||
            [[ "${pending[0]##*/}" != "${name}.${archive_extension}${age_suffix}-part-"* ]]; then
             backup_clear_stage
-            echo "Не удалось определить последнюю часть архива." >&2
+            printf '%s\n' "${MSG[archive.last_part_failed]}" >&2
             return 1
         fi
         mv -- "${pending[0]}" "${pending[0]}.end" || return 1
@@ -1538,7 +1556,7 @@ backupall() (
                         "$((tar_next_part - 1))" "$((sql_next_part - 1))" > "$spool/origin" ||
                    ! rclone copyto --immutable --contimeout 30s --timeout 2m --retries 3 --low-level-retries 3 \
                         "$spool/origin" "$snapshot_remote/$tar_name.rish-origin.txt" </dev/null >&2; then
-                    backup_error_detail "Копия ${TARGET} загружена, но не удалось записать отметку для скачивания из админки."
+                    backup_error_detail "${MSG[backup.run.origin_failed]}" "$TARGET"
                     [[ "$backup_scope" != joomla ]] || return 23
                 fi
             fi
@@ -1571,13 +1589,15 @@ backupall() (
         local split_status
 
         if [[ "$backup_scope" != joomla && -t 2 ]]; then
+            local -x RISH_ARCHIVE_PROGRESS_LABEL="${MSG[archive.progress]}" RISH_BACKUP_MIB="${MSG[common.mib]}"
+            # GNU tar считает записи по TAR_BLOCKING_FACTOR блоков размером 512 байт.
             # Пропускаем кадр, пока строку терминала обновляет rclone.
             # shellcheck disable=SC2016
             progress_opts=(--checkpoint="$checkpoint"
-                --checkpoint-action=exec='flock -n "$RISH_BACKUP_SPOOL/progress.lock" printf "\rОбработано: %sMB\033[K" "$TAR_CHECKPOINT" >&2 || :')
-            flock -n "$progress_lock" printf '\r\033[K%s' "Идёт создание архива файлов..." >&2 || true
+                --checkpoint-action=exec='flock -n "$RISH_BACKUP_SPOOL/progress.lock" printf "\r%s %s %s\033[K" "$RISH_ARCHIVE_PROGRESS_LABEL" "$((TAR_CHECKPOINT * TAR_BLOCKING_FACTOR / 2048))" "$RISH_BACKUP_MIB" >&2 || :')
+            flock -n "$progress_lock" printf '\r\033[K%s' "${MSG[archive.creating_files]}" >&2 || true
         else
-            echo "Идет создание архива файлов..."
+            printf '%s\n' "${MSG[archive.creating_files]}"
         fi
 
         if [[ "$backup_scope" == joomla ]]; then
@@ -1622,7 +1642,7 @@ backupall() (
         umask 077
         set -o pipefail
         if ! cron_dir="$(mktemp -d)"; then
-            echo "не удалось создать временный каталог для crontab"
+            printf '%s\n' "${MSG[backup.run.cron_temp_failed]}"
             return 1
         fi
         trap 'rm -rf -- "$cron_dir"' EXIT
@@ -1638,7 +1658,7 @@ backupall() (
             if [[ "$cron_status" -eq 1 && "$cron_message" == "no crontab for ${USER}" && ! -s "$cron_dir/$cron_file" ]]; then
                 return 2
             else
-                printf 'не удалось прочитать crontab: %s\n' "$(backup_cleanup_error_summary "$cron_message")"
+                printf -- "${MSG[backup.run.cron_read_failed]}\n" "$(backup_cleanup_error_summary "$cron_message")"
                 return 1
             fi
         fi
@@ -1647,13 +1667,13 @@ backupall() (
             if ! tar -czf - -C "$cron_dir" "$cron_file" \
                 | age "${BACKUP_AGE_ARGS[@]}" \
                 | stage_backup_parts "$output_prefix"; then
-                echo "не удалось создать зашифрованный архив crontab"
+                printf '%s\n' "${MSG[backup.run.cron_encrypt_failed]}"
                 return 1
             fi
         else
             if ! tar -czf - -C "$cron_dir" "$cron_file" \
                 | stage_backup_parts "$output_prefix"; then
-                echo "не удалось создать архив crontab"
+                printf '%s\n' "${MSG[backup.run.cron_create_failed]}"
                 return 1
             fi
         fi
@@ -1670,21 +1690,21 @@ backupall() (
         esac
         if [[ "$USER" == */* || "$USER" == "." || "$USER" == ".." ||
               "$TARGET" == */* || "$TARGET" == "." || "$TARGET" == ".." ]]; then
-            backup_object_error "Архивация пропущена: недопустимое имя пользователя или объекта."
+            backup_object_error "${MSG[backup.run.invalid_object]}"
             continue
         fi
 
         if ! backup_parse_archive_policy "$ARCHIVE_FLAG"; then
-            backup_object_error "$(printf -- "${MSG[archive.skipped]}" "$TARGET" "$BACKUP_ARCHIVE_POLICY_ERROR")"
+            backup_object_error "${MSG[archive.skipped]}" "$TARGET" "$BACKUP_ARCHIVE_POLICY_ERROR"
             continue
         fi
         if [[ "$BACKUP_ARCHIVE_MODE" == "disabled" ]]; then
-            echo -e "Пропускаем ${YELLOW}${TARGET}${WHITE}: архивирование отключено."
+            printf -- "${MSG[backup.run.disabled]}\n" "$YELLOW$TARGET$WHITE"
             continue
         fi
         if [[ "$BACKUP_ARCHIVE_MODE" == "crypto" ]]; then
             if ! backup_validate_age_recipients; then
-                backup_object_error "$(printf -- "${MSG[archive.crypto_skipped]}" "$TARGET" "$BACKUP_ARCHIVE_POLICY_ERROR")"
+                backup_object_error "${MSG[archive.crypto_skipped]}" "$TARGET" "$BACKUP_ARCHIVE_POLICY_ERROR"
                 continue
             fi
             age_suffix=".age"
@@ -1702,38 +1722,41 @@ backupall() (
             REMOTE="${REMOTE#"${REMOTE%%[![:space:]]*}"}"
             REMOTE="${REMOTE%"${REMOTE##*[![:space:]]}"}"
             REMOTE="${REMOTE:-$rclone_remote}"
-            if [[ "$backup_scope" != auto ]] && ! remote_exists "$REMOTE"; then
+            requested_remote="$REMOTE"
+            if [[ "$backup_scope" != auto ]] && ! is_remote_configured "$REMOTE" "$valid_remotes"; then
                 REMOTE="${REMOTE%%[[:space:]]*}"
-                if ! remote_exists "$REMOTE"; then
-                    echo -e "Подключение ${LRED}'${REMOTE}'${WHITE} не найдено, используем ${YELLOW}'${rclone_remote}'${WHITE}."
+                if ! is_remote_configured "$REMOTE" "$valid_remotes"; then
                     REMOTE="$rclone_remote"
                 fi
             fi
-            if ! remote_exists "$REMOTE"; then
-                backup_object_error "Подключение '${REMOTE}' не найдено в rclone. Архивация ${TARGET} пропущена."
+            if ! is_remote_configured "$REMOTE" "$valid_remotes"; then
+                backup_object_error "${MSG[backup.run.remote_missing]}" "$requested_remote" "$TARGET"
                 [[ "$backup_scope" != joomla ]] || return 23
                 continue
+            fi
+            if [[ "$REMOTE" != "$requested_remote" ]]; then
+                printf -- "${MSG[backup.run.remote_fallback]}\n" "$LRED$requested_remote$WHITE" "$YELLOW$REMOTE$WHITE"
             fi
         fi
 
         source_path="/var/www/${USER}/www/${TARGET}"
         if [[ "$TYPE" == "cron" ]]; then
             if ! id -u -- "$USER" >/dev/null 2>&1; then
-                backup_object_error "Архивация CRON пропущена: пользователь ${USER} не найден."
+                backup_object_error "${MSG[backup.run.cron_user_missing]}" "$USER"
                 continue
             fi
             if ! awk -F';' -v user="${USER//\\/\\\\}" -v target="${TARGET//\\/\\\\}" '
                 ($1 "") == (user "") && (($2 "") == (target "") || $3 == "cron") { count++ }
                 END { exit count != 1 }
             ' < "$backup_list_file"; then
-                backup_object_error "Архивация CRON ${USER} пропущена: повторный объект CRON или совпадение имени '${TARGET}' с другим объектом."
+                backup_object_error "${MSG[backup.run.cron_duplicate]}" "$USER" "$TARGET"
                 continue
             fi
         elif [[ ! -d "$source_path" ]]; then
-            backup_object_error "Архивация ${TARGET} пропущена: каталог ${source_path} не найден."
+            backup_object_error "${MSG[backup.run.dir_missing]}" "$TARGET" "$source_path"
             continue
         elif [[ "$TYPE" != db ]] && ! (backup_source_enter_user "/var/www/$USER" "$source_path"); then
-            backup_object_error "Архивация ${TARGET} пропущена: не удалось открыть каталог сайта."
+            backup_object_error "${MSG[backup.run.dir_open_failed]}" "$TARGET"
             continue
         fi
 
@@ -1766,34 +1789,34 @@ backupall() (
         fi
 
         if [[ "$TYPE" == db && -z "$DB" ]]; then
-            backup_object_error "Для ${TARGET} не указана база данных. Архивация пропущена."
+            backup_object_error "${MSG[backup.run.db_required]}" "$TARGET"
             continue
         fi
         if [[ "$BACKUP_ARCHIVE_MODE" == "crypto" ]]; then
-            echo -e "Шифрование: ${GREEN}age${WHITE}, публичных ключей: ${YELLOW}${#BACKUP_AGE_RECIPIENTS[@]}${WHITE}."
+            printf -- "${MSG[archive.encryption]}\n" "${GREEN}age$WHITE" "$YELLOW${#BACKUP_AGE_RECIPIENTS[@]}$WHITE"
         fi
         if [ "$TYPE" = "cron" ]; then
-            backup_show_stage "Архивация CRON пользователя ${GREEN}${USER}${WHITE}."
+            backup_show_stage "${MSG[backup.run.cron]}" "$GREEN$USER$WHITE"
         elif [ "$TYPE" = "site" ]; then
-            backup_show_stage "Архивация сайта ${GREEN}${TARGET}${WHITE}."
+            backup_show_stage "${MSG[backup.run.site]}" "$GREEN$TARGET$WHITE"
         elif [ "$TYPE" = "db" ]; then
-            backup_show_stage "Архивация базы сайта ${GREEN}${TARGET}${WHITE}."
+            backup_show_stage "${MSG[backup.run.db]}" "$GREEN$TARGET$WHITE"
         else
-            backup_show_stage "Архивация папки ${GREEN}${TARGET}${WHITE}."
+            backup_show_stage "${MSG[backup.run.folder]}" "$GREEN$TARGET$WHITE"
         fi
         archive_status=0
         backup_stream_object "$archive_name" || archive_status=$?
         backup_clear_stage
         if ((archive_status == 0)); then
-            echo -e "Бэкап ${GREEN}${TARGET}${WHITE} выгружен в ${GREEN}${REMOTE}${WHITE}."
+            printf -- "${MSG[backup.run.uploaded]}\n" "$GREEN$TARGET$WHITE" "$GREEN$REMOTE$WHITE"
             CLEANUP_TARGETS["$REMOTE|$USER"]=1
             CLEANUP_REMOTES["$REMOTE"]=1
         elif [[ "$TYPE" == cron && "$archive_status" -eq 2 ]]; then
-            echo -e "Пропускаем CRON пользователя ${YELLOW}${USER}${WHITE}: crontab отсутствует или пуст."
+            printf -- "${MSG[backup.run.cron_empty]}\n" "$YELLOW$USER$WHITE"
         elif ((archive_status == 130 || archive_status == 143)); then
             return "$archive_status"
         else
-            backup_object_error "Не удалось создать или подтвердить выгрузку бэкапа ${TARGET} в подключение '${REMOTE}'."
+            backup_object_error "${MSG[backup.run.failed]}" "$TARGET" "$REMOTE"
             # В этом режиме список состоит из одной записи, а код нужен обработчику Joomla.
             [[ "$backup_scope" != joomla ]] || return "$archive_status"
         fi
@@ -1808,20 +1831,20 @@ backupall() (
     keep_last_count=""
     keep_monthly_count=""
     if [[ ! "${keeplast:-}" =~ ^[0-9]+$ || ${#keeplast} -gt 5 ]]; then
-        backup_object_error "Очистка старых архивов пропущена: keeplast должен быть целым числом от 1 до ${retention_limit}."
+        backup_object_error "${MSG[backup.run.invalid_retention]}" keeplast 1 "$retention_limit"
     else
         keep_last_count=$((10#$keeplast))
         if ((keep_last_count < 1 || keep_last_count > retention_limit)); then
-            backup_object_error "Очистка старых архивов пропущена: keeplast должен быть целым числом от 1 до ${retention_limit}."
+            backup_object_error "${MSG[backup.run.invalid_retention]}" keeplast 1 "$retention_limit"
             keep_last_count=""
         fi
     fi
     if [[ ! "${keepmonthly:-}" =~ ^[0-9]+$ || ${#keepmonthly} -gt 5 ]]; then
-        backup_object_error "Очистка старых архивов пропущена: keepmonthly должен быть целым числом от 0 до ${retention_limit}."
+        backup_object_error "${MSG[backup.run.invalid_retention]}" keepmonthly 0 "$retention_limit"
     else
         keep_monthly_count=$((10#$keepmonthly))
         if ((keep_monthly_count > retention_limit)); then
-            backup_object_error "Очистка старых архивов пропущена: keepmonthly должен быть целым числом от 0 до ${retention_limit}."
+            backup_object_error "${MSG[backup.run.invalid_retention]}" keepmonthly 0 "$retention_limit"
             keep_monthly_count=""
         fi
     fi
@@ -1837,10 +1860,10 @@ backupall() (
         if [ -z "$REMOTE" ] || [ -z "$USER" ]; then
             continue
         fi
-        echo "Очистка старых архивов для $USER на ${REMOTE}:"
         if [[ -z "$keep_last_count" || -z "$keep_monthly_count" ]]; then
             continue
         fi
+        printf -- "${MSG[backup.run.rotating]}\n" "$USER" "$REMOTE"
         REMOTE_DIRS=()
         DATE_DIRS=()
         KEEP_DIRS=()
@@ -1850,12 +1873,12 @@ backupall() (
         GROUP_DATES=()
         if ! remote_dirs_output="$(rclone lsf --dirs-only "${REMOTE}:${server}/${USER}/" 2>&1)"; then
             remote_list_error="$(backup_cleanup_error_summary "$remote_dirs_output")"
-            backup_cleanup_warning "Не удалось получить список архивов для ${USER} на ${REMOTE}: ${remote_list_error}. Ротация пропущена."
+            backup_cleanup_warning "${MSG[backup.run.list_failed]}" "$USER" "$REMOTE" "$remote_list_error"
             continue
         fi
         if ! remote_files_output="$(rclone lsf -R --max-depth 3 --files-only "${REMOTE}:${server}/${USER}/" 2>&1)"; then
             remote_list_error="$(backup_cleanup_error_summary "$remote_files_output")"
-            backup_cleanup_warning "Не удалось проверить содержимое архивов для ${USER} на ${REMOTE}: ${remote_list_error}. Ротация пропущена."
+            backup_cleanup_warning "${MSG[backup.run.contents_failed]}" "$USER" "$REMOTE" "$remote_list_error"
             continue
         fi
         if [[ -n "$remote_dirs_output" ]]; then
@@ -1947,10 +1970,11 @@ backupall() (
                 failed_removals_text+="${FAILED_REMOVALS[$i]}"
             done
             if ((failed_count > failed_limit)); then
-                failed_more=$((failed_count - failed_limit))
-                failed_removals_text+=", еще ${failed_more}"
+                printf -v failed_more -- "${MSG[backup.site.more]}" "$((failed_count - failed_limit))"
+                failed_removals_text+=", $failed_more"
             fi
-            backup_cleanup_warning "Не удалось удалить старые архивы для ${USER} на ${REMOTE} (${failed_count}): ${failed_removals_text}. Причина: ${first_remove_error:-неизвестная ошибка}. Бэкап создан, но ротация этих каталогов не выполнена."
+            backup_cleanup_warning "${MSG[backup.run.removal_failed]}" "$USER" "$REMOTE" "$failed_count" \
+                "$failed_removals_text" "${first_remove_error:-${MSG[common.unknown_error]}}"
         fi
     done
 
@@ -1959,9 +1983,9 @@ backupall() (
             continue
         fi
         if rclone cleanup "${REMOTE}:" >/dev/null 2>&1; then
-            echo -e "${GREEN}${REMOTE}${WHITE}: cleanup выполнен."
+            printf -- "${MSG[backup.run.cleanup_done]}\n" "$GREEN$REMOTE$WHITE"
         else
-            echo -e "${YELLOW}${REMOTE}${WHITE}: cleanup недоступен или завершился с ошибкой."
+            printf -- "${MSG[backup.run.cleanup_failed]}\n" "$YELLOW$REMOTE$WHITE"
         fi
     done
 
@@ -2233,10 +2257,10 @@ fi
 
 if [[ "$1" == "auto" ]]; then
     if [[ ! -f "$backupall2" || ! -r "$backupall2" ]]; then
-        echo -e "Автоматическая архивация пропущена: файл списка не найден или недоступен: ${LRED}${backupall2}${WHITE}"
+        printf -- "${MSG[backup.run.list_unavailable]}\n" "$LRED$backupall2$WHITE"
         exit 1
     fi
-    echo "Автоматическая архивация"
+    printf '%s\n' "${MSG[backup.run.auto]}"
     backupall auto
     exit $?
 fi
@@ -4476,7 +4500,6 @@ assign_backup_list_remote_from_menu() {
     offer_backup_list_remote_update "$selected_list" "$selected_remote"
 }
 
-RISH_HOME="$SCRIPT_DIR" rish_load_messages backup || exit 1
 if [[ "$BACKUP_NEW_SITE_MODE" == 1 ]]; then
     if [[ $# -ne 3 || -z "$BACKUP_MC_NAME" || -z "$BACKUP_MC_DIRECTORY" ]]; then
         printf -- "${MSG[backup.site.usage]}\n" "${0##*/}" >&2

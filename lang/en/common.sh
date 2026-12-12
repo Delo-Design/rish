@@ -187,3 +187,6 @@ MSG[common.enable]='Enable'
 MSG[common.disable]='Disable'
 MSG[common.db_missing]='Database %s was not found in MariaDB.'
 MSG[common.folder_permissions]='Check the owner and permissions of directory %s.'
+
+MSG[common.unknown_error]='unknown error'
+MSG[common.mib]='MiB'

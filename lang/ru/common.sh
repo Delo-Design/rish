@@ -187,3 +187,6 @@ MSG[common.enable]='Включить'
 MSG[common.disable]='Отключить'
 MSG[common.db_missing]='База данных %s не найдена в MariaDB.'
 MSG[common.folder_permissions]='Проверьте владельца и права каталога %s.'
+
+MSG[common.unknown_error]='неизвестная ошибка'
+MSG[common.mib]='МиБ'

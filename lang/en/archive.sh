@@ -153,3 +153,9 @@ MSG[archive.ssh_passphrase]='If the key is protected, %s will prompt for its pas
 MSG[archive.key_required]='You will need the private key file and its passphrase to restore encrypted backups.'
 MSG[archive.key_check]='Verifying the protected private key.'
 MSG[archive.key_save_failed]='Could not save the protected key in %s.'
+
+MSG[archive.creating_files]='Creating file archive…'
+MSG[archive.creating_dump]='Dumping database %s…'
+MSG[archive.encryption]='Encryption — %s. Public keys — %s.'
+MSG[archive.files_changed]='Files in %s changed during archiving. Their copies may be incomplete.'
+MSG[archive.last_part_failed]='Could not identify the last archive part.'
