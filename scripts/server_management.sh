@@ -84,7 +84,7 @@ ServerManagementMenu() {
 
     case "$choice" in
     0)
-      rish_server_management_open_module apache_restart.sh || return 1
+      rish_server_management_open_module apache_restart.sh pause-on-error || return 1
       ;;
     1)
       rish_server_management_open_module tcp_diagnostics.sh pause-on-error || return 1
@@ -93,7 +93,7 @@ ServerManagementMenu() {
       rish_server_management_open_module php_restart.sh pause-on-error || return 1
       ;;
     3)
-      rish_server_management_open_module mariadb_restart.sh || return 1
+      rish_server_management_open_module mariadb_restart.sh pause-on-error || return 1
       ;;
     4)
       rish_server_management_open_module https_compatibility.sh || return 1
