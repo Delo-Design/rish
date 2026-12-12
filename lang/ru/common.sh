@@ -170,3 +170,6 @@ MSG[common.database_label]='База данных'
 MSG[common.file_unavailable]='Файл %s недоступен.'
 MSG[common.db_mapping_failed]='Не удалось однозначно определить базу сайта %s по файлу %s.'
 MSG[common.db_mapped_missing]='База %s привязана к сайту, но не найдена в MariaDB.'
+
+MSG[common.invalid_choice]='Некорректный выбор.'
+MSG[common.db_name_invalid]='Недопустимое имя базы данных %s. Проверьте символы и длину имени.'

@@ -17,10 +17,6 @@ if [[ "${1:-}" == --joomla-site ]]; then
     fi
     BACKUP_JOOMLA_MODE=1
 elif [[ "${1:-}" == --new-site ]]; then
-    if [[ "$#" -ne 3 ]]; then
-        printf 'Использование: %s --new-site <сайт> <родительский-каталог>\n' "${0##*/}" >&2
-        exit 2
-    fi
     BACKUP_NEW_SITE_MODE=1
 else
     clear
@@ -42,7 +38,7 @@ case "${1:-}" in
     --download-backup) BACKUP_REMOTE_MENU_MODE=download ;;
 esac
 BACKUP_LIST_HEADER='# format: user;name;type(site|folder|db|cron);db;remote;archive(no|yes|crypto:<age_or_ssh_public_key>[,<age_or_ssh_public_key>]);exclude_list'
-if [[ ( "${1:-}" == "--mc" && "$#" -eq 3 ) || "$BACKUP_NEW_SITE_MODE" == 1 ]]; then
+if [[ "$#" -eq 3 && ( "$1" == --mc || "$BACKUP_NEW_SITE_MODE" == 1 ) ]]; then
     BACKUP_MC_NAME="$2"
     BACKUP_MC_DIRECTORY="$3"
 fi
@@ -172,26 +168,26 @@ add_var_if_not_exists() {
 }
 
 set_config_var() {
-    local var_name="$1"
-    local var_value="$2"
-    local tmp_file
+    local var_name="$1" assignment tmp_file
 
-    tmp_file=$(mktemp) || return 1
+    # Конфиг подключается через source. ENVIRON передаёт экранирование Bash в awk без повторной обработки.
+    printf -v assignment '%s=%q' "$var_name" "$2"
+    tmp_file=$(mktemp -- "${config_file%/*}/.rish_config.sh.XXXXXX") || return 1
 
-    awk -v name="$var_name" -v value="$var_value" '
-        BEGIN { updated=0 }
+    if ! RISH_CONFIG_LINE="$assignment" awk -v name="$var_name" '
         $0 ~ "^[[:space:]]*"name"[[:space:]]*=" {
-            print name"="value
+            print ENVIRON["RISH_CONFIG_LINE"]
             updated=1
             next
         }
         { print }
-        END {
-            if (!updated) {
-                print name"="value
-            }
-        }
-    ' "$config_file" > "$tmp_file" && mv "$tmp_file" "$config_file"
+        END { if (!updated) print ENVIRON["RISH_CONFIG_LINE"] }
+    ' "$config_file" > "$tmp_file" ||
+       ! chown --reference="$config_file" "$tmp_file" || ! chmod --reference="$config_file" "$tmp_file" ||
+       ! mv -fT -- "$tmp_file" "$config_file"; then
+        rm -f -- "$tmp_file"
+        return 1
+    fi
 }
 
 # Только штатные режимы настройки и архивации дополняют файл конфигурации.
@@ -690,41 +686,41 @@ new_site_backup_list_ready() {
 add_current_backup_site() (
     local list_file="${1:-$backupall2}" remote="${2-$rclone_remote}" expected_db="${3-}"
     local future_db="${4-}"
-    local site_record site_user site_name db tmp_list list_lock_fd list_remotes target_label
+    local site_record site_user site_name db tmp_list list_lock_fd list_remotes
     local list_lock_file="/run/lock/rish-backup-list.lock"
     umask 077
     if [[ -L "$list_lock_file" || ( -e "$list_lock_file" && ! -f "$list_lock_file" ) ]] ||
        ! exec {list_lock_fd}>>"$list_lock_file" || ! flock -n "$list_lock_fd"; then
-        echo -e "${LRED}Не удалось заблокировать список бэкапов для добавления сайта.${WHITE}"
+        printf '%s\n' "${MSG[backup.site.locked]}" >&2
         return 1
     fi
     if (( $# > 0 )); then
         if ! new_site_backup_list_ready "$list_file" || ! is_remote_configured "$remote" ||
            ! list_remotes="$(backup_list_remote_summary "$list_file" names)"; then
-            printf 'Проверьте список объектов и подключение в разделе «Бэкапы» меню MC.\n'
+            printf '%s\n' "${MSG[backup.site.check_list]}" >&2
             return 1
         fi
         if [[ -n "$list_remotes" ]] && ! grep -Fxq -- "$remote" <<< "$list_remotes"; then
-            printf 'Подключения в списке изменились. Проверьте их в разделе «Бэкапы» меню MC.\n'
+            printf '%s\n' "${MSG[backup.site.remote_changed]}" >&2
             return 1
         fi
     fi
     if ! site_record="$(addable_current_backup_site "$list_file")"; then
-        echo -e "${LRED}Не удалось добавить сайт:${WHITE} проверьте папку сайта и существующие записи списка."
+        printf -- "${MSG[backup.site.check_site]}\n" "$YELLOW$list_file$WHITE" >&2
         return 1
     fi
     IFS=';' read -r site_user site_name <<< "$site_record"
     db="$(current_backup_site_database "$site_user" "$site_name")" || return 1
     if [[ $# -gt 0 && "$db" != "$expected_db" && ( -z "$future_db" || "$db" != "$future_db" ) ]]; then
-        printf 'Привязка базы изменилась. Проверьте настройки в разделе «Бэкапы» меню MC.\n'
+        printf '%s\n' "${MSG[backup.site.db_changed]}" >&2
         return 1
     fi
     db="${future_db:-$db}"
     if ! tmp_list="$(mktemp -- "$(dirname -- "$list_file")/.${list_file##*/}.site.XXXXXX")"; then
-        echo -e "${LRED}Не удалось создать временный файл списка бэкапов.${WHITE}"
+        printf '%s\n' "${MSG[common.temp_file_failed]}" >&2
         return 1
     fi
-    trap 'rm -f -- "$tmp_list"' EXIT
+    trap 'rm -f -- "$tmp_list"; printf -- "${MSG[backup.list.save_failed]}\n" "$LRED$list_file$WHITE" >&2' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
@@ -736,23 +732,17 @@ add_current_backup_site() (
     else
         printf '%s\n' "$BACKUP_LIST_HEADER" > "$tmp_list" || return 1
     fi
-    if ! printf '%s;%s;site;%s;%s;yes;\n' "$site_user" "$site_name" "$db" "$remote" >> "$tmp_list" ||
-       ! mv -fT -- "$tmp_list" "$list_file"; then
-        echo -e "${LRED}Не удалось сохранить список бэкапов.${WHITE}"
-        return 1
-    fi
-    target_label="список бэкапов ($site_user)"
-    if (( $# > 0 )); then
-        target_label="список ${list_file##*/} ($remote)"
-    fi
+    printf '%s;%s;site;%s;%s;yes;\n' "$site_user" "$site_name" "$db" "$remote" >> "$tmp_list" || return 1
+    mv -fT -- "$tmp_list" "$list_file" || return 1
+    trap - EXIT
+
     if [[ -n "$future_db" ]]; then
-        printf 'Сайт %b%s%b добавлен в %s с будущей базой %b%s%b.\n' \
-            "$GREEN" "$site_name" "$WHITE" "$target_label" "$GREEN" "$future_db" "$WHITE"
+        printf -- "${MSG[backup.site.added_future]}\n" "$GREEN$site_name$WHITE" "${list_file##*/}" "$GREEN$future_db$WHITE"
     elif [[ -n "$db" ]]; then
-        printf 'Сайт %b%s%b добавлен в %s, база %b%s%b.\n' \
-            "$GREEN" "$site_name" "$WHITE" "$target_label" "$GREEN" "$db" "$WHITE"
+        printf -- "${MSG[backup.site.added_db]}\n" "$GREEN$site_name$WHITE" "${list_file##*/}" "$GREEN$db$WHITE"
     else
-        printf 'Сайт %b%s%b добавлен в %s, только файлы.\n' "$GREEN" "$site_name" "$WHITE" "$target_label"
+        printf -- "${MSG[backup.site.added_files]}\n" "$GREEN$site_name$WHITE" "${list_file##*/}"
+        printf -- "${MSG[backup.site.update_hint]}\n" "${MSG[backup.menu.update_list]}"
     fi
 )
 
@@ -2428,59 +2418,59 @@ offer_backup_list_remote_update() {
 }
 
 select_default_remote() {
-    local choice selected_remote exit_index
+    local choice selected_remote exit_index remotes_output remote_label
     local -a remotes menu_items
 
     while true; do
-        menu_items=("Создать/Удалить новое подключение rclone")
-        mapfile -t remotes < <(rclone listremotes 2>/dev/null | sed 's/:$//')
-
+        remotes=()
+        menu_items=("${MSG[backup.remote.manage]}")
         echo
-        if is_remote_configured; then
-            echo -e "Текущее подключение по умолчанию: ${GREEN}${rclone_remote}${WHITE}"
+        if ! remotes_output="$(rclone listremotes 2>/dev/null)"; then
+            printf '%s\n' "${MSG[backup.list_failed]}" >&2
+        elif [[ -z "$remotes_output" ]]; then
+            printf '%s\n' "${MSG[backup.no_remotes]}"
         else
-            echo -e "Текущее подключение по умолчанию: ${LRED}${rclone_remote}${WHITE} (не найдено в rclone)"
+            if is_remote_configured "$rclone_remote" "$remotes_output"; then
+                printf -- "${MSG[backup.remote_ready]}\n" "$GREEN$rclone_remote$WHITE"
+            else
+                printf -- "${MSG[backup.remote_missing]}\n" "$YELLOW$rclone_remote$WHITE"
+            fi
+            while IFS= read -r selected_remote; do
+                selected_remote="${selected_remote%:}"
+                remotes+=("$selected_remote")
+                printf -v remote_label -- "${MSG[backup.remote.select]}" "$selected_remote"
+                menu_items+=("$remote_label")
+            done <<< "$remotes_output"
         fi
+        exit_index=${#menu_items[@]}
+        menu_items+=("${MSG[common.exit]}")
 
-        if [ "${#remotes[@]}" -gt 0 ]; then
-            for selected_remote in "${remotes[@]}"; do
-                menu_items+=("Выбрать ${selected_remote} подключением по умолчанию")
-            done
-        fi
-        menu_items+=("Выйти")
-        exit_index=$(( ${#menu_items[@]} - 1 ))
-
-        vertical_menu "current" 1 0 5 "default=0" "${menu_items[@]}"
+        vertical_menu current 1 0 5 default=0 "${menu_items[@]}"
         choice=$?
+        if ((choice == 255 || choice == exit_index)); then
+            return 0
+        fi
+        if ((choice == 0)); then
+            printf '%s\n' "${MSG[backup.remote.start]}"
+            if ! rclone config; then
+                printf -- "${MSG[common.command_failed]}\n" "rclone config" >&2
+            fi
+            continue
+        fi
 
-        case "$choice" in
-            255)
-                return 0
-                ;;
-            0)
-                echo "Запуск интерактивной конфигурации rclone..."
-                [ -f "$HOME/.config/rclone/rclone.conf" ] || touch "$HOME/.config/rclone/rclone.conf"
-                rclone config
-                ;;
-            *)
-                if [ "$choice" -eq "$exit_index" ]; then
-                    return 0
-                fi
-                selected_remote="${remotes[$((choice - 1))]}"
-                if [ -z "$selected_remote" ]; then
-                    echo -e "${LRED}Некорректный выбор.${WHITE}"
-                    continue
-                fi
-                if ! set_config_var "rclone_remote" "$selected_remote"; then
-                    echo -e "${LRED}Не удалось обновить ${config_file}.${WHITE}"
-                    continue
-                fi
-                rclone_remote="$selected_remote"
-                echo
-                echo -e "Подключение по умолчанию изменено на ${GREEN}${rclone_remote}${WHITE}."
-                offer_backup_list_remote_update "$backupall2" "$rclone_remote"
-                ;;
-        esac
+        selected_remote="${remotes[choice - 1]}"
+        if [[ -z "$selected_remote" || "$selected_remote" == *';'* ]]; then
+            printf '%s\n' "${MSG[common.invalid_choice]}" >&2
+            continue
+        fi
+        if ! set_config_var rclone_remote "$selected_remote"; then
+            printf -- "${MSG[common.update_failed]}\n" "$LRED$config_file$WHITE" >&2
+            continue
+        fi
+        rclone_remote="$selected_remote"
+        printf -- "${MSG[backup.remote.changed]}\n" "$GREEN$rclone_remote$WHITE"
+        printf '%s\n' "${MSG[backup.remote.inherited]}"
+        offer_backup_list_remote_update "$backupall2" "$rclone_remote"
     done
 }
 
@@ -4547,19 +4537,29 @@ select_backup_remote() {
 }
 
 select_new_site_backup_remote() {
-    local result_var="$1" list_file="$2" list_remotes
+    local result_var="$1" list_file="$2" list_remotes available
 
     if ! list_remotes="$(backup_list_remote_summary "$list_file" names)"; then
-        printf 'Проверьте подключения списка в разделе «Бэкапы» меню MC.\n'
+        printf '%s\n' "${MSG[backup.site.check_list]}" >&2
+        return 1
+    fi
+    if ! command -v rclone >/dev/null 2>&1; then
+        printf -- "${MSG[common.command_missing]}\n" rclone >&2
         return 1
     fi
     if [[ -z "$list_remotes" || "$list_remotes" == *$'\n'* ]]; then
-        printf 'Выберите подключение для этого сайта.\n'
+        printf '%s\n' "${MSG[backup.site.choose_remote]}"
         select_backup_remote "$result_var" assign "$list_remotes"
         return $?
     fi
-    if ! is_remote_configured "$list_remotes"; then
-        printf 'Подключение %b%s%b отсутствует в настройках rclone.\n' "$YELLOW" "$list_remotes" "$WHITE"
+    if ! available="$(rclone listremotes 2>/dev/null)"; then
+        printf '%s\n' "${MSG[backup.list_failed]}" >&2
+        return 1
+    elif [[ -z "$available" ]]; then
+        printf '%s\n' "${MSG[backup.no_remotes]}"
+        return 1
+    elif ! is_remote_configured "$list_remotes" "$available"; then
+        printf -- "${MSG[backup.site.remote_missing]}\n" "$YELLOW$list_remotes$WHITE" >&2
         return 1
     fi
     printf -v "$result_var" '%s' "$list_remotes"
@@ -4567,10 +4567,26 @@ select_new_site_backup_remote() {
 
 new_site_backup_list_label() {
     local list_file="$1" label_width="$2" marker="${3:-}"
-    local list_name="${list_file##*/}" prefix="Добавить в список бэкапов "
-    local remote_output remote_text="" summary="" candidate index remaining remote_width name_width label
+    local list_name="${list_file##*/}" label excess remote_width
+    local remote_output remote_text="" summary="" candidate index remaining more
     local -a remote_labels
 
+    # Сначала помещаем имя списка. В узком окне оставляем его отличительную концовку.
+    printf -v label -- "${MSG[backup.site.add_to]}" "$marker$list_name"
+    if ((${#label} > label_width)); then
+        printf -v label -- "${MSG[backup.site.add_short]}" "$marker$list_name"
+        excess=$((${#label} - label_width))
+        if ((excess > 0)); then
+            printf -v label -- "${MSG[backup.site.add_short]}" "${marker}…${list_name:excess+1}"
+            printf '%s\n' "${label:0:label_width}"
+            return 0
+        fi
+    fi
+    remote_width=$((label_width - ${#label} - 3))
+    if ((remote_width < 2)); then
+        printf '%s\n' "$label"
+        return 0
+    fi
     if ! remote_output="$(backup_list_remote_summary "$list_file" labels 2>/dev/null)"; then
         remote_output="${MSG[backup.list.remotes_unavailable]}"
     fi
@@ -4581,39 +4597,23 @@ new_site_backup_list_label() {
         remaining=$((${#remote_labels[@]} - index - 1))
         candidate="$remote_text"
         if ((remaining > 0)); then
-            candidate+=", ещё $remaining"
+            printf -v more -- "${MSG[backup.site.more]}" "$remaining"
+            candidate+=", $more"
         fi
-        if ((${#prefix} + ${#marker} + ${#list_name} + ${#candidate} + 3 <= label_width)); then
+        if ((${#candidate} <= remote_width)); then
             summary="$candidate"
         fi
     done
-    if [[ -n "$summary" ]]; then
-        printf '%s%s%s (%s)\n' "$prefix" "$marker" "$list_name" "$summary"
-        return 0
-    fi
-
-    summary="${remote_labels[0]}"
-    if ((${#remote_labels[@]} > 1)); then
-        summary="несколько подключений"
-    else
-        remote_width=$((label_width - ${#prefix} - ${#marker} - ${#list_name} - 3))
-        if ((remote_width > 1 && ${#summary} > remote_width)); then
+    if [[ -z "$summary" ]]; then
+        summary="${remote_labels[0]}"
+        if ((${#remote_labels[@]} > 1)); then
+            summary="${MSG[backup.site.several]}"
+        fi
+        if ((${#summary} > remote_width)); then
             summary="${summary:0:remote_width-1}…"
         fi
     fi
-    name_width=$((label_width - ${#prefix} - ${#marker} - ${#summary} - 3))
-    if ((name_width < 1)); then
-        prefix="В "
-        name_width=$((label_width - ${#prefix} - ${#marker} - ${#summary} - 3))
-    fi
-    if ((name_width > 0 && ${#list_name} > name_width)); then
-        list_name="…${list_name:${#list_name}-name_width+1}"
-    fi
-    label="$prefix$marker$list_name ($summary)"
-    if ((${#label} > label_width)); then
-        label="${label:0:label_width-1}…"
-    fi
-    printf '%s\n' "$label"
+    printf '%s (%s)\n' "$label" "$summary"
 }
 
 select_future_backup_database() {
@@ -4621,7 +4621,7 @@ select_future_backup_database() {
     local db_name="$2" db_status read_status
 
     while true; do
-        printf 'Введите имя будущей базы. Пустая строка отменяет добавление.\n%b' "$GREEN"
+        printf '%s\n%s' "${MSG[backup.site.future_prompt]}" "$GREEN"
         read_status=0
         read -r -e -i "$db_name" db_name || read_status=$?
         printf '%b' "$WHITE"
@@ -4629,7 +4629,7 @@ select_future_backup_database() {
             return 1
         fi
         if ! valid_backup_database_name "$db_name"; then
-            printf 'Имя базы %b%s%b некорректно. Проверьте символы и длину имени.\n' "$YELLOW" "$db_name" "$WHITE"
+            printf -- "${MSG[common.db_name_invalid]}\n" "$YELLOW$db_name$WHITE"
             continue
         fi
 
@@ -4637,15 +4637,15 @@ select_future_backup_database() {
         rish_database_exists "$db_name" || db_status=$?
         case "$db_status" in
             0)
-                printf 'База %b%s%b уже существует. Укажите имя будущей базы.\n' "$YELLOW" "$db_name" "$WHITE"
+                printf -- "${MSG[common.db_exists]}\n" "$YELLOW$db_name$WHITE"
                 ;;
             1)
                 printf -v "$result_var" '%s' "$db_name"
                 return 0
                 ;;
             *)
-                printf 'Не удалось проверить базу %b%s%b в MariaDB.\n' "$YELLOW" "$db_name" "$WHITE"
-                vertical_menu "current" 2 0 5 "Готово"
+                printf -- "${MSG[common.db_check_failed]}\n" "$YELLOW$db_name$WHITE" >&2
+                vertical_menu current 2 0 5 "${MSG[common.done]}"
                 return 1
                 ;;
         esac
@@ -4670,37 +4670,37 @@ offer_new_site_backup() {
         if [[ -z "$first_list_name" ]]; then
             first_list_name="$list_name"
         elif [[ "$list_name" == "$first_list_name" ]]; then
-            list_menu[0]="$(new_site_backup_list_label "${list_paths[0]}" "$label_width" "основной ")"
+            list_menu[0]="$(new_site_backup_list_label "${list_paths[0]}" "$label_width" "[${MSG[backup.list.main]}] ")"
         fi
         list_paths+=("$list_file")
         list_menu+=("$(new_site_backup_list_label "$list_file" "$label_width")")
     done
     if ((${#list_menu[@]} == 0)); then
-        list_menu+=("Добавить сайт в список бэкапов")
+        list_menu+=("${MSG[backup.site.add]}")
     fi
 
     choose_backup_menu_item list_choice --done "${list_menu[@]}" || return 0
     list_file="${list_paths[list_choice]:-}"
     if [[ -z "$list_file" ]]; then
-        printf 'Настройте список и хранилище в разделе «Бэкапы» меню MC.\n'
+        printf '%s\n' "${MSG[backup.site.setup]}"
     elif ! new_site_backup_list_ready "$list_file"; then
-        printf 'Проверьте список объектов и хранилище в разделе «Бэкапы» меню MC.\n'
+        printf '%s\n' "${MSG[backup.site.check_list]}"
     elif ! site_record="$(addable_current_backup_site "$list_file")"; then
-        printf 'Проверьте папку сайта и существующие записи в списке %b%s%b.\n' "$YELLOW" "$list_file" "$WHITE"
+        printf -- "${MSG[backup.site.check_site]}\n" "$YELLOW$list_file$WHITE"
     else
         IFS=';' read -r site_user site_name <<< "$site_record"
         if select_new_site_backup_remote selected_remote "$list_file" &&
            db="$(current_backup_site_database "$site_user" "$site_name")"; then
-            printf 'Список бэкапов: %b%s%b.\n' "$YELLOW" "$list_file" "$WHITE"
-            printf 'Хранилище: %b%s:%s/%s%b (без шифрования RISH).\n' \
-                "$GREEN" "$selected_remote" "$server" "$site_user" "$WHITE"
+            printf -- "${MSG[backup.list_found]}\n" "$YELLOW$list_file$WHITE"
+            printf -- "${MSG[backup.site.destination]}\n" "$GREEN$selected_remote:$server/$site_user$WHITE"
             if [[ -n "$db" ]]; then
-                printf 'В бэкап войдут файлы и база %b%s%b.\n' "$GREEN" "$db" "$WHITE"
-                vertical_menu "current" 2 0 5 "default=0" "Отмена" "Добавить в список"
+                printf -- "${MSG[backup.site.with_db]}\n" "$GREEN$db$WHITE"
+                vertical_menu current 2 0 5 default=0 "${MSG[common.cancel]}" "${MSG[backup.site.add]}"
                 [[ "$?" == 1 ]] || return 0
             else
-                printf 'У сайта пока нет базы. Если указать её имя, дамп войдёт в копию после создания базы.\n'
-                vertical_menu "current" 2 0 5 "default=1" "Отмена" "Добавить с будущей базой" "Добавить без базы"
+                printf '%s\n' "${MSG[backup.site.no_db]}"
+                vertical_menu current 2 0 5 default=1 "${MSG[common.cancel]}" \
+                    "${MSG[backup.site.add_future]}" "${MSG[backup.site.add_files]}"
                 choice=$?
                 case "$choice" in
                     1) select_future_backup_database future_db "$site_name" || return 0 ;;
@@ -4708,15 +4708,10 @@ offer_new_site_backup() {
                     *) return 0 ;;
                 esac
             fi
-            if ! add_current_backup_site "$list_file" "$selected_remote" "$db" "$future_db"; then
-                printf 'Не удалось добавить сайт в список %b%s%b (%b%s%b).\n' \
-                    "$YELLOW" "$list_file" "$WHITE" "$YELLOW" "$selected_remote" "$WHITE"
-            elif [[ -z "$db" && -z "$future_db" ]]; then
-                printf 'Чтобы включить базу, созданную позже, выберите «Обновить файл-список всех архивируемых объектов».\n'
-            fi
+            add_current_backup_site "$list_file" "$selected_remote" "$db" "$future_db"
         fi
     fi
-    vertical_menu "current" 2 0 5 "Готово"
+    vertical_menu current 2 0 5 "${MSG[common.done]}"
     return 0
 }
 
@@ -4741,6 +4736,10 @@ assign_backup_list_remote_from_menu() {
 
 RISH_HOME="$SCRIPT_DIR" rish_load_messages backup || exit 1
 if [[ "$BACKUP_NEW_SITE_MODE" == 1 ]]; then
+    if [[ $# -ne 3 || -z "$BACKUP_MC_NAME" || -z "$BACKUP_MC_DIRECTORY" ]]; then
+        printf -- "${MSG[backup.site.usage]}\n" "${0##*/}" >&2
+        exit 2
+    fi
     offer_new_site_backup
     exit 0
 fi

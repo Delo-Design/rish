@@ -170,3 +170,6 @@ MSG[common.database_label]='Database'
 MSG[common.file_unavailable]='File %s is unavailable.'
 MSG[common.db_mapping_failed]='Could not determine a unique database for site %s from %s.'
 MSG[common.db_mapped_missing]='Database %s is linked to the site but was not found in MariaDB.'
+
+MSG[common.invalid_choice]='Invalid selection.'
+MSG[common.db_name_invalid]='Invalid database name %s. Check the characters and length.'
