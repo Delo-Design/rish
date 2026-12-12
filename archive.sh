@@ -1968,14 +1968,17 @@ restore_remote_site() (
   trap 'exit 130' INT
   trap 'exit 129' HUP
   trap 'exit 143' TERM
-  [[ "$archive_kind" == full ]] || { echo "Выберите копию с файлами сайта, а не отдельный SQL."; return 1; }
+  if [[ "$archive_kind" != full ]]; then
+    printf '%s\n' "${MSG[archive.remote_files]}" >&2
+    return 1
+  fi
   for command_name in rclone tar gzip sha256sum stat df realpath; do
-    command -v "$command_name" >/dev/null 2>&1 || { echo "Не найдена команда: $command_name"; return 1; }
+    command -v "$command_name" >/dev/null 2>&1 || {
+      printf -- "${MSG[common.command_missing]}\n" "$command_name" >&2
+      return 1
+    }
   done
   source "${SCRIPT_DIR}/scripts/backup_restore.sh" || return 1
-  if [[ -f /root/rish/rish_config.sh ]]; then
-    source /root/rish/rish_config.sh
-  fi
   server="${server:-backup_server}"
   if [[ "${backup_min_free_mib:-}" =~ ^[0-9]{1,7}$ ]]; then
     RISH_RESTORE_RESERVE_BYTES=$((10#$backup_min_free_mib * 1048576))
@@ -1983,8 +1986,11 @@ restore_remote_site() (
   work_root="${DIR_BACKUP:-/tmp}"
   work_root="$(realpath -e -- "$work_root" 2>/dev/null)" || work_root=/tmp
   [[ -d "$work_root" ]] || work_root=/tmp
-  restore_workdir="$(mktemp -d -- "${work_root}/.rish-restore.XXXXXXXXXX")" || return 1
-  echo -e "Проверяем список частей ${GREEN}${source_site}_${snapshot_ts}${WHITE}..."
+  restore_workdir="$(mktemp -d -- "${work_root}/.rish-restore.XXXXXXXXXX")" || {
+    printf '%s\n' "${MSG[common.temp_dir_failed]}" >&2
+    return 1
+  }
+  printf -- "${MSG[archive.remote_checking]}\n" "$GREEN${source_site}_$snapshot_ts$WHITE"
   rish_restore_prepare_snapshot "$remote_name" "$source_user" "$date_dir" "$source_site" \
     "$snapshot_ts" "$archive_kind" "$encrypted" "$has_sql" "$restore_workdir" || return 1
   if [[ "$encrypted" == 1 ]]; then
@@ -2001,7 +2007,7 @@ restore_remote_site() (
     ['remote']="$RISH_RESTORE_REMOTE_PATH" ['workdir']="$restore_workdir" ['user']="$source_user" ['root']="$source_site"
     ['target_hint']="$target_hint")
   if [[ -n "$RISH_RESTORE_SQL_MANIFEST" ]]; then
-    remote_restore_source['sql']="${source_site}_${snapshot_ts}.sql.gz"
+    remote_restore_source['sql']="$RISH_RESTORE_SQL_NAME"
     # shellcheck disable=SC2034
     remote_restore_source['sql_identity']="$identity"
   fi
@@ -2024,7 +2030,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   if [[ "${1:-}" == --restore-remote ]]; then
     shift
     if [[ "$#" -ne 9 ]]; then
-      echo "Некорректные параметры потокового восстановления."
+      printf '%s\n' "${MSG[common.parts.invalid_options]}" >&2
       exit 1
     fi
     restore_remote_site "$@"

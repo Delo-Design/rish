@@ -144,3 +144,6 @@ MSG[archive.companion_saved]='Парный архив расшифрован и 
 MSG[archive.remove_plain]='Удалите расшифрованные архивы с сервера, когда они больше не понадобятся.'
 
 MSG[archive.cron_usage]='Использование: bash %s --restore-cron <имя архива> <родительский каталог>'
+
+MSG[archive.remote_files]='Выберите копию с файлами сайта. Отдельный дамп SQL не подходит для восстановления сайта.'
+MSG[archive.remote_checking]='Проверяем список частей копии %s…'

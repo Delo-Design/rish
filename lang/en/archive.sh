@@ -144,3 +144,6 @@ MSG[archive.companion_saved]='Decrypted companion archive saved to %s.'
 MSG[archive.remove_plain]='Remove the decrypted archives from the server when you no longer need them.'
 
 MSG[archive.cron_usage]='Usage: bash %s --restore-cron <archive name> <parent directory>'
+
+MSG[archive.remote_files]='Choose a backup that includes site files. A SQL dump alone cannot restore a site.'
+MSG[archive.remote_checking]='Checking the list of parts for backup %s…'

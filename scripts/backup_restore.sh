@@ -4,10 +4,12 @@
 # При source определяются только функции; настройку и очистку выполняет вызывающий код.
 
 rish_restore_error() {
+  local message
+  printf -v message -- "$1" "${@:2}"
   if [[ -t 2 && "${TERM:-}" != dumb ]]; then
     printf '\r\033[K' >&2
   fi
-  printf 'Потоковое восстановление: %s\n' "$*" >&2
+  printf -- "${MSG[common.parts.error]}\n" "$message" >&2
 }
 
 rish_restore_valid_component() {
@@ -21,8 +23,18 @@ rish_restore_list_parts() {
   if ! rclone lsf --files-only --max-depth 1 --format sp --separator ';' \
     --contimeout 30s --timeout 2m --retries 3 --low-level-retries 3 \
     "$remote_path/" > "$output_file"; then
-    rish_restore_error "не удалось получить список частей в ${remote_path}."
+    rish_restore_error "${MSG[common.parts.list_failed]}" "$remote_path"
     return 1
+  fi
+}
+
+# В старых копиях без даты в имени TAR дамп встречается в обоих форматах.
+rish_restore_legacy_sql_name() {
+  local listing="$1" site="$2" timestamp="$3" suffix="$4"
+  if grep -Fq -- ";$site.sql.gz$suffix-part-" "$listing"; then
+    printf '%s.sql.gz%s\n' "$site" "$suffix"
+  else
+    printf '%s_%s.sql.gz%s\n' "$site" "$timestamp" "$suffix"
   fi
 }
 
@@ -43,11 +55,11 @@ rish_restore_build_manifest() {
     suffix="${filename#"$part_prefix"}"
     if [[ ! "$size" =~ ^[0-9]{1,18}$ || ! "$suffix" =~ ^[0-9]+(\.end)?$ ||
           -n "${sizes[$filename]+x}" ]]; then
-      rish_restore_error "некорректная или повторяющаяся часть ${filename}."
+      rish_restore_error "${MSG[common.parts.invalid]}" "$filename"
       return 1
     fi
     if ((10#$size == 0)); then
-      rish_restore_error "часть ${filename} пуста."
+      rish_restore_error "${MSG[common.parts.empty]}" "$filename"
       return 1
     fi
     sizes["$filename"]="$((10#$size))"
@@ -61,7 +73,7 @@ rish_restore_build_manifest() {
 
   ((${#filenames[@]} > 0)) || return 2
   if ((end_count > 1 || end_count < require_completion)); then
-    rish_restore_error "для ${archive_name} не найдена единственная завершающая часть .end."
+    rish_restore_error "${MSG[common.parts.end]}" "$archive_name"
     return 1
   fi
 
@@ -74,14 +86,14 @@ rish_restore_build_manifest() {
   for filename in "${sorted_filenames[@]}"; do
     if [[ "$filename" != *.end && -n "${completed_parts[$filename]+x}" ]]; then
       if [[ "${sizes[$filename]}" != "${sizes["${filename}.end"]}" ]]; then
-        rish_restore_error "размеры дублирующей завершающей части ${filename} различаются."
+        rish_restore_error "${MSG[common.parts.duplicate_size]}" "$filename"
         return 1
       fi
       continue
     fi
     printf -v expected_name '%s%0*d' "$part_prefix" "$suffix_width" "$suffix_number"
     if [[ "${filename%.end}" != "$expected_name" ]]; then
-      rish_restore_error "нарушена последовательность частей ${archive_name}: ожидается ${expected_name}."
+      rish_restore_error "${MSG[common.parts.sequence]}" "$archive_name" "$expected_name"
       return 1
     fi
     selected_filenames+=("$filename")
@@ -89,7 +101,7 @@ rish_restore_build_manifest() {
   done
 
   if ((end_count == 1)) && [[ "${selected_filenames[${#selected_filenames[@]} - 1]}" != *.end ]]; then
-    rish_restore_error "после завершающей части ${archive_name} найдены дополнительные части."
+    rish_restore_error "${MSG[common.parts.extra]}" "$archive_name"
     return 1
   fi
   : > "$output_file" || return 1
@@ -107,10 +119,11 @@ rish_restore_prepare_snapshot() {
   RISH_RESTORE_SQL_MANIFEST=""
   RISH_RESTORE_REMOTE_PATH=""
   RISH_RESTORE_LOGICAL_NAME=""
+  RISH_RESTORE_SQL_NAME=""
 
   for component in "$remote_name" "$user_name" "$date_dir" "$site_name" "$ts_part"; do
     if ! rish_restore_valid_component "$component"; then
-      rish_restore_error "некорректный путь или имя выбранной копии."
+      rish_restore_error "${MSG[common.parts.invalid_path]}"
       return 1
     fi
   done
@@ -120,7 +133,7 @@ rish_restore_prepare_snapshot() {
         ! -d "$workdir" || ( "$archive_kind" != full && "$archive_kind" != sql ) ||
         ( "$encrypted" != 0 && "$encrypted" != 1 ) ||
         ( "$has_sql" != 0 && "$has_sql" != 1 ) ]]; then
-    rish_restore_error "некорректные параметры выбранной копии."
+    rish_restore_error "${MSG[common.parts.invalid_options]}"
     return 1
   fi
   [[ "$encrypted" == 1 ]] && age_suffix=".age"
@@ -132,10 +145,11 @@ rish_restore_prepare_snapshot() {
   if [[ "$archive_kind" == sql ]]; then
     RISH_RESTORE_SQL_MANIFEST="${workdir%/}/sql.parts"
     if ! rish_restore_build_manifest "$listing_file" "$sql_name" "$RISH_RESTORE_SQL_MANIFEST" 1; then
-      rish_restore_error "не удалось подготовить полный набор частей ${sql_name}."
+      rish_restore_error "${MSG[common.parts.incomplete]}" "$sql_name"
       return 1
     fi
     RISH_RESTORE_LOGICAL_NAME="$sql_name"
+    RISH_RESTORE_SQL_NAME="$sql_name"
     return 0
   fi
 
@@ -143,13 +157,15 @@ rish_restore_prepare_snapshot() {
   RISH_RESTORE_TAR_MANIFEST="${workdir%/}/tar.parts"
   status=0
   rish_restore_build_manifest "$listing_file" "$archive_name" "$RISH_RESTORE_TAR_MANIFEST" 1 || status=$?
-  if ((status == 2)); then
+  # backup2.sh показывает старые копии без даты в имени как полночь дня архивации.
+  # Не подставляем такую копию вместо исчезнувшего архива с другим временем.
+  if ((status == 2)) && [[ "$ts_part" == "${date_dir//./-}_00-00" ]]; then
     archive_name="${site_name}.tar.gz${age_suffix}"
     status=0
     rish_restore_build_manifest "$listing_file" "$archive_name" "$RISH_RESTORE_TAR_MANIFEST" 1 || status=$?
   fi
   if ((status != 0)); then
-    rish_restore_error "не удалось подготовить полный набор частей ${archive_name}."
+    rish_restore_error "${MSG[common.parts.incomplete]}" "$archive_name"
     return 1
   fi
   # Публичное имя используется вызывающим меню для сообщения о проверке.
@@ -158,11 +174,16 @@ rish_restore_prepare_snapshot() {
 
   if [[ "$has_sql" == 1 ]]; then
     RISH_RESTORE_SQL_MANIFEST="${workdir%/}/sql.parts"
+    if [[ "$archive_name" == "$site_name.tar.gz$age_suffix" ]]; then
+      sql_name="$(rish_restore_legacy_sql_name "$listing_file" "$site_name" "$ts_part" "$age_suffix")" || return 1
+    fi
     # Для копии сайта .end завершает TAR после полностью загруженного SQL.
     if ! rish_restore_build_manifest "$listing_file" "$sql_name" "$RISH_RESTORE_SQL_MANIFEST" 0; then
-      rish_restore_error "не удалось подготовить соседний архив базы ${sql_name}."
+      rish_restore_error "${MSG[common.parts.incomplete]}" "$sql_name"
       return 1
     fi
+    # shellcheck disable=SC2034
+    RISH_RESTORE_SQL_NAME="$sql_name"
   fi
 }
 
@@ -172,17 +193,18 @@ rish_restore_read_parts() (
   local line expected_size filename actual_size available checksum expected_checksum
   local part_dir="" part_file hash_pending="" transfer_pid="" status=0 verify_hashes=0
   local part_number=0 part_count=0 progress_log="" progress_title terminal_size progress_columns processing_status=0
+  local display_name part_mib
   local hash_file="${manifest}.sha256"
   local -A expected_hashes=()
   local -a progress_opts=()
 
   umask 077
   if [[ ! -s "$manifest" || ! -d "$workdir" || ! "$reserve_bytes" =~ ^[0-9]{1,18}$ ]]; then
-    rish_restore_error "недоступен список частей или временный каталог."
+    rish_restore_error "${MSG[common.parts.unavailable]}"
     return 1
   fi
   if ! command -v sha256sum >/dev/null 2>&1; then
-    rish_restore_error "команда sha256sum недоступна."
+    rish_restore_error "${MSG[common.command_missing]}" sha256sum
     return 1
   fi
   reserve_bytes="$((10#$reserve_bytes))"
@@ -191,8 +213,9 @@ rish_restore_read_parts() (
     while IFS= read -r line; do
       expected_checksum="${line%%;*}"
       filename="${line#*;}"
-      if [[ ! "$expected_checksum" =~ ^[0-9a-f]{64}$ || "$line" != *';'* ]]; then
-        rish_restore_error "некорректный список контрольных сумм."
+      if [[ ! "$expected_checksum" =~ ^[0-9a-f]{64}$ || "$line" != *';'* ]] ||
+        ! rish_restore_valid_component "$filename" || [[ -n "${expected_hashes[$filename]+x}" ]]; then
+        rish_restore_error "${MSG[common.parts.invalid_hashes]}"
         return 1
       fi
       expected_hashes["$filename"]="$expected_checksum"
@@ -219,14 +242,20 @@ rish_restore_read_parts() (
   trap 'exit 129' HUP
   trap 'exit 143' TERM
   trap 'exit 141' PIPE
-  part_dir="$(mktemp -d -- "${workdir%/}/.rish-restore-part.XXXXXXXX")" || return 1
+  part_dir="$(mktemp -d -- "${workdir%/}/.rish-restore-part.XXXXXXXX")" || {
+    rish_restore_error "${MSG[common.temp_dir_failed]}"
+    return 1
+  }
   part_file="${part_dir}/part"
   if [[ -t 2 && "${TERM:-}" != dumb ]]; then
     progress_log="${part_dir}/rclone.log"
     progress_opts=(--progress --stats-one-line --stats=1s --log-file "$progress_log")
   fi
   if ((verify_hashes == 0)); then
-    hash_pending="$(mktemp -- "${hash_file}.pending.XXXXXXXX")" || return 1
+    hash_pending="$(mktemp -- "${hash_file}.pending.XXXXXXXX")" || {
+      rish_restore_error "${MSG[common.temp_file_failed]}"
+      return 1
+    }
   fi
 
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -238,21 +267,26 @@ rish_restore_read_parts() (
     filename="${line#*;}"
     if [[ "$line" != *';'* || ! "$expected_size" =~ ^[0-9]{1,18}$ ]] ||
       ! rish_restore_valid_component "$filename"; then
-      rish_restore_error "некорректная запись в списке частей."
+      rish_restore_error "${MSG[common.parts.invalid_record]}"
       return 1
     fi
     expected_size="$((10#$expected_size))"
     if ! available="$(LC_ALL=C df -B1 --output=avail -- "$workdir")"; then
-      rish_restore_error "не удалось проверить свободное место в ${workdir}."
+      rish_restore_error "${MSG[common.parts.space_failed]}" "$workdir"
       return 1
     fi
     available="${available##*$'\n'}"
     available="${available//[[:space:]]/}"
-    if [[ ! "$available" =~ ^[0-9]{1,18}$ ]] || ((available < expected_size + reserve_bytes)); then
-      rish_restore_error "недостаточно места для части ${filename}: нужно $(((expected_size + reserve_bytes + 1048575) / 1048576)) МиБ с резервом."
+    if [[ ! "$available" =~ ^[0-9]{1,18}$ ]]; then
+      rish_restore_error "${MSG[common.parts.space_failed]}" "$workdir"
+      return 1
+    fi
+    if ((10#$available < expected_size + reserve_bytes)); then
+      rish_restore_error "${MSG[common.parts.no_space]}" "$filename" "$(((expected_size + reserve_bytes + 1048575) / 1048576))"
       return 1
     fi
     part_number=$((part_number + 1))
+    part_mib=$(((expected_size + 1048575) / 1048576))
     if [[ -n "$progress_log" ]]; then
       processing_status=0
       : > "$progress_log" || return 1
@@ -262,13 +296,12 @@ rish_restore_read_parts() (
         progress_columns=80
         terminal_size=""
       fi
-      printf -v progress_title 'Часть %s из %s: %q (%s МиБ)' \
-        "$part_number" "$part_count" "$filename" "$(((expected_size + 1048575) / 1048576))"
+      printf -v display_name '%q' "$filename"
+      printf -v progress_title -- "${MSG[common.parts.title]}" "$part_number" "$part_count" "$display_name" "$part_mib"
       # Оставляем последнюю колонку свободной, чтобы шапка не переносилась.
       printf '\r\033[K%s\n' "${progress_title:0:progress_columns-1}" >&2
     else
-      printf 'Загрузка части %s из %s: %s (%s МиБ)...\n' \
-        "$part_number" "$part_count" "$filename" "$(((expected_size + 1048575) / 1048576))" >&2
+      printf -- "${MSG[common.parts.downloading]}\n" "$part_number" "$part_count" "$filename" "$part_mib" >&2
     fi
     rclone copyto --ignore-times --inplace \
       "${progress_opts[@]}" \
@@ -291,36 +324,45 @@ rish_restore_read_parts() (
       fi
     fi
     if ((status != 0)); then
-      rish_restore_error "не удалось скачать часть ${filename}."
+      rish_restore_error "${MSG[common.parts.download_failed]}" "$filename"
       return 1
     fi
     if [[ -n "$progress_log" ]]; then
-      printf -v progress_title 'Часть %s из %s: обработка…' "$part_number" "$part_count"
+      printf -v progress_title -- "${MSG[common.parts.processing]}" "$part_number" "$part_count"
       printf '\r\033[K%s\r' "${progress_title:0:progress_columns-1}" >&2
       processing_status=1
     fi
     actual_size="$(wc -c < "$part_file")" || return 1
     actual_size="${actual_size//[[:space:]]/}"
     if [[ "$actual_size" != "$expected_size" ]]; then
-      rish_restore_error "размер части ${filename} изменился после проверки списка."
+      rish_restore_error "${MSG[common.parts.size_changed]}" "$filename"
       return 1
     fi
-    checksum="$(sha256sum -- "$part_file")" || return 1
+    checksum="$(sha256sum -- "$part_file")" || {
+      rish_restore_error "${MSG[common.command_failed]}" sha256sum
+      return 1
+    }
     checksum="${checksum%% *}"
     if ((verify_hashes)); then
       if [[ "$checksum" != "${expected_hashes[$filename]:-}" ]]; then
-        rish_restore_error "часть ${filename} изменилась после предварительной проверки."
+        rish_restore_error "${MSG[common.parts.changed]}" "$filename"
         return 1
       fi
     else
-      printf '%s;%s\n' "$checksum" "$filename" >> "$hash_pending" || return 1
+      printf '%s;%s\n' "$checksum" "$filename" >> "$hash_pending" || {
+        rish_restore_error "${MSG[common.write_failed]}" "$hash_file"
+        return 1
+      }
     fi
     cat -- "$part_file" || return 1
     rm -f -- "$part_file" || return 1
   done < "$manifest"
 
   if ((verify_hashes == 0)); then
-    mv -f -- "$hash_pending" "$hash_file" || return 1
+    mv -f -- "$hash_pending" "$hash_file" || {
+      rish_restore_error "${MSG[common.write_failed]}" "$hash_file"
+      return 1
+    }
     hash_pending=""
   fi
 )

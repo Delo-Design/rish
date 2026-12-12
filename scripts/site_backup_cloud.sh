@@ -1,6 +1,10 @@
 #!/bin/bash
 
 # Загружается обработчиком заявок RISH после проверки каталогов сайта.
+# shellcheck source=scripts/i18n.sh
+source "$RISH_DIR/scripts/i18n.sh" || return 1
+# shellcheck source=scripts/backup_restore.sh
+source "$RISH_DIR/scripts/backup_restore.sh" || return 1
 
 cloud_root_file() {
     local path="$1" mode
@@ -22,6 +26,7 @@ cloud_root_file() {
 }
 
 cloud_storage_path() {
+    local result_var="$1" RISH_HOME="$RISH_DIR" RISH_LANG=ru
     local backupall2="$RISH_DIR/backup_list_all" server=backup_server rclone_remote=ydisk
     local config="$RISH_DIR/rish_config.sh" row remote available
 
@@ -30,11 +35,13 @@ cloud_storage_path() {
         # shellcheck disable=SC1090
         source "$config" >&2 || return 1
     fi
+    # Возвращаем путь через переменную, чтобы каталог остался доступен читателю частей.
+    rish_load_messages common && rish_load_messages backup || return 1
     backupall2="${backupall2:-$RISH_DIR/backup_list_all}"
     server="${server:-backup_server}"
     rclone_remote="${rclone_remote:-ydisk}"
     if ! backupall2="$(cloud_root_file "$backupall2")"; then
-        printf '%s\n' 'Список объектов бэкапа должен быть доступен на запись только root.' >&2
+        printf '%s\n' "${MSG[common.backup_list_owner]}" >&2
         return 1
     fi
 
@@ -53,7 +60,7 @@ cloud_storage_path() {
             print remote
         }
     ' "$backupall2")"; then
-        printf '%s\n' 'Не найдена единственная запись сайта и базы в списке объектов бэкапа.' >&2
+        printf -- "${MSG[common.backup_list_entry]}\n" "$SITE_NAME" "$DATABASE" >&2
         return 1
     fi
 
@@ -61,6 +68,7 @@ cloud_storage_path() {
     remote="${remote%"${remote##*[![:space:]]}"}"
     remote="${remote:-$rclone_remote}"
     if ! available="$(timeout -k 2s 5s rclone listremotes </dev/null)"; then
+        printf '%s\n' "${MSG[backup.list_failed]}" >&2
         return 1
     fi
     if ! grep -Fxq -- "$remote:" <<< "$available"; then
@@ -73,10 +81,10 @@ cloud_storage_path() {
           "$server" == /* || "$server" == *[$'\n\r']* ||
           "/$server/" == */../* || "/$server/" == */./* ]] ||
        ! grep -Fxq -- "$remote:" <<< "$available"; then
-        printf '%s\n' 'Проверьте подключение и каталог хранилища бэкапов RISH.' >&2
+        printf '%s\n' "${MSG[common.storage_settings]}" >&2
         return 1
     fi
-    printf '%s\n' "$remote:$server/$SITE_USER"
+    printf -v "$result_var" '%s' "$remote:$server/$SITE_USER"
 }
 
 cloud_list_remote() {
@@ -145,7 +153,7 @@ cloud_snapshot_candidates() {
     local listing="$1" day="$2"
     local time_pattern='[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])_([01][0-9]|2[0-3])-[0-5][0-9](-[0-5][0-9](-[0-9]{9})?)?'
     local age_pattern='(\.age)?'
-    local name remainder timestamp
+    local name remainder timestamp sql_name
     while IFS=';' read -r _ name; do
         if [[ "$name" == "$SITE_NAME"_* ]]; then
             remainder="${name#"$SITE_NAME"_}"
@@ -158,8 +166,8 @@ cloud_snapshot_candidates() {
             remainder="${name#"$SITE_NAME"}"
             if [[ "$remainder" =~ ^\.tar\.gz$age_pattern-part-[0-9]+\.end$ ]]; then
                 timestamp="${day//./-}_00-00"
-                printf '%s;%s;%s;%s_%s.sql.gz%s\n' "$timestamp" "$day" "${name%-part-*}" \
-                    "$SITE_NAME" "$timestamp" "${BASH_REMATCH[1]}"
+                sql_name="$(rish_restore_legacy_sql_name "$listing" "$SITE_NAME" "$timestamp" "${BASH_REMATCH[1]}")" || return 1
+                printf '%s;%s;%s;%s\n' "$timestamp" "$day" "${name%-part-*}" "$sql_name"
             fi
         fi
     done < "$listing"
@@ -187,9 +195,7 @@ cloud_refresh() (
     set -o pipefail
     local base scratch output day timestamp tar_name sql_name encrypted snapshot size time date listing
     local count=0 deadline budget origin legacy=false
-    # shellcheck source=scripts/backup_restore.sh
-    source "$RISH_DIR/scripts/backup_restore.sh" || return 1
-    base="$(cloud_storage_path)" || return 1
+    cloud_storage_path base || return 1
     scratch="$(mktemp -d -- "$WORK_DIR/cloud-list.XXXXXXXX")" || return 1
     output=""
     trap 'rm -rf -- "$scratch"; [[ -z "$output" ]] || rm -f -- "$output"' EXIT
@@ -203,7 +209,7 @@ cloud_refresh() (
     while IFS=';' read -r timestamp day tar_name sql_name; do
         ((count < 10)) || break
         if ((SECONDS >= deadline)); then
-            printf '%s\n' 'Превышено время ожидания списка бэкапов RISH.' >&2
+            printf '%s\n' "${MSG[common.storage_timeout]}" >&2
             return 1
         fi
         listing="$scratch/days/$day"
@@ -255,7 +261,7 @@ cloud_staged_blocks() {
     # The reader holds one downloaded part on disk while the combined file grows.
     blocks=$((blocks - (part_size + 1023) / 1024))
     if ((blocks <= 0)); then
-        printf '%s\n' 'Недостаточно места для временной части бэкапа.' >&2
+        printf '%s\n' "${MSG[common.part_space]}" >&2
         return 1
     fi
     printf '%s\n' "$blocks"
@@ -300,7 +306,7 @@ cloud_read_archive() (
             }
             END { exit (bad || count == 0) }
         '; then
-        printf '%s\n' 'В архиве есть файлы за пределами ожидаемого каталога сайта или архив повреждён.' >&2
+        printf '%s\n' "${MSG[common.archive_root]}" >&2
         return 1
     fi
 
@@ -312,7 +318,7 @@ cloud_read_archive() (
     sql_size="$(stat -c %s -- "$scratch/$SITE_NAME.sql.gz")" || return 1
     blocks="$(free_export_blocks)" || return 1
     if ((sql_size + 1048576 > blocks * 1024)); then
-        printf '%s\n' 'Недостаточно места для добавления базы в архив.' >&2
+        printf '%s\n' "${MSG[common.archive_db_space]}" >&2
         return 1
     fi
     "${tar_cmd[@]}" -rf "$scratch/site.tar" -C "$scratch" -- "$SITE_NAME.sql.gz" || return 1
@@ -325,20 +331,18 @@ cloud_import() (
     set -o pipefail
     local id="$1" base scratch record day timestamp tar_name sql_name archive archive_id previous lock_fd
     local catalog="$STATUS_DIR/cloud-catalog.json"
-    # shellcheck source=scripts/backup_restore.sh
-    source "$RISH_DIR/scripts/backup_restore.sh" || return 1
     [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
     [[ -f "$catalog" && ! -L "$catalog" && "$(stat -c '%u:%g:%a' -- "$catalog")" == "0:$SITE_GID:640" ]] ||
         return 1
+    cloud_storage_path base || return 1
     if ! record="$(jq -er --arg id "$id" '
         select(.schema == 2) | [.snapshots[] | select(.id == $id)] | select(length == 1) |
         .[0] | [.day, .timestamp, .tar, .sql] | select(all(.[]; type == "string" and length > 0)) | join(";")
     ' "$catalog")"; then
-        printf '%s\n' 'Копия отсутствует в последнем списке хранилища RISH.' >&2
+        printf '%s\n' "${MSG[common.storage_missing]}" >&2
         return 1
     fi
     IFS=';' read -r day timestamp tar_name sql_name <<< "$record"
-    base="$(cloud_storage_path)" || return 1
     scratch="$(mktemp -d -- "$DOWNLOADS/.export.XXXXXXXX")" || return 1
     trap 'rm -rf -- "$scratch"' EXIT
     trap 'exit 1' HUP INT TERM
@@ -350,7 +354,7 @@ cloud_import() (
        ! cloud_verify_origin 8 "$base/$day" "$scratch" "$scratch/parts" "$tar_name" "$sql_name" ||
        ! previous="$(cloud_snapshot_id "$base/$day" "$scratch" "$timestamp")" ||
        [[ "$previous" != "$id" ]]; then
-        printf '%s\n' 'Копия в хранилище изменилась. Обновите список и выберите её заново.' >&2
+        printf '%s\n' "${MSG[common.storage_changed]}" >&2
         return 1
     fi
 
@@ -368,7 +372,7 @@ cloud_import() (
     archive_id="$(date +%Y-%m-%d_%H-%M-%S)" && valid_archive_id "$archive_id" || return 1
     archive="${SITE_NAME}_$archive_id.tar.gz"
     if [[ -e "$DOWNLOADS/$archive" || -L "$DOWNLOADS/$archive" ]]; then
-        printf '%s\n' "Имя локального архива ${archive} уже занято." >&2
+        printf -- "${MSG[common.file_exists]}\n" "$archive" >&2
         return 1
     fi
     cloud_read_archive "$base/$day" "$scratch" "$tar_name" "$sql_name" || return 1
