@@ -46,6 +46,74 @@ backup_crypto_warn_typographic_dash() {
   printf '%s\n' "${MSG[archive.dash_hint]}"
 }
 
+# Код 1 — пользователь отменил ввод, 2 — неверный формат или ошибка записи.
+backup_crypto_read_key() {
+  local key_type="$1" key_file="$2" line expected_end="" actual_type=""
+  local typographic_dash=0 complete=0
+
+  if [[ "$key_type" == age ]]; then
+    printf -- "${MSG[archive.age_prompt]}\n" BEGIN
+  else
+    printf -- "${MSG[archive.ssh_prompt]}\n" BEGIN
+  fi
+  printf -- "${MSG[archive.key_hidden]}\n" END Enter
+  printf -- "${MSG[common.blank_cancel]}\n\n" Enter
+
+  if ! : > "$key_file"; then
+    printf -- "${MSG[common.write_failed]}\n" "$key_file" >&2
+    return 2
+  fi
+  while IFS= read -rs line; do
+    line="${line%$'\r'}"
+    [[ -n "$line" ]] || break
+    if backup_crypto_has_typographic_dash "$line"; then
+      typographic_dash=1
+    fi
+    if ((typographic_dash)); then
+      if backup_crypto_line_is_key_end "$line" age || backup_crypto_line_is_key_end "$line" ssh; then
+        break
+      fi
+      continue
+    fi
+    if [[ -z "$expected_end" ]]; then
+      case "$line" in
+        "-----BEGIN AGE ENCRYPTED FILE-----") actual_type=age ;;
+        "-----BEGIN OPENSSH PRIVATE KEY-----"|"-----BEGIN RSA PRIVATE KEY-----"|\
+        "-----BEGIN PRIVATE KEY-----"|"-----BEGIN ENCRYPTED PRIVATE KEY-----") actual_type=ssh ;;
+        "-----BEGIN "*"-----") actual_type=invalid ;;
+        *) actual_type=invalid; break ;;
+      esac
+      expected_end="${line/BEGIN/END}"
+    fi
+    # Если выбрали другой тип ключа, дочитываем блок до END, не передавая остаток в меню.
+    if [[ "$actual_type" == "$key_type" ]] && ! printf '%s\n' "$line" >> "$key_file"; then
+      printf -- "${MSG[common.write_failed]}\n" "$key_file" >&2
+      return 2
+    fi
+    if [[ "$line" == "$expected_end" ]]; then
+      complete=1
+      break
+    fi
+  done
+  if ((typographic_dash)); then
+    backup_crypto_warn_typographic_dash
+    return 2
+  fi
+  [[ -n "$actual_type" ]] || return 1
+  if [[ "$actual_type" != "$key_type" ]]; then
+    if [[ "$key_type" == age ]]; then
+      printf '%s\n' "${MSG[archive.age_invalid]}" >&2
+    else
+      printf '%s\n' "${MSG[archive.ssh_invalid]}" >&2
+    fi
+    return 2
+  fi
+  if ((!complete)); then
+    printf '%s\n' "${MSG[archive.key_incomplete]}" >&2
+    return 2
+  fi
+}
+
 backup_crypto_available() {
   command -v age >/dev/null 2>&1
 }

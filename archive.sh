@@ -574,13 +574,6 @@ function clean_directory_contents() {
   find "$cleanup_dir" -mindepth 1 -delete
 }
 
-report_age_archive_open_error() {
-  local archive_path="$1"
-
-  echo -e "Не удалось открыть архив ${GREEN}$(basename "$archive_path")${WHITE} этим приватным ключом."
-  echo -e "Ключ ${RED}не подходит${WHITE} к архиву либо архив повреждён."
-}
-
 # Источник можно открывать повторно: файл либо последовательность удалённых
 # частей. Контекст передаётся по имени associative array, без eval и FIFO.
 restore_source_bytes() (
@@ -1501,7 +1494,8 @@ age_identity_file_type() {
   local first_line
 
   [[ -f "$identity_path" && ! -L "$identity_path" ]] || return 1
-  IFS= read -r first_line < "$identity_path" || return 1
+  IFS= read -r -n 64 first_line < "$identity_path" || return 1
+  first_line="${first_line%$'\r'}"
   case "$first_line" in
     "-----BEGIN AGE ENCRYPTED FILE-----")
       printf 'age'
@@ -1517,52 +1511,42 @@ age_identity_file_type() {
 }
 
 select_age_identity() {
-  local temp_dir="$1"
-  local choice identity_choice identity_path identity_type line armor_file armor_complete=0 input_cancelled=0 expected_end=""
-  local invalid_identity_format=0 typographic_dash=0
+  local temp_dir="$1" choice identity_choice identity_path identity_type
   local -a identity_files=() identity_types=() identity_labels=()
 
   AGE_SELECTED_IDENTITY=""
   AGE_SELECTED_IDENTITY_TYPE=""
-  echo
-  echo "Выберите приватный ключ для расшифрования:"
-  vertical_menu "current" 2 0 48 \
-    "Выбрать файл приватного ключа из /root" \
-    "Вставить защищённый ключ age из буфера обмена" \
-    "Вставить приватный SSH-ключ из буфера обмена" \
-    "Отмена"
+  printf '\n%s\n' "${MSG[archive.select_identity]}"
+  vertical_menu current 2 0 48 \
+    "$(printf -- "${MSG[archive.key_file]}" /root)" \
+    "${MSG[archive.paste_age]}" "${MSG[archive.paste_ssh]}" "${MSG[common.cancel]}"
   choice=$?
 
   case "$choice" in
     0)
-      shopt -s nullglob
+      if ! command -v ssh-keygen >/dev/null 2>&1; then
+        printf -- "${MSG[common.command_missing]}\n" ssh-keygen >&2
+      fi
       for identity_path in /root/*; do
         identity_type="$(age_identity_file_type "$identity_path")" || continue
-        if [[ "$identity_type" == "age" && "$(basename "$identity_path")" != *.age ]]; then
+        if [[ "$identity_type" == age && "$identity_path" != *.age ]]; then
           continue
         fi
         identity_files+=("$identity_path")
         identity_types+=("$identity_type")
-        if [[ "$identity_type" == "ssh" ]]; then
-          identity_labels+=("[SSH] $(basename "$identity_path")")
+        if [[ "$identity_type" == ssh ]]; then
+          identity_labels+=("[SSH] ${identity_path##*/}")
         else
-          identity_labels+=("[age] $(basename "$identity_path")")
+          identity_labels+=("[age] ${identity_path##*/}")
         fi
       done
-      shopt -u nullglob
-
       if ((${#identity_files[@]} == 0)); then
-        echo
-        echo -e "В каталоге ${YELLOW}/root${WHITE} не найдены поддерживаемые файлы приватных ключей."
-        echo "Скопируйте ключ в /root или используйте вставку из буфера обмена."
-        vertical_menu "current" 2 0 5 "Нажмите Enter"
+        printf -- "${MSG[archive.no_keys]}\n" "${YELLOW}/root$WHITE"
+        printf -- "${MSG[archive.copy_key]}\n" /root
         return 2
       fi
-
-      identity_labels+=("Отмена")
-      echo
-      echo "Выберите файл приватного ключа:"
-      vertical_menu "current" 2 12 48 "${identity_labels[@]}"
+      printf '\n%s\n' "${MSG[archive.pick_key]}"
+      vertical_menu current 2 12 48 "${identity_labels[@]}" "${MSG[common.cancel]}"
       identity_choice=$?
       if ((identity_choice == 255 || identity_choice >= ${#identity_files[@]})); then
         return 1
@@ -1570,122 +1554,28 @@ select_age_identity() {
       AGE_SELECTED_IDENTITY="${identity_files[$identity_choice]}"
       AGE_SELECTED_IDENTITY_TYPE="${identity_types[$identity_choice]}"
       ;;
-    1)
-      armor_file="${temp_dir}/pasted-identity.age"
-      echo "Вставьте защищённый текстовый блок приватного ключа, начиная со строки BEGIN."
-      echo "Вставляемый блок не скрывается и будет виден на экране."
-      echo "Ввод завершится после строки END и перевода строки за ней."
-      echo "Для отмены нажмите Enter на пустой строке."
-      echo
-      : > "$armor_file"
-      while IFS= read -r line; do
-        if [[ "$typographic_dash" -eq 1 ]]; then
-          backup_crypto_line_is_key_end "$line" age && break
-          [[ -z "$line" ]] && break
-          continue
+    1|2)
+      if ((choice == 1)); then
+        identity_type=age
+        identity_path="$temp_dir/pasted-identity.age"
+      else
+        if ! command -v ssh-keygen >/dev/null 2>&1; then
+          printf -- "${MSG[common.command_missing]}\n" ssh-keygen >&2
+          return 2
         fi
-        if backup_crypto_has_typographic_dash "$line"; then
-          typographic_dash=1
-          backup_crypto_line_is_key_end "$line" age && break
-          continue
-        fi
-        if [[ -z "$line" ]]; then
-          [[ ! -s "$armor_file" ]] && input_cancelled=1
-          break
-        fi
-        if [[ ! -s "$armor_file" && "$line" != "-----BEGIN AGE ENCRYPTED FILE-----" ]]; then
-          invalid_identity_format=1
-          break
-        fi
-        printf '%s\n' "$line" >> "$armor_file"
-        if [[ "$line" == "-----END AGE ENCRYPTED FILE-----" ]]; then
-          armor_complete=1
-          break
-        fi
-      done
-      if [[ "$typographic_dash" -eq 1 ]]; then
-        backup_crypto_warn_typographic_dash
+        identity_type=ssh
+        identity_path="$temp_dir/pasted-ssh-identity"
+      fi
+      backup_crypto_read_key "$identity_type" "$identity_path" || return $?
+      if [[ "$identity_type" == ssh ]] && ! ssh_identity_file_valid "$identity_path"; then
+        printf '%s\n' "${MSG[archive.ssh_unsupported]}" >&2
         return 2
       fi
-      if [[ "$input_cancelled" -eq 1 ]]; then
-        return 1
-      fi
-      if [[ "$invalid_identity_format" -eq 1 ]]; then
-        echo -e "Вставленный текст ${RED}не является${WHITE} защищённым приватным ключом age."
-        return 2
-      fi
-      if [[ "$armor_complete" -ne 1 ]] || ! grep -Fqx -- "-----BEGIN AGE ENCRYPTED FILE-----" "$armor_file"; then
-        echo -e "Защищённый текстовый блок приватного ключа введён ${RED}не полностью${WHITE}."
-        return 2
-      fi
-      AGE_SELECTED_IDENTITY="$armor_file"
-      AGE_SELECTED_IDENTITY_TYPE="age"
+      AGE_SELECTED_IDENTITY="$identity_path"
+      AGE_SELECTED_IDENTITY_TYPE="$identity_type"
       ;;
-    2)
-      armor_file="${temp_dir}/pasted-ssh-identity"
-      echo "Вставьте приватный SSH-ключ целиком, начиная со строки BEGIN."
-      echo "Вставляемый блок не скрывается и будет виден на экране."
-      echo "Ввод завершится после строки END и перевода строки за ней."
-      echo "Для отмены нажмите Enter на пустой строке."
-      echo
-      : > "$armor_file"
-      while IFS= read -r line; do
-        if [[ "$typographic_dash" -eq 1 ]]; then
-          backup_crypto_line_is_key_end "$line" ssh && break
-          [[ -z "$line" ]] && break
-          continue
-        fi
-        if backup_crypto_has_typographic_dash "$line"; then
-          typographic_dash=1
-          backup_crypto_line_is_key_end "$line" ssh && break
-          continue
-        fi
-        if [[ -z "$line" ]]; then
-          [[ ! -s "$armor_file" ]] && input_cancelled=1
-          break
-        fi
-        if [[ -z "$expected_end" ]]; then
-          case "$line" in
-            "-----BEGIN OPENSSH PRIVATE KEY-----") expected_end="-----END OPENSSH PRIVATE KEY-----" ;;
-            "-----BEGIN RSA PRIVATE KEY-----") expected_end="-----END RSA PRIVATE KEY-----" ;;
-            "-----BEGIN PRIVATE KEY-----") expected_end="-----END PRIVATE KEY-----" ;;
-            "-----BEGIN ENCRYPTED PRIVATE KEY-----") expected_end="-----END ENCRYPTED PRIVATE KEY-----" ;;
-            *) invalid_identity_format=1; break ;;
-          esac
-        fi
-        printf '%s\n' "$line" >> "$armor_file"
-        if [[ "$line" == "$expected_end" ]]; then
-          armor_complete=1
-          break
-        fi
-      done
-      if [[ "$typographic_dash" -eq 1 ]]; then
-        backup_crypto_warn_typographic_dash
-        return 2
-      fi
-      if [[ "$input_cancelled" -eq 1 ]]; then
-        return 1
-      fi
-      if [[ "$invalid_identity_format" -eq 1 ]]; then
-        echo -e "Вставленный текст ${RED}не является${WHITE} приватным SSH-ключом."
-        return 2
-      fi
-      if [[ "$armor_complete" -ne 1 ]]; then
-        echo -e "Приватный SSH-ключ вставлен ${RED}не полностью${WHITE}."
-        return 2
-      fi
-      if [[ "$(age_identity_file_type "$armor_file")" != "ssh" ]]; then
-        echo -e "Вставленный блок ${RED}не является поддерживаемым приватным SSH-ключом${WHITE}."
-        return 2
-      fi
-      AGE_SELECTED_IDENTITY="$armor_file"
-      AGE_SELECTED_IDENTITY_TYPE="ssh"
-      ;;
-    *)
-      return 1
-      ;;
+    *) return 1 ;;
   esac
-  return 0
 }
 
 unlock_age_identity() {
@@ -1739,8 +1629,7 @@ prepare_ssh_identity() {
   fi
 
   echo
-  echo "Приватный SSH-ключ защищён паролем."
-  echo "Введите его пароль. Вводимые символы не отображаются на экране."
+  printf '%s\n' "${MSG[archive.ssh_protected]}" "${MSG[archive.password_prompt]}" "${MSG[common.passphrase_hidden]}"
   if ! LC_ALL=C ssh-keygen -p -q -N '' -f "$prepared_identity_file" >/dev/null 2> "$error_file"; then
     rm -f -- "$prepared_identity_file" "$error_file"
     AGE_DECRYPT_ERROR="ssh_identity_unlock_failed"
@@ -1760,51 +1649,76 @@ prepare_ssh_identity() {
   return 0
 }
 
-decrypt_age_file() {
-  local encrypted_file="$1"
-  local identity_file="$2"
-  local output_file="$3"
-  local partial_file="${output_file}.partial"
-  local error_file="${output_file}.age-error"
+prepare_archive_identity() {
+  local key_dir="$1" output_file="$2" status=0
 
-  AGE_DECRYPT_ERROR=""
-  rm -f -- "$partial_file" "$error_file"
-  if ! age -d -i "$identity_file" -o "$partial_file" "$encrypted_file" 2> "$error_file"; then
-    if grep -Fqi -- "incorrect passphrase" "$error_file"; then
-      AGE_DECRYPT_ERROR="incorrect_passphrase"
-    else
-      AGE_DECRYPT_ERROR="decrypt_failed"
+  select_age_identity "$key_dir" || status=$?
+  if ((status != 0)); then
+    if ((status == 1)); then
+      printf '%s\n' "${MSG[archive.decrypt_cancelled]}"
     fi
-    rm -f -- "$partial_file" "$error_file"
     return 1
   fi
-  rm -f -- "$error_file"
-  mv -f -- "$partial_file" "$output_file"
-}
-
-decrypt_age_archive() (
-  local encrypted_file="$1"
-  local requested_action="${2:-}"
-  local filename parent_dir plain_filename temp_dir plain_file
-  local key_temp_dir=""
-  local companion_encrypted="" companion_filename="" companion_plain=""
-  local choice identity_file protected_identity_file unlocked_identity_file selected_identity_type identity_select_status
-  local identity_was_pasted=0
-
-  if ! backup_crypto_available; then
-    echo -e "Команда ${RED}age не установлена${WHITE}. Расшифрование недоступно."
-    return 1
-  fi
-  filename="$(basename "$encrypted_file")"
-  parent_dir="$(dirname "$encrypted_file")"
-  plain_filename="${filename%.age}"
-  case "$plain_filename" in
-    *.tar.gz|*.sql.gz|*.gz) ;;
+  case "$AGE_SELECTED_IDENTITY_TYPE" in
+    age)
+      printf '\n%s\n' "${MSG[archive.password_prompt]}" "${MSG[common.passphrase_hidden]}"
+      if ! unlock_age_identity "$AGE_SELECTED_IDENTITY" "$output_file"; then
+        if [[ "$AGE_DECRYPT_ERROR" == incorrect_passphrase ]]; then
+          printf '%s\n' "${MSG[archive.bad_password]}" >&2
+        else
+          printf '%s\n' "${MSG[archive.unlock_failed]}" >&2
+        fi
+        return 1
+      fi
+      ;;
+    ssh)
+      if ! prepare_ssh_identity "$AGE_SELECTED_IDENTITY" "$output_file"; then
+        case "$AGE_DECRYPT_ERROR" in
+          ssh_keygen_missing) printf -- "${MSG[common.command_missing]}\n" ssh-keygen >&2 ;;
+          ssh_identity_invalid) printf '%s\n' "${MSG[archive.ssh_unsupported]}" >&2 ;;
+          *) printf '%s\n' "${MSG[archive.ssh_prepare_failed]}" >&2 ;;
+        esac
+        return 1
+      fi
+      ;;
     *)
-      echo -e "Файл ${RED}${filename}${WHITE} имеет неподдерживаемое имя зашифрованного архива."
+      printf '%s\n' "${MSG[archive.key_type_failed]}" >&2
       return 1
       ;;
   esac
+}
+
+# Оба файла расшифровываем в закрытой папке. Права задаём до переноса на место.
+decrypt_age_file() {
+  local encrypted_file="$1" identity_file="$2" output_file="$3" error_message="$4"
+
+  printf -- "${MSG[archive.decrypting]}\n" "$GREEN${encrypted_file##*/}$WHITE"
+  if ! age -d -i "$identity_file" -o "$output_file" "$encrypted_file" 2>/dev/null; then
+    printf -- "$error_message\n" "$RED${encrypted_file##*/}$WHITE" >&2
+    return 1
+  fi
+  if ! chmod 600 "$output_file"; then
+    printf -- "${MSG[common.mode_failed]}\n" 600 "$RED${output_file##*/}$WHITE" >&2
+    return 1
+  fi
+}
+
+decrypt_age_archive() (
+  local encrypted_file="$1" requested_action="${2:-}"
+  local filename="${1##*/}" parent_dir plain_filename plain_file temp_dir="" key_temp_dir=""
+  local companion_encrypted="" companion_filename="" companion_plain=""
+  local choice identity_file
+
+  if ! backup_crypto_available; then
+    printf -- "${MSG[common.command_missing]}\n" age >&2
+    return 1
+  fi
+  parent_dir="$(dirname -- "$encrypted_file")" || return 1
+  plain_filename="${filename%.age}"
+  if [[ "$plain_filename" != *.gz ]]; then
+    printf -- "${MSG[archive.unsupported_name]}\n" "$RED$filename$WHITE" >&2
+    return 1
+  fi
 
   if [[ "$filename" == *.tar.gz.age ]]; then
     companion_encrypted="${encrypted_file%.tar.gz.age}.sql.gz.age"
@@ -1815,103 +1729,38 @@ decrypt_age_archive() (
     companion_encrypted=""
   fi
 
-  temp_dir="$(mktemp -d "${parent_dir}/.rish-decrypt.XXXXXX" 2>/dev/null)" || temp_dir="$(mktemp -d)" || return 1
-  chmod 700 "$temp_dir"
+  clear
+  printf -- "${MSG[archive.encrypted_file]}\n" "$GREEN$filename$WHITE"
+  if [[ -n "$companion_encrypted" ]]; then
+    printf -- "${MSG[archive.companion]}\n" "$GREEN${companion_encrypted##*/}$WHITE"
+  fi
+  echo
+  if [[ "$requested_action" == restore_cron ]]; then
+    choice=0
+  else
+    vertical_menu current 2 0 54 "${MSG[archive.open]}" "${MSG[archive.decrypt]}" "${MSG[common.exit]}"
+    choice=$?
+    if ((choice == 255 || choice == 2)); then
+      return 0
+    fi
+  fi
+
   umask 077
-  trap 'rm -rf -- "$temp_dir"; [[ -z "$key_temp_dir" ]] || rm -rf -- "$key_temp_dir"' EXIT
+  trap '[[ -z "$temp_dir" ]] || rm -rf -- "$temp_dir"; [[ -z "$key_temp_dir" ]] || rm -rf -- "$key_temp_dir"' EXIT
   trap 'exit 130' INT
   trap 'exit 129' HUP
   trap 'exit 143' TERM
-  plain_file="${temp_dir}/${plain_filename}"
-
-  clear
-  echo -e "Зашифрованный архив: ${GREEN}${filename}${WHITE}"
-  if [[ -n "$companion_encrypted" ]]; then
-    echo -e "Найден соседний архив: ${GREEN}$(basename "$companion_encrypted")${WHITE}"
-  fi
-  echo
-  if [[ "$requested_action" == "restore_cron" ]]; then
-    choice=0
-  else
-    vertical_menu "current" 2 0 54 \
-      "Открыть и восстановить содержимое" \
-      "Расшифровать в обычный архив" \
-      "Выйти"
-    choice=$?
-  fi
-  if [[ "$choice" -eq 255 || "$choice" -eq 2 ]]; then
-    return 0
-  fi
-
   key_temp_dir="$(mktemp -d /run/rish-age-key.XXXXXX 2>/dev/null)" || {
-    echo -e "Не удалось подготовить защищённый временный каталог в ${RED}/run${WHITE}."
+    printf -- "${MSG[archive.key_dir_failed]}\n" "${RED}/run$WHITE" >&2
     return 1
   }
-  if ! chmod 700 "$key_temp_dir"; then
-    echo -e "Не удалось установить права на временный каталог в ${RED}/run${WHITE}."
-    return 1
-  fi
-
-  select_age_identity "$key_temp_dir"
-  identity_select_status=$?
-  if [[ "$identity_select_status" -ne 0 ]]; then
-    if [[ "$identity_select_status" -eq 1 ]]; then
-      echo -e "Расшифрование ${YELLOW}отменено${WHITE}."
-    else
-      echo -e "Расшифрование ${YELLOW}не выполнено${WHITE}."
-    fi
-    return 1
-  fi
-  protected_identity_file="$AGE_SELECTED_IDENTITY"
-  selected_identity_type="$AGE_SELECTED_IDENTITY_TYPE"
-  unlocked_identity_file="${key_temp_dir}/unlocked-private-key.txt"
-  if [[ "$protected_identity_file" == "${key_temp_dir}/pasted-"* ]]; then
-    identity_was_pasted=1
-  fi
-
-  if [[ "$identity_was_pasted" -eq 1 ]]; then
-    clear
-    echo -e "Зашифрованный архив: ${GREEN}${filename}${WHITE}"
-    if [[ -n "$companion_encrypted" ]]; then
-      echo -e "Найден соседний архив: ${GREEN}$(basename "$companion_encrypted")${WHITE}"
-    fi
-    echo
-  fi
-
-  if [[ "$selected_identity_type" == "age" ]]; then
-    echo
-    echo "Введите пароль приватного ключа."
-    echo "Вводимые символы не отображаются на экране."
-    if ! unlock_age_identity "$protected_identity_file" "$unlocked_identity_file"; then
-      if [[ "$AGE_DECRYPT_ERROR" == "incorrect_passphrase" ]]; then
-        echo -e "Введён ${RED}неверный пароль${WHITE} приватного ключа."
-      else
-        echo -e "Не удалось ${RED}открыть приватный ключ${WHITE}. Проверьте файл ключа и его целостность."
-      fi
-      return 1
-    fi
-  elif [[ "$selected_identity_type" == "ssh" ]]; then
-    if ! prepare_ssh_identity "$protected_identity_file" "$unlocked_identity_file"; then
-      if [[ "$AGE_DECRYPT_ERROR" == "ssh_keygen_missing" ]]; then
-        echo -e "Команда ${RED}ssh-keygen не установлена${WHITE}. Подготовка SSH-ключа недоступна."
-      elif [[ "$AGE_DECRYPT_ERROR" == "ssh_identity_invalid" ]]; then
-        echo -e "Выбранный файл ${RED}не является поддерживаемым приватным SSH-ключом${WHITE}."
-      else
-        echo -e "Не удалось ${RED}подготовить приватный SSH-ключ${WHITE}. Проверьте ключ и его пароль."
-      fi
-      return 1
-    fi
-  else
-    echo -e "Не удалось ${RED}определить тип приватного ключа${WHITE}."
-    return 1
-  fi
-  identity_file="$unlocked_identity_file"
-
+  identity_file="$key_temp_dir/unlocked-private-key.txt"
+  prepare_archive_identity "$key_temp_dir" "$identity_file" || return 1
   echo
 
-  if [[ "$choice" -eq 0 ]]; then
-    echo -e "Открываем ${GREEN}${filename}${WHITE} без создания промежуточного расшифрованного архива..."
-    if [[ "$requested_action" == "restore_cron" ]]; then
+  if ((choice == 0)); then
+    printf -- "${MSG[archive.opening]}\n" "$GREEN$filename$WHITE"
+    if [[ "$requested_action" == restore_cron ]]; then
       restore_cron "$encrypted_file" "$identity_file"
     else
       extract "$encrypted_file" "$parent_dir" "$identity_file" "$companion_encrypted"
@@ -1919,59 +1768,55 @@ decrypt_age_archive() (
     return $?
   fi
 
-  echo -e "Расшифровываем ${GREEN}${filename}${WHITE}..."
-  if ! decrypt_age_file "$encrypted_file" "$identity_file" "$plain_file"; then
-    if [[ "$AGE_DECRYPT_ERROR" == "incorrect_passphrase" ]]; then
-      echo -e "Введён ${RED}неверный пароль${WHITE} приватного ключа."
-    else
-      report_age_archive_open_error "$encrypted_file"
-    fi
+  plain_file="$parent_dir/$plain_filename"
+  if [[ -d "$plain_file" ]]; then
+    printf -- "${MSG[common.write_failed]}\n" "$RED$plain_file$WHITE" >&2
     return 1
   fi
-
   if [[ -n "$companion_encrypted" ]]; then
-    companion_filename="$(basename "${companion_encrypted%.age}")"
-    companion_plain="${temp_dir}/${companion_filename}"
-    echo -e "Расшифровываем ${GREEN}$(basename "$companion_encrypted")${WHITE}..."
-    if ! decrypt_age_file "$companion_encrypted" "$identity_file" "$companion_plain"; then
-      echo -e "Не удалось ${RED}расшифровать соседний архив${WHITE}. Открытые временные данные удалены."
+    companion_filename="${companion_encrypted##*/}"
+    companion_filename="${companion_filename%.age}"
+    companion_plain="$parent_dir/$companion_filename"
+    if [[ -d "$companion_plain" ]]; then
+      printf -- "${MSG[common.write_failed]}\n" "$RED$companion_plain$WHITE" >&2
+      return 1
+    fi
+  fi
+  if [[ -e "$plain_file" || -L "$plain_file" ]]; then
+    printf -- "${MSG[common.file_exists]}\n" "$YELLOW$plain_file$WHITE"
+    vertical_menu current 2 0 42 "${MSG[common.cancel]}" "${MSG[common.overwrite]}"
+    if [[ "$?" -ne 1 ]]; then
+      printf '%s\n' "${MSG[archive.decrypt_cancelled]}"
       return 1
     fi
   fi
 
-  if [[ -e "${parent_dir}/${plain_filename}" ]]; then
-    echo -e "Файл ${YELLOW}${parent_dir}/${plain_filename}${WHITE} уже существует."
-    vertical_menu "current" 2 0 42 "Отмена" "Перезаписать"
-    [[ "$?" -eq 1 ]] || return 1
+  temp_dir="$(mktemp -d -- "$parent_dir/.rish-decrypt.XXXXXX")" || {
+    printf '%s\n' "${MSG[common.temp_dir_failed]}" >&2
+    return 1
+  }
+  decrypt_age_file "$encrypted_file" "$identity_file" "$temp_dir/$plain_filename" "${MSG[archive.open_failed]}" || return 1
+  if [[ -n "$companion_encrypted" ]]; then
+    decrypt_age_file "$companion_encrypted" "$identity_file" "$temp_dir/$companion_filename" "${MSG[archive.companion_failed]}" || return 1
   fi
-  if ! mv -f -- "$plain_file" "${parent_dir}/${plain_filename}"; then
-    echo -e "Не удалось сохранить открытый архив: ${RED}${parent_dir}/${plain_filename}${WHITE}"
+
+  if ! mv -fT -- "$temp_dir/$plain_filename" "$plain_file"; then
+    printf -- "${MSG[common.write_failed]}\n" "$RED$plain_file$WHITE" >&2
     return 1
   fi
-  if ! chmod 600 "${parent_dir}/${plain_filename}"; then
-    echo -e "Открытый архив создан, но не удалось установить права 600: ${RED}${parent_dir}/${plain_filename}${WHITE}"
-    return 1
-  fi
-  echo -e "Создан открытый архив: ${GREEN}${parent_dir}/${plain_filename}${WHITE}"
+  printf -- "${MSG[archive.decrypted]}\n" "$GREEN$plain_file$WHITE"
   if [[ -n "$companion_plain" ]]; then
-    if [[ -e "${parent_dir}/${companion_filename}" ]]; then
-      echo -e "Соседний файл ${YELLOW}${parent_dir}/${companion_filename}${WHITE} уже существует и оставлен без изменений."
+    if [[ -e "$companion_plain" || -L "$companion_plain" ]]; then
+      printf -- "${MSG[archive.companion_kept]}\n" "$YELLOW$companion_plain$WHITE"
+    elif ! mv -fT -- "$temp_dir/$companion_filename" "$companion_plain"; then
+      printf -- "${MSG[archive.companion_save_failed]}\n" "$RED$companion_plain$WHITE" >&2
+      return 1
     else
-      if ! mv -- "$companion_plain" "${parent_dir}/${companion_filename}"; then
-        echo -e "Основной архив сохранён, но не удалось сохранить соседний архив: ${RED}${parent_dir}/${companion_filename}${WHITE}"
-        return 1
-      fi
-      if ! chmod 600 "${parent_dir}/${companion_filename}"; then
-        echo -e "Соседний архив создан, но не удалось установить права 600: ${RED}${parent_dir}/${companion_filename}${WHITE}"
-        return 1
-      fi
-      echo -e "Создан соседний открытый архив: ${GREEN}${parent_dir}/${companion_filename}${WHITE}"
+      printf -- "${MSG[archive.companion_saved]}\n" "$GREEN$companion_plain$WHITE"
     fi
   fi
-  echo
-  echo -e "Не оставляйте ${YELLOW}расшифрованные архивы${WHITE} на сервере дольше необходимого."
+  printf '\n%s\n' "${MSG[archive.remove_plain]}"
 )
-
 
 function extract() {
   local file="$1"
@@ -2109,7 +1954,7 @@ function extract() {
 restore_remote_site() (
   local remote_name="$1" source_user="$2" date_dir="$3" source_site="$4" snapshot_ts="$5"
   local archive_kind="$6" encrypted="$7" has_sql="$8" target_hint="${9:-}"
-  local work_root restore_workdir="" restore_keydir="" identity="" identity_type command_name
+  local work_root restore_workdir="" restore_keydir="" identity="" command_name
   local -A remote_restore_source=()
   umask 077
   trap '[[ -z "$restore_workdir" ]] || rm -rf -- "$restore_workdir"; [[ -z "$restore_keydir" ]] || rm -rf -- "$restore_keydir"' EXIT
@@ -2136,16 +1981,13 @@ restore_remote_site() (
   rish_restore_prepare_snapshot "$remote_name" "$source_user" "$date_dir" "$source_site" \
     "$snapshot_ts" "$archive_kind" "$encrypted" "$has_sql" "$restore_workdir" || return 1
   if [[ "$encrypted" == 1 ]]; then
-    backup_crypto_available || { echo "Для расшифрования требуется age."; return 1; }
-    restore_keydir="$(mktemp -d /run/rish-age-key.XXXXXX)" || return 1
-    select_age_identity "$restore_keydir" || return 1
-    identity_type="$AGE_SELECTED_IDENTITY_TYPE"
-    identity="${restore_keydir}/unlocked-private-key.txt"
-    case "$identity_type" in
-      age) unlock_age_identity "$AGE_SELECTED_IDENTITY" "$identity" || return 1 ;;
-      ssh) prepare_ssh_identity "$AGE_SELECTED_IDENTITY" "$identity" || return 1 ;;
-      *) return 1 ;;
-    esac
+    backup_crypto_available || { printf -- "${MSG[common.command_missing]}\n" age >&2; return 1; }
+    restore_keydir="$(mktemp -d /run/rish-age-key.XXXXXX)" || {
+      printf -- "${MSG[archive.key_dir_failed]}\n" "${RED}/run$WHITE" >&2
+      return 1
+    }
+    identity="$restore_keydir/unlocked-private-key.txt"
+    prepare_archive_identity "$restore_keydir" "$identity" || return 1
   fi
   remote_restore_source=(['kind']=remote ['tar']="$RISH_RESTORE_LOGICAL_NAME" ['identity']="$identity"
     ['tar_manifest']="$RISH_RESTORE_TAR_MANIFEST" ['sql_manifest']="$RISH_RESTORE_SQL_MANIFEST"
