@@ -225,6 +225,7 @@ provider_find_zone() {
 
 cloudns_records_json() {
   local zone_name="$1"
+  local limit="${DNS_PROVIDER_LIST_LIMIT:-1000}"
   local page
   local page_json
   local page_records
@@ -233,7 +234,7 @@ cloudns_records_json() {
   local status
 
   pages_tmp="$(mktemp)" || return 1
-  for ((page = 1; page <= 11; page++)); do
+  for ((page = 1; page <= limit / 100 + 1; page++)); do
     page_json="$(cloudns_api "dns/records" "domain-name=${zone_name}" "rows-per-page=100" "page=${page}")" || {
       rm -f "$pages_tmp"
       return 1
@@ -253,9 +254,9 @@ cloudns_records_json() {
       return 1
     }
     total_records=$((total_records + page_records))
-    if ((total_records > 1000)); then
+    if ((total_records > limit)); then
       rm -f "$pages_tmp"
-      printf -- "${MSG[dns_cloudns.records_limit]}\n" "${YELLOW}1000${WHITE}" >&2
+      printf -- "${MSG[dns_cloudns.records_limit]}\n" "$YELLOW$limit$WHITE" >&2
       return 1
     fi
     if ! printf '%s\n' "$page_json" >> "$pages_tmp"; then
@@ -268,12 +269,17 @@ cloudns_records_json() {
     fi
   done
 
-  jq -c -s '
+  # При пересечении страниц объединение по ключам теряет записи.
+  status=0
+  jq -ces --argjson count "$total_records" '
     reduce .[] as $page ({};
       if ($page | type) == "object" then . + $page else . end
     )
-  ' "$pages_tmp"
-  status=$?
+    | select(([.[] | objects] | length) == $count)
+  ' "$pages_tmp" || {
+    printf -- "${MSG[dns.records_invalid]}\n" ClouDNS >&2
+    status=1
+  }
   rm -f "$pages_tmp"
   return "$status"
 }
@@ -314,7 +320,6 @@ cloudns_record_rows() {
           record: (.value | .type = (.type | ascii_upcase) | user_record)
         }
       | select(.type != "")
-      | select(.type != "SOA")
     ]
   ' <<< "$records_json"
 }
@@ -322,9 +327,17 @@ cloudns_record_rows() {
 provider_list_records() {
   local rows
   rows="$(cloudns_record_rows)" || return 1
+  # Лимит загрузки учитывает и SOA. При повторении ID нельзя однозначно выбрать запись.
+  # shellcheck disable=SC2034
+  DNS_PROVIDER_TOTAL="$(jq -er '
+    select(length == (map(.id | tostring) | unique | length)) | length
+  ' <<< "$rows")" || {
+    printf -- "${MSG[dns.records_invalid]}\n" ClouDNS >&2
+    return 1
+  }
   # У ClouDNS TTL может отличаться у записей с одинаковыми именем и типом.
   jq -r '
-    group_by(.name, .type, .ttl)
+    map(select(.type != "SOA")) | group_by(.name, .type, .ttl)
     | .[]
     | "\(.[0].type)\t\(.[0].ttl)\t\(.[0].name)\t\([.[].record] | tojson)\t\([.[].id] | tojson)"
   ' <<< "$rows"
@@ -374,8 +387,15 @@ cloudns_write_record() {
       ;;
     CAA)
       read -r caa_flag caa_type caa_value <<< "$record"
-      caa_value="${caa_value#\"}"
-      caa_value="${caa_value%\"}"
+      # cloudns_record_rows экранирует значение CAA через tojson.
+      if [[ "$caa_value" == '"'* ]]; then
+        if ! record="$(jq -ers 'select(length == 1) | .[0] | strings' <<< "$caa_value" 2>/dev/null)" &&
+          ! normalize_public_dns_txt_value "$caa_value" record; then
+          printf -- "${MSG[dns.values_invalid]}\n" "$YELLOW$type $name$WHITE" >&2
+          return 1
+        fi
+        caa_value="$record"
+      fi
       record="$caa_value"
       ;;
   esac
@@ -436,29 +456,31 @@ provider_delete_rrset() {
   local zone_id="$1"
   local name="$2"
   local type="$3"
-  local record_refs="${4:-[]}"
-  local record_id
-  local found=0
+  local record_ids record_id
 
-  if jq -e 'type == "array" and length > 0' <<< "$record_refs" >/dev/null 2>&1; then
-    while IFS= read -r record_id; do
-      [[ -n "$record_id" ]] || continue
-      found=1
-      cloudns_api "dns/delete-record" "domain-name=${DNS_ZONE_NAME:-${DNS_DOMAIN%.}}" "record-id=${record_id}" >/dev/null || return 1
-    done < <(jq -r '.[]' <<< "$record_refs")
+  case "${type^^}" in NS | SOA) return 1 ;; esac
+  if (($# >= 4)); then
+    # При ошибке в списке ID не удаляем все записи с тем же именем и типом.
+    record_ids="$(jq -er '
+      select(type == "array" and all(.[];
+        type == "number" or (type == "string" and length > 0 and (test("[[:cntrl:]]") | not))))
+      | .[]
+    ' <<< "$4" 2>/dev/null)" || {
+      printf -- "${MSG[dns.ids_invalid]}\n" "$YELLOW$type $name$WHITE" >&2
+      return 1
+    }
   else
-    while IFS= read -r record_id; do
-      [[ -n "$record_id" ]] || continue
-      found=1
-      cloudns_api "dns/delete-record" "domain-name=${DNS_ZONE_NAME:-${DNS_DOMAIN%.}}" "record-id=${record_id}" >/dev/null || return 1
-    done < <(cloudns_find_record_ids "$name" "$type")
+    record_ids="$(cloudns_find_record_ids "$name" "$type")" || return 1
   fi
 
-  if ((found == 0)); then
+  if [[ -z "$record_ids" ]]; then
     DNS_PROVIDER_ERROR="record_not_found"
     printf -- "${MSG[dns.record_not_found]}\n" "${YELLOW}$type $name${WHITE}" >&2
     return 1
   fi
+  while IFS= read -r record_id; do
+    cloudns_api "dns/delete-record" "domain-name=${DNS_ZONE_NAME:-${DNS_DOMAIN%.}}" "record-id=${record_id}" >/dev/null || return 1
+  done <<< "$record_ids"
 }
 
 provider_update_rrset() {

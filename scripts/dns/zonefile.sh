@@ -1,549 +1,332 @@
 #!/usr/bin/env bash
 
-zonefile_strip_comment() {
-  local line="$1"
-  local out=""
-  local char
-  local in_quote=0
-  local escaped=0
-  local i
+# Диагностика идёт в stderr. stdout предназначен только для данных импорта.
+zonefile_message() {
+  local line_no="$1" format="$2" detail
+  shift 2
+  printf -v detail -- "$format" "$@"
+  printf -- "${MSG[dns_zone.parse_line]}\n" "$YELLOW$line_no$WHITE" "$detail" >&2
+}
+
+# Скобки объединяют строки, а кавычки и экранирование защищают разделители.
+# Сохраняем кавычки и обратные косые черты до разбора значения конкретного типа.
+zonefile_scan_line() {
+  local line="$1" line_no="$2" char token="" i quoted=0
+  local -n parts_ref="$3" depth_ref="$4"
 
   for ((i = 0; i < ${#line}; i++)); do
     char="${line:i:1}"
-    if ((escaped)); then
-      out+="$char"
-      escaped=0
-      continue
-    fi
     if [[ "$char" == "\\" ]]; then
-      out+="$char"
-      escaped=1
+      if ((i + 1 == ${#line})); then
+        zonefile_message "$line_no" "${MSG[dns_zone.parse_quote]}"
+        return 1
+      fi
+      token+="${line:i:2}"
+      i=$((i + 1))
       continue
     fi
     if [[ "$char" == '"' ]]; then
-      out+="$char"
-      if ((in_quote)); then
-        in_quote=0
-      else
-        in_quote=1
-      fi
-      continue
-    fi
-    if [[ "$char" == ";" && "$in_quote" -eq 0 ]]; then
-      break
-    fi
-    out+="$char"
-  done
-
-  printf '%s' "$out"
-}
-
-zonefile_tokenize() {
-  local line="$1"
-  local token=""
-  local char
-  local in_quote=0
-  local escaped=0
-  local -a tokens=()
-  local i
-
-  for ((i = 0; i < ${#line}; i++)); do
-    char="${line:i:1}"
-    if ((escaped)); then
+      quoted=$((1 - quoted))
       token+="$char"
-      escaped=0
       continue
     fi
-    if [[ "$char" == "\\" ]]; then
-      escaped=1
-      continue
-    fi
-    if [[ "$char" == '"' ]]; then
+    if ((quoted)); then
       token+="$char"
-      if ((in_quote)); then
-        in_quote=0
-      else
-        in_quote=1
-      fi
       continue
     fi
-    if [[ "$char" =~ [[:space:]] && "$in_quote" -eq 0 ]]; then
-      if [[ -n "$token" ]]; then
-        tokens+=("$token")
-        token=""
-      fi
-      continue
-    fi
-    token+="$char"
-  done
 
-  if [[ -n "$token" ]]; then
-    tokens+=("$token")
-  fi
-
-  printf '%s\n' "${tokens[@]}"
-}
-
-zonefile_validate_quoting() {
-  local line="$1"
-  local char
-  local in_quote=0
-  local escaped=0
-  local i
-
-  for ((i = 0; i < ${#line}; i++)); do
-    char="${line:i:1}"
-    if ((escaped)); then
-      escaped=0
-      continue
-    fi
-    if [[ "$char" == "\\" ]]; then
-      escaped=1
-      continue
-    fi
-    if [[ "$char" == '"' ]]; then
-      if ((in_quote)); then
-        in_quote=0
-      else
-        in_quote=1
-      fi
+    case "$char" in
+      ';') break ;;
+      '(') depth_ref=$((depth_ref + 1)) ;;
+      ')')
+        if ((depth_ref == 0)); then
+          zonefile_message "$line_no" "${MSG[dns_zone.parse_closing]}"
+          return 1
+        fi
+        depth_ref=$((depth_ref - 1))
+        ;;
+      [[:space:]]) ;;
+      *) token+="$char"; continue ;;
+    esac
+    if [[ -n "$token" ]]; then
+      parts_ref+=("$token")
+      token=""
     fi
   done
 
-  ((in_quote == 0 && escaped == 0))
-}
-
-zonefile_is_type() {
-  case "$1" in
-    A | AAAA | ALIAS | CAA | CERT | CNAME | DNAME | DS | HINFO | HTTPS | LOC | MX | NAPTR | NS | OPENPGPKEY | PTR | RP | SMIMEA | SOA | SPF | SRV | SSHFP | SVCB | TLSA | TXT | WR)
-      return 0
-      ;;
-  esac
-
-  return 1
-}
-
-zonefile_is_ttl() {
-  [[ "$1" =~ ^[0-9]+$ ]]
-}
-
-zonefile_rewrite_origin_name() {
-  local name="$1"
-  local source_origin="${ZONEFILE_REWRITE_SOURCE_ORIGIN:-}"
-  local target_origin="${ZONEFILE_REWRITE_TARGET_ORIGIN:-}"
-  local suffix
-
-  [[ -n "$source_origin" && -n "$target_origin" ]] || {
-    printf '%s' "$name"
-    return
-  }
-
-  source_origin="$(dns_fqdn "$source_origin")"
-  target_origin="$(dns_fqdn "$target_origin")"
-
-  if [[ "$name" == "$source_origin" ]]; then
-    printf '%s' "$target_origin"
-    return
+  if ((quoted)); then
+    zonefile_message "$line_no" "${MSG[dns_zone.parse_quote]}"
+    return 1
   fi
-
-  suffix=".$source_origin"
-  if [[ "$name" == *"$suffix" ]]; then
-    printf '%s.%s' "${name%"$suffix"}" "$target_origin"
-    return
-  fi
-
-  printf '%s' "$name"
+  if [[ -n "$token" ]]; then parts_ref+=("$token"); fi
+  return 0
 }
 
-zonefile_abs_origin() {
-  local origin="$1"
-  local current_origin="$2"
-
-  if [[ "$origin" == "@" ]]; then
-    printf '%s' "$current_origin"
-  elif [[ "$origin" == *"." ]]; then
-    dns_fqdn "$origin"
-  else
-    dns_fqdn "${origin}.${current_origin}"
-  fi
+zonefile_number() {
+  [[ "$1" =~ ^0*([0-9]{1,10})$ ]] && ((10#${BASH_REMATCH[1]} <= $2)) || return 1
+  printf -v "$3" '%d' "$((10#${BASH_REMATCH[1]}))"
 }
 
 zonefile_abs_name() {
-  local name="$1"
-  local origin="$2"
-  local absolute
+  local input="$1" origin="$2" absolute
+  local source_origin="${ZONEFILE_REWRITE_SOURCE_ORIGIN:-}"
+  local target_origin="${ZONEFILE_REWRITE_TARGET_ORIGIN:-}"
 
-  if [[ "$name" == "@" ]]; then
+  if [[ "$input" == "@" ]]; then
     absolute="$origin"
-  elif [[ "$name" == *"." ]]; then
-    absolute="$name"
+  elif [[ "$input" == *. ]]; then
+    absolute="$input"
   else
-    absolute="${name}.${origin}"
+    absolute="$input.${origin#.}"
+  fi
+  if [[ "$absolute" != . ]]; then
+    [[ "$absolute" != .* && "$absolute" != *..* && "$absolute" != *[[:space:][:cntrl:]@\"\\]* ]] || return 1
   fi
 
-  zonefile_rewrite_origin_name "$absolute"
-}
-
-zonefile_unquote_token() {
-  local token="$1"
-
-  if ((${#token} >= 2)) && [[ "$token" == '"'*'"' ]]; then
-    token="${token:1:${#token}-2}"
+  # При замене $ORIGIN меняем только саму исходную зону и её поддомены.
+  # Значение директивы оставляем исходным для следующих относительных имён.
+  if [[ "${4:-}" != origin && -n "$source_origin" && -n "$target_origin" ]]; then
+    source_origin="${source_origin%.}."
+    target_origin="${target_origin%.}."
+    if [[ "${absolute,,}" == "${source_origin,,}" ]]; then
+      absolute="$target_origin"
+    elif [[ "${absolute,,}" == *".${source_origin,,}" ]]; then
+      absolute="${absolute:0:${#absolute}-${#source_origin}}$target_origin"
+    fi
   fi
-  printf '%s' "$token"
-}
-
-zonefile_strip_grouping_parentheses() {
-  local result_var="$1"
-  local delta_var="$2"
-  local line="$3"
-  local output=""
-  local char
-  local in_quote=0
-  local escaped=0
-  local delta=0
-  local i
-
-  for ((i = 0; i < ${#line}; i++)); do
-    char="${line:i:1}"
-    if ((escaped)); then
-      output+="$char"
-      escaped=0
-      continue
-    fi
-    if [[ "$char" == "\\" ]]; then
-      output+="$char"
-      escaped=1
-      continue
-    fi
-    if [[ "$char" == '"' ]]; then
-      output+="$char"
-      if ((in_quote)); then
-        in_quote=0
-      else
-        in_quote=1
-      fi
-      continue
-    fi
-    if ((in_quote == 0)); then
-      if [[ "$char" == "(" ]]; then
-        delta=$((delta + 1))
-        continue
-      fi
-      if [[ "$char" == ")" ]]; then
-        delta=$((delta - 1))
-        continue
-      fi
-    fi
-    output+="$char"
-  done
-
-  printf -v "$result_var" '%s' "$output"
-  printf -v "$delta_var" '%s' "$delta"
-}
-
-zonefile_detect_origin() {
-  local zone_file="$1"
-  local default_origin="$2"
-  local raw_line
-  local line
-  local -a tokens=()
-  local origin
-
-  if [[ ! -f "$zone_file" ]]; then
-    echo -e "Файл зоны ${YELLOW}${zone_file}${WHITE} не найден." >&2
-    return 1
-  fi
-
-  origin="$(dns_fqdn "$default_origin")"
-
-  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
-    line="$(zonefile_strip_comment "$raw_line")"
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -n "$line" ]] || continue
-
-    mapfile -t tokens < <(zonefile_tokenize "$line")
-    ((${#tokens[@]} > 0)) || continue
-
-    if [[ "${tokens[0]}" == '$ORIGIN' && -n "${tokens[1]:-}" ]]; then
-      zonefile_abs_origin "${tokens[1]}" "$origin"
-      return 0
-    fi
-  done < "$zone_file"
-
-  dns_fqdn "$default_origin"
+  ((${#absolute} <= 254)) && [[ ! "$absolute" =~ [^.]{64} ]] || return 1
+  printf -v "$3" '%s' "$absolute"
 }
 
 zonefile_record_value() {
-  local type="$1"
-  local part
-  local value
-  shift
+  local type="$1" origin="$2"
+  local -n result_ref="$3"
+  local target priority weight port address octet
+  local -a octets=()
+  local IFS=' '
+  shift 3
 
+  (($# > 0)) || return 1
   case "$type" in
-    MX)
-      if (($# < 2)); then
-        return 1
-      fi
-      printf '%s %s' "$1" "$(zonefile_abs_name "$2" "$ZONEFILE_ORIGIN")"
+    TXT)
+      # Одинаковое декодирование фрагментов в файле и в ответах dig.
+      # Пишем в переменную напрямую, чтобы не потерять завершающий перевод строки.
+      normalize_public_dns_txt_value "$*" result_ref || return 1
       ;;
-    ALIAS | CNAME | DNAME | NS | PTR)
-      if (($# < 1)); then
-        return 1
-      fi
-      printf '%s' "$(zonefile_abs_name "$1" "$ZONEFILE_ORIGIN")"
+    A)
+      (($# == 1)) && [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+      IFS=. read -r -a octets <<< "$1"
+      for octet in "${octets[@]}"; do
+        ((10#$octet <= 255)) || return 1
+      done
+      result_ref="$1"
+      ;;
+    AAAA)
+      (($# == 1)) && [[ "$1" != *:::* && "$1" != :[^:]* && "$1" != *[^:]: ]] || return 1
+      address="$(normalize_ipv6_address "$1")" || return 1
+      [[ "$address" =~ ^([[:xdigit:]]{1,4}:){7}[[:xdigit:]]{1,4}$ ]] || return 1
+      result_ref="$1"
+      ;;
+    ALIAS | CNAME | DNAME | PTR)
+      (($# == 1)) && zonefile_abs_name "$1" "$origin" target || return 1
+      result_ref="$target"
+      ;;
+    MX | HTTPS | SVCB)
+      (($# >= 2)) && zonefile_number "$1" 65535 priority || return 1
+      [[ "$type" != MX || $# == 2 ]] || return 1
+      zonefile_abs_name "$2" "$origin" target || return 1
+      shift 2
+      result_ref="$priority $target"
+      if (($#)); then result_ref+=" $*"; fi
       ;;
     SRV)
-      if (($# < 4)); then
-        return 1
-      fi
-      printf '%s %s %s %s' "$1" "$2" "$3" "$(zonefile_abs_name "$4" "$ZONEFILE_ORIGIN")"
-      ;;
-    HTTPS | SVCB)
-      if (($# < 2)); then
-        return 1
-      fi
-      printf '%s %s' "$1" "$(zonefile_abs_name "$2" "$ZONEFILE_ORIGIN")"
-      shift 2
-      for part in "$@"; do
-        printf ' %s' "$part"
-      done
+      (($# == 4)) || return 1
+      zonefile_number "$1" 65535 priority && zonefile_number "$2" 65535 weight &&
+        zonefile_number "$3" 65535 port && zonefile_abs_name "$4" "$origin" target || return 1
+      result_ref="$priority $weight $port $target"
       ;;
     RP)
-      if (($# < 2)); then
-        return 1
-      fi
-      printf '%s %s' "$(zonefile_abs_name "$1" "$ZONEFILE_ORIGIN")" "$(zonefile_abs_name "$2" "$ZONEFILE_ORIGIN")"
+      (($# == 2)) && zonefile_abs_name "$1" "$origin" address &&
+        zonefile_abs_name "$2" "$origin" target || return 1
+      result_ref="$address $target"
       ;;
     NAPTR)
-      if (($# < 6)); then
-        return 1
+      (($# == 6)) && zonefile_abs_name "$6" "$origin" target || return 1
+      result_ref="$1 $2 $3 $4 $5 $target"
+      ;;
+    CAA | SSHFP)
+      (($# == 3)) && zonefile_number "$1" 255 priority || return 1
+      if [[ "$type" == SSHFP ]]; then
+        zonefile_number "$2" 255 weight && [[ "$3" =~ ^[[:xdigit:]]+$ ]] || return 1
+      else
+        normalize_public_dns_txt_value "$3" target || return 1
       fi
-      printf '%s %s %s %s %s %s' "$1" "$2" "$3" "$4" "$5" "$(zonefile_abs_name "$6" "$ZONEFILE_ORIGIN")"
+      result_ref="$*"
       ;;
-    TXT)
-      if (($# < 1)); then
-        return 1
-      fi
-      value=""
-      for part in "$@"; do
-        value+="$(zonefile_unquote_token "$part")"
-      done
-      printf '%s' "$value"
-      ;;
-    A | AAAA)
-      if (($# < 1)); then
-        return 1
-      fi
-      printf '%s' "$1"
-      ;;
-    CAA | CERT | DS | HINFO | LOC | OPENPGPKEY | SMIMEA | SPF | SSHFP | TLSA | WR)
-      if (($# < 1)); then
-        return 1
-      fi
-      printf '%s' "$*"
-      ;;
-    *)
-      return 1
-      ;;
+    *) result_ref="$*" ;;
   esac
+  return 0
 }
 
-zonefile_emit_grouped() {
-  local line
-
-  sort | awk -F '\t' '
-    function json_escape(value, out, i, c) {
-      out = ""
-      for (i = 1; i <= length(value); i++) {
-        c = substr(value, i, 1)
-        if (c == "\\") out = out "\\\\"
-        else if (c == "\"") out = out "\\\""
-        else out = out c
-      }
-      return out
-    }
-    function flush() {
-      if (key == "") return
-      printf "%s\t%s\t%s\t[", type, ttl, name
-      for (i = 1; i <= value_count; i++) {
-        if (i > 1) printf ","
-        printf "\"%s\"", json_escape(values[i])
-      }
-      printf "]\n"
-    }
-    {
-      current_key = $1 "\t" $2
-      if (key != "" && current_key != key) {
-        flush()
-        delete values
-        value_count = 0
-      }
-      key = current_key
-      name = $1
-      type = $2
-      ttl = $3
-      value_count++
-      values[value_count] = $4
-    }
-    END {
-      flush()
-    }
-  ' | while IFS= read -r line; do
-    printf '%s\n' "$line"
-  done
-}
-
-parse_zonefile() {
-  local zone_file="$1"
-  local default_origin="$2"
-  local origin
-  local ttl=3600
-  local last_name="@"
-  local raw_line
-  local line
-  local folded_line
-  local logical_line=""
-  local line_parenthesis_delta
-  local parenthesis_depth=0
-  local token
+zonefile_read() {
+  local zone_file="$1" origin mode="$3" raw_line token
+  local line_no=0 start=0 depth=0 indented=0 ttl=3600 record_ttl
+  local name="" last_name="" type value index class_seen ttl_seen next_origin
   local -a tokens=()
-  local name
-  local type
-  local value
-  local index
-  local record_ttl
-  local records_tmp
 
-  if [[ ! -f "$zone_file" ]]; then
-    echo -e "Файл зоны ${YELLOW}${zone_file}${WHITE} не найден." >&2
-    return 1
-  fi
-
-  records_tmp="$(mktemp)" || return 1
-
-  origin="$(dns_fqdn "$default_origin")"
-  ZONEFILE_ORIGIN="$origin"
-
+  origin="$(dns_fqdn "$2")"
   while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
-    line="$(zonefile_strip_comment "$raw_line")"
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -n "$line" ]] || continue
+    line_no=$((line_no + 1))
+    raw_line="${raw_line%$'\r'}"
+    if ((line_no == 1)); then raw_line="${raw_line#$'\xef\xbb\xbf'}"; fi
+    if ((depth == 0)); then
+      start="$line_no"
+      tokens=()
+      indented=0
+      if [[ "$raw_line" == [[:space:]]* ]]; then indented=1; fi
+    fi
+    zonefile_scan_line "$raw_line" "$line_no" tokens depth || return 1
+    ((depth == 0 && ${#tokens[@]} > 0)) || continue
 
-    zonefile_strip_grouping_parentheses folded_line line_parenthesis_delta "$line"
-    if [[ -n "$logical_line" ]]; then
-      logical_line+=" ${folded_line}"
-    else
-      logical_line="$folded_line"
-    fi
-    parenthesis_depth=$((parenthesis_depth + line_parenthesis_delta))
-    if ((parenthesis_depth < 0)); then
-      echo -e "Лишняя закрывающая скобка в строке: ${YELLOW}${raw_line}${WHITE}" >&2
-      rm -f "$records_tmp"
-      return 1
-    fi
-    if ((parenthesis_depth > 0)); then
+    token="${tokens[0]^^}"
+    if [[ "$token" == \$ORIGIN ]]; then
+      if ((${#tokens[@]} != 2)) || ! zonefile_abs_name "${tokens[1]}" "$origin" next_origin origin; then
+        zonefile_message "$start" "${MSG[dns_zone.parse_origin]}"
+        return 1
+      fi
+      origin="$next_origin"
+      if [[ "$mode" == detect ]]; then
+        printf '%s' "$origin"
+        return
+      fi
       continue
     fi
-    line="$logical_line"
-    logical_line=""
-
-    if ! zonefile_validate_quoting "$line"; then
-      echo -e "В записи DNS-зоны не закрыта кавычка или escape-последовательность: ${YELLOW}${line}${WHITE}" >&2
-      rm -f "$records_tmp"
-      return 1
-    fi
-
-    mapfile -t tokens < <(zonefile_tokenize "$line")
-    ((${#tokens[@]} > 0)) || continue
-
-    case "${tokens[0]}" in
-      '$ORIGIN')
-        if [[ -n "${tokens[1]:-}" ]]; then
-          origin="$(zonefile_abs_origin "${tokens[1]}" "$origin")"
-          ZONEFILE_ORIGIN="$origin"
+    [[ "$mode" != detect ]] || continue
+    case "$token" in
+      \$TTL)
+        if ((${#tokens[@]} != 2)) || ! zonefile_number "${tokens[1]}" 2147483647 ttl; then
+          zonefile_message "$start" "${MSG[dns_zone.parse_ttl]}"
+          return 1
         fi
         continue
         ;;
-      '$TTL')
-        if [[ -n "${tokens[1]:-}" && "${tokens[1]}" =~ ^[0-9]+$ ]]; then
-          ttl="${tokens[1]}"
-        fi
-        continue
-        ;;
-      '$INCLUDE' | '$GENERATE')
-        echo -e "Zone file содержит ${YELLOW}${tokens[0]}${WHITE}, это не поддерживается в MVP." >&2
-        rm -f "$records_tmp"
+      '$'*)
+        zonefile_message "$start" "${MSG[dns_zone.parse_directive]}" "$YELLOW$token$WHITE"
         return 1
         ;;
     esac
 
-    name=""
-    type=""
-    record_ttl="$ttl"
-    index=0
-
-    if zonefile_is_type "${tokens[0]}" || zonefile_is_ttl "${tokens[0]}" || [[ "${tokens[0]}" == "IN" ]]; then
+    # Только отступ обозначает пропущенное имя. Метки «123» и «A» допустимы.
+    if ((indented)) && { [[ "$token" == IN || "$token" == SOA || "$token" =~ ^[0-9]+$ ]] ||
+         dns_record_type_allowed "$token"; }; then
+      if [[ -z "$last_name" ]]; then
+        zonefile_abs_name "@" "$origin" last_name || return 1
+      fi
       name="$last_name"
+      index=0
     else
-      name="${tokens[0]}"
+      if ! zonefile_abs_name "${tokens[0]}" "$origin" name; then
+        zonefile_message "$start" "${MSG[dns_zone.parse_name]}" "$YELLOW${tokens[0]}$WHITE"
+        return 1
+      fi
       last_name="$name"
       index=1
     fi
-
+    type=""
+    record_ttl="$ttl"
+    class_seen=0
+    ttl_seen=0
     while ((index < ${#tokens[@]})); do
-      token="${tokens[$index]}"
-      if [[ "$token" == "IN" ]]; then
-        index=$((index + 1))
-        continue
-      fi
-      if zonefile_is_ttl "$token"; then
-        record_ttl="$token"
-        index=$((index + 1))
-        continue
-      fi
-      if zonefile_is_type "$token"; then
+      token="${tokens[index]^^}"
+      index=$((index + 1))
+      if [[ "$token" == IN ]] && ((!class_seen)); then
+        class_seen=1
+      elif [[ "$token" =~ ^[0-9]+$ ]]; then
+        if ((ttl_seen)) || ! zonefile_number "$token" 2147483647 record_ttl; then
+          zonefile_message "$start" "${MSG[dns_zone.parse_ttl]}"
+          return 1
+        fi
+        ttl_seen=1
+      else
         type="$token"
-        index=$((index + 1))
         break
       fi
-      break
     done
 
     if [[ -z "$type" ]]; then
-      echo -e "Не удалось определить тип записи в строке: ${YELLOW}${raw_line}${WHITE}" >&2
-      rm -f "$records_tmp"
+      zonefile_message "$start" "${MSG[dns_zone.parse_type]}"
       return 1
     fi
-
-    if [[ "$type" == "SOA" || "$type" == "NS" ]]; then
-      echo -e "${YELLOW}${type}${WHITE} пропущена: ${line}" >&2
+    if [[ "$type" == SOA || "$type" == NS ]]; then
+      zonefile_message "$start" "${MSG[dns_zone.parse_skip]}" "$YELLOW$type ${name%.}$WHITE"
       continue
     fi
-
     if ! dns_record_type_allowed "$type"; then
-      echo -e "Тип ${YELLOW}${type}${WHITE} не поддерживается." >&2
-      rm -f "$records_tmp"
+      zonefile_message "$start" "${MSG[dns_zone.parse_unsupported]}" "$YELLOW$type$WHITE"
       return 1
     fi
-
-    value="$(zonefile_record_value "$type" "${tokens[@]:$index}")" || {
-      echo -e "Некорректное значение ${YELLOW}${type}${WHITE} в строке: ${YELLOW}${raw_line}${WHITE}" >&2
-      rm -f "$records_tmp"
+    if ! zonefile_record_value "$type" "$origin" value "${tokens[@]:index}"; then
+      zonefile_message "$start" "${MSG[dns_zone.parse_value]}" "$YELLOW$type ${name%.}$WHITE"
       return 1
-    }
+    fi
+    printf '%s\0' "$name" "$type" "$record_ttl" "$value" || return 1
+  done < "$zone_file" || return 1
 
-    printf '%s\t%s\t%s\t%s\n' "$(zonefile_abs_name "$name" "$origin")" "$type" "$record_ttl" "$value" >> "$records_tmp"
-  done < "$zone_file"
-
-  if ((parenthesis_depth != 0)); then
-    echo -e "В файле зоны не закрыта группа в круглых скобках." >&2
-    rm -f "$records_tmp"
+  if ((depth)); then
+    zonefile_message "$start" "${MSG[dns_zone.parse_unclosed]}"
     return 1
   fi
-
-  zonefile_emit_grouped < "$records_tmp"
-  rm -f "$records_tmp"
+  if [[ "$mode" == detect ]]; then printf '%s' "$origin"; fi
+  return 0
 }
+
+zonefile_check_file() {
+  if [[ ! -f "$1" ]]; then
+    printf -- "${MSG[common.file_missing]}\n" "$YELLOW$1$WHITE" >&2
+    return 1
+  fi
+  if [[ ! -r "$1" ]]; then
+    printf -- "${MSG[dns_zone.parse_read]}\n" "$YELLOW$1$WHITE" >&2
+    return 1
+  fi
+  # При построчном чтении Bash без предупреждения удаляет байты NUL.
+  if IFS= read -r -d '' _ < "$1"; then
+    printf -- "${MSG[dns_zone.parse_encoding]}\n" "$YELLOW$1$WHITE" >&2
+    return 1
+  fi
+  return 0
+}
+
+zonefile_detect_origin() {
+  zonefile_check_file "$1" && zonefile_read "$1" "$2" detect
+}
+
+parse_zonefile() (
+  local records_tmp
+  zonefile_check_file "$1" || return 1
+  records_tmp="$(mktemp)" || {
+    printf '%s\n' "${MSG[dns_zone.parse_temp]}" >&2
+    return 1
+  }
+  trap 'rm -f -- "$records_tmp"' EXIT
+  trap 'exit 1' INT TERM HUP
+
+  # Нулевой разделитель сохраняет пробелы, табуляции и переводы строк TXT.
+  # До успешного разбора всего файла не передаём записей вызывающему коду.
+  zonefile_read "$1" "$2" parse >"$records_tmp" || return 1
+  # Десятичные escape-последовательности могут образовать невалидный UTF-8.
+  # Не даём jq молча заменить такие байты при формировании значений JSON.
+  if ! jq -Rsj . "$records_tmp" | cmp -s - "$records_tmp"; then
+    printf -- "${MSG[dns_zone.parse_encoding]}\n" "$YELLOW$1$WHITE" >&2
+    return 1
+  fi
+  jq -Rsr '
+    split("\u0000")
+    | [range(0; length - 1; 4) as $i | .[$i:$i+4]]
+    | group_by((.[0] | ascii_downcase), .[1], .[2])[]
+    | "\(.[0][1])\t\(.[0][2])\t\(.[0][0])\t\(map(.[3]) | tojson)"
+  ' "$records_tmp" || {
+    printf -- "${MSG[dns_zone.parse_group]}\n" "$YELLOW$1$WHITE" >&2
+    return 1
+  }
+)

@@ -10,6 +10,7 @@ RISH_HOME="${RISH_HOME:-${SCRIPT_DIR%/scripts/dns}}"
 DNS_RUNTIME_DIR="${DNS_RUNTIME_DIR:-$RISH_HOME/dns}"
 DNS_PROVIDER_ERROR=""
 DNS_RECORD_CACHE_LOADED=0
+DNS_PROVIDER_LIST_LIMIT=1000
 DNS_RECORD_MENU_LIMIT=247
 DNS_RECORD_MENU_TOTAL_ROWS=0
 DNS_RECORD_MENU_TRUNCATED=0
@@ -769,103 +770,148 @@ provider_prepare() {
   find_best_dns_zone "$DNS_DOMAIN" >/dev/null || return 1
 }
 
+# Проверки, одинаковые для добавления и замены, выполняем ещё до выбора режима.
 validate_provider_import_types() {
-  local records_file="$1"
-  local type
-  local ttl
-  local name
-  local records_json
-  local values_count
-  local rrset_limit=""
-  local existing_type
-  local found
+  local type ttl name records_json key owner
+  local apex="${DNS_ZONE_NAME%.}."
+  local -A seen_types=() seen_ttls=()
   local -a unsupported_types=()
+  local -A unsupported_seen=()
+
+  while IFS=$'\t' read -r type ttl name records_json; do
+    [[ -n "$type" ]] || continue
+    if ! record_name_in_selected_zone "$name"; then
+      printf -- "${MSG[dns_zone.outside]}\n" "$YELLOW$name$WHITE" "$GREEN${DNS_ZONE_NAME%.}$WHITE" >&2
+      return 1
+    fi
+    if ! provider_import_type_supported "$type"; then
+      if [[ ! -v unsupported_seen[$type] ]]; then
+        unsupported_types+=("$type")
+        unsupported_seen[$type]=1
+      fi
+      continue
+    fi
+
+    owner="${name,,}"
+    key="$type $owner"
+    if [[ "$type" == CNAME ]]; then
+      if [[ -n "${seen_types[$owner]:-}" || "$owner" == "${apex,,}" ]] ||
+        ! jq -e --arg owner "$owner" '(unique | length) == 1 and (.[0] | ascii_downcase) != $owner' <<< "$records_json" >/dev/null; then
+        printf -- "${MSG[dns_zone.conflict]}\n" "$YELLOW${name%.}$WHITE" >&2
+        return 1
+      fi
+    elif [[ "${seen_types[$owner]:-}" == CNAME ]]; then
+      printf -- "${MSG[dns_zone.conflict]}\n" "$YELLOW${name%.}$WHITE" >&2
+      return 1
+    fi
+    seen_types[$owner]="$type"
+    if [[ "$DNS_PROVIDER" == selectel && -n "${seen_ttls[$key]:-}" && "${seen_ttls[$key]}" != "$ttl" ]]; then
+      printf -- "${MSG[dns_zone.different_ttl]}\n" "$YELLOW$type $name$WHITE" >&2
+      return 1
+    fi
+    seen_ttls[$key]="$ttl"
+  done <<< "$1"
+
+  if ((${#unsupported_types[@]})); then
+    printf -- "${MSG[dns_zone.unsupported]}\n" "$YELLOW$(dns_provider_label "$DNS_PROVIDER")$WHITE" "$YELLOW${unsupported_types[*]}$WHITE" >&2
+    return 1
+  fi
+}
+
+# До первого удаления определяем весь набор будущих запросов. Лимит Selectel
+# относится к группам, а лимит ClouDNS — к отдельным записям.
+dns_plan_zone_import() {
+  local rows="$1" mode="$2"
+  local -n plan_ref="$3"
+  local i type ttl name owner key records_json count value used total="$DNS_PROVIDER_TOTAL"
+  local rrset_limit=0 normalized
+  local -a values=() additions=()
+  local -A occupied=() existing=() active_type=() retained_ttl=()
 
   if declare -F provider_import_rrset_limit >/dev/null; then
     rrset_limit="$(provider_import_rrset_limit)" || return 1
-    [[ "$rrset_limit" =~ ^[0-9]+$ ]] || {
-      echo "Provider вернул некорректный лимит значений в группе DNS-записей." >&2
+    if [[ ! "$rrset_limit" =~ ^[1-9][0-9]*$ ]]; then
+      printf '%s\n' "${MSG[dns_zone.invalid_limit]}" >&2
       return 1
-    }
+    fi
   fi
-
-  while IFS=$'\t' read -r type ttl name records_json; do
-    [[ -n "$type" ]] || continue
-    if ! provider_import_type_supported "$type"; then
-      found=0
-      for existing_type in "${unsupported_types[@]}"; do
-        if [[ "$existing_type" == "$type" ]]; then
-          found=1
-          break
+  for i in "${!DNS_RECORD_TYPES[@]}"; do
+    type="${DNS_RECORD_TYPES[i]}"
+    owner="${DNS_RECORD_NAMES[i],,}"
+    key="$type $owner"
+    if ((DNS_RECORD_DISABLED[i])); then retained_ttl[$key]="${DNS_RECORD_TTLS[i]}"; fi
+    if [[ "$mode" == replace && "$type" != NS && "$type" != SOA ]]; then
+      if ((rrset_limit)); then
+        if ((DNS_RECORD_DISABLED[i] || !DNS_RECORD_COUNTS[i])); then
+          occupied[$key]="${DNS_RECORD_DISABLED[i]}"
+        else
+          total=$((total - 1))
         fi
-      done
-      ((found)) || unsupported_types+=("$type")
-    fi
-
-    if [[ -n "$rrset_limit" ]]; then
-      values_count="$(jq -r 'length' <<< "$records_json" 2>/dev/null)"
-      [[ "$values_count" =~ ^[0-9]+$ ]] || {
-        echo -e "Некорректная группа ${YELLOW}${type} ${name}${WHITE} в файле DNS-зоны." >&2
-        return 1
-      }
-      if ((values_count > rrset_limit)); then
-        echo -e "Группа ${YELLOW}${type} ${name}${WHITE} содержит ${YELLOW}${values_count}${WHITE} значений." >&2
-        echo -e "Provider ${YELLOW}${DNS_PROVIDER}${WHITE} поддерживает не больше ${YELLOW}${rrset_limit}${WHITE} значений в одной группе." >&2
-        echo "Импорт остановлен до изменения текущей DNS-зоны." >&2
-        return 1
+      else
+        total=$((total - DNS_RECORD_COUNTS[i]))
       fi
+      continue
     fi
-  done < "$records_file"
-
-  if ((${#unsupported_types[@]} == 0)); then
-    return 0
-  fi
-
-  echo -e "Provider ${YELLOW}${DNS_PROVIDER}${WHITE} не поддерживает импорт типов: ${YELLOW}${unsupported_types[*]}${WHITE}." >&2
-  echo "Импорт остановлен до изменения текущей DNS-зоны." >&2
-  return 1
-}
-
-validate_provider_append_limits() {
-  local records_file="$1"
-  local rrset_limit
-  local type
-  local ttl
-  local name
-  local records_json
-  local existing_records_json
-  local combined_count
-  local i
-
-  declare -F provider_import_rrset_limit >/dev/null || return 0
-  rrset_limit="$(provider_import_rrset_limit)" || return 1
-  [[ "$rrset_limit" =~ ^[0-9]+$ ]] || {
-    echo "Provider вернул некорректный лимит значений в группе DNS-записей." >&2
-    return 1
-  }
+    if ((DNS_RECORD_COUNTS[i])); then active_type[$owner]="$type"; fi
+    occupied[$key]=$((DNS_RECORD_COUNTS[i] + DNS_RECORD_DISABLED[i]))
+    mapfile -d '' -t values < <(jq -j '.[] | ., "\u0000"' <<< "${DNS_RECORD_VALUES[i]}")
+    ((${#values[@]} == DNS_RECORD_COUNTS[i])) || return 1
+    for value in "${values[@]}"; do
+      normalize_dns_value_for_comparison "$type" "$value" normalized
+      existing["$key $normalized"]=1
+    done
+  done
 
   while IFS=$'\t' read -r type ttl name records_json; do
     [[ -n "$type" ]] || continue
-    existing_records_json='[]'
-    for i in "${!DNS_RECORD_TYPES[@]}"; do
-      if [[ "${DNS_RECORD_TYPES[$i]}" == "$type" && "${DNS_RECORD_NAMES[$i]}" == "$name" ]]; then
-        existing_records_json="${DNS_RECORD_VALUES[$i]}"
-        break
-      fi
-    done
-    combined_count="$(
-      jq -nr \
-        --argjson existing "$existing_records_json" \
-        --argjson imported "$records_json" \
-        '$existing + $imported | unique | length'
-    )" || return 1
-    if ((combined_count > rrset_limit)); then
-      echo -e "После добавления группа ${YELLOW}${type} ${name}${WHITE} будет содержать ${YELLOW}${combined_count}${WHITE} значений." >&2
-      echo -e "Provider ${YELLOW}${DNS_PROVIDER}${WHITE} поддерживает не больше ${YELLOW}${rrset_limit}${WHITE} значений в одной группе." >&2
-      echo "Импорт остановлен до изменения текущей DNS-зоны." >&2
+    owner="${name,,}"
+    key="$type $owner"
+    # У одного имени в ClouDNS могут быть записи с разными TTL. Сравниваем
+    # со всеми группами и не отправляем одно значение из файла дважды.
+    count="$(jq 'length' <<< "$records_json")" || return 1
+    mapfile -d '' -t values < <(jq -j '.[] | ., "\u0000"' <<< "$records_json")
+    if ((${#values[@]} != count)); then
+      printf -- "${MSG[dns_zone.invalid_group]}\n" "$YELLOW$type $name$WHITE" >&2
       return 1
     fi
-  done < "$records_file"
+    additions=()
+    for value in "${values[@]}"; do
+      normalize_dns_value_for_comparison "$type" "$value" normalized
+      [[ -z "${existing["$key $normalized"]:-}" ]] || continue
+      existing["$key $normalized"]=1
+      additions+=("$value")
+    done
+    count="${#additions[@]}"
+    ((count)) || continue
+    if [[ -n "${active_type[$owner]:-}" && ( "$type" == CNAME || "${active_type[$owner]}" == CNAME ) ]]; then
+      printf -- "${MSG[dns_zone.conflict]}\n" "$YELLOW${name%.}$WHITE" >&2
+      return 1
+    fi
+    if ((rrset_limit)); then
+      if [[ "$mode" == replace && -n "${retained_ttl[$key]:-}" && "${retained_ttl[$key]}" != "$ttl" ]]; then
+        printf -- "${MSG[dns_zone.different_ttl]}\n" "$YELLOW$type $name$WHITE" >&2
+        return 1
+      fi
+      used="${occupied[$key]:-0}"
+      if ((used + count > rrset_limit)); then
+        printf -- "${MSG[dns_zone.set_limit]}\n" "$YELLOW$type $name$WHITE" \
+          "$YELLOW$((used + count))$WHITE" "$YELLOW$rrset_limit$WHITE" >&2
+        return 1
+      fi
+      if [[ -z "${occupied[$key]+x}" ]]; then total=$((total + 1)); fi
+    else
+      total=$((total + count))
+    fi
+    if ((total > DNS_PROVIDER_LIST_LIMIT)); then
+      printf -- "${MSG[dns_zone.list_limit]}\n" "$YELLOW$(dns_provider_label "$DNS_PROVIDER")$WHITE" \
+        "$YELLOW$DNS_PROVIDER_LIST_LIMIT$WHITE" >&2
+      return 1
+    fi
+
+    for value in "${additions[@]}"; do
+      plan_ref+=("$type" "$ttl" "$name" "$value")
+    done
+  done <<< "$rows"
 }
 
 connect_provider() {
@@ -1073,6 +1119,11 @@ load_records_cache() {
   DNS_RECORD_NAMES=()
   DNS_RECORD_VALUES=()
   DNS_RECORD_REFS=()
+  DNS_RECORD_COUNTS=()
+  DNS_RECORD_DISABLED=()
+  DNS_ZONE_ACTIVE_COUNT=0
+  DNS_ZONE_DISABLED_COUNT=0
+  DNS_PROVIDER_TOTAL=0
   DNS_RECORD_LABELS=()
   DNS_RECORD_MENU_INDEXES=()
   DNS_RECORD_VALUE_INDEXES=()
@@ -1094,7 +1145,7 @@ load_records_cache() {
   local i
   local first_value
   local value_index
-  local records_invalid=0 value_count
+  local records_invalid=0 value_count disabled
   local size columns DNS_RECORD_VALUE_WIDTH=72
 
   records_tmp="$(mktemp)" || return 1
@@ -1103,11 +1154,12 @@ load_records_cache() {
     return 1
   fi
 
-  while IFS=$'\t' read -r type ttl name records_json refs_json; do
+  while IFS=$'\t' read -r type ttl name records_json refs_json disabled; do
     [[ -n "$type" ]] || continue
     refs_json="${refs_json:-[]}"
+    disabled="${disabled:-0}"
     # NUL разделяет значения при чтении в Bash. Внутри TXT он сместил бы индексы и ID.
-    if ! value_count="$(jq -er '
+    if [[ ! "$disabled" =~ ^[0-9]+$ ]] || ! value_count="$(jq -er '
       select(type == "array" and all(.[]; type == "string" and index("\u0000") == null)) | length
     ' <<< "$records_json" 2>/dev/null)"; then
       printf -- "${MSG[dns.values_invalid]}\n" "${YELLOW}$type $name${WHITE}" >&2
@@ -1127,6 +1179,12 @@ load_records_cache() {
     DNS_RECORD_NAMES+=("$name")
     DNS_RECORD_VALUES+=("$records_json")
     DNS_RECORD_REFS+=("$refs_json")
+    DNS_RECORD_COUNTS+=("$value_count")
+    DNS_RECORD_DISABLED+=("$disabled")
+    if [[ "$type" != NS && "$type" != SOA ]]; then
+      DNS_ZONE_ACTIVE_COUNT=$((DNS_ZONE_ACTIVE_COUNT + value_count))
+      DNS_ZONE_DISABLED_COUNT=$((DNS_ZONE_DISABLED_COUNT + disabled))
+    fi
     if ((${#type} > DNS_RECORD_TYPE_WIDTH)); then
       DNS_RECORD_TYPE_WIDTH=${#type}
     fi
@@ -2282,220 +2340,163 @@ record_actions_menu() {
   esac
 }
 
-import_zone_file_menu() {
-  local import_dir
-  local import_parent_dir
-  local import_domain_dir
-  local choice
-  local zone_file
-  local existing_records
-  local import_mode
-  local zone_file_origin
-  local target_origin
-  local rewrite_origin=0
-  local parse_status
-  local type
-  local ttl
-  local name
-  local records_json
-  local record
-  local total_records=0
-  local current_record=0
-  local values_count
-  local imported=0
-  local failed=0
-  local records_tmp
-  local -a import_files=()
-  local -a import_labels=()
-  local candidate
-  local candidate_with_mtime
-
+dns_zone_header() {
   clear
-  echo -e "Импорт DNS-зоны из файла для сайта ${GREEN}${DNS_DOMAIN}${WHITE}"
-  echo -e "DNS-зона: ${GREEN}${DNS_ZONE_NAME}${WHITE}"
-  echo -e "Provider: ${YELLOW}${DNS_PROVIDER}${WHITE}"
-  echo
-  import_dir="$(dns_config_dir "$DNS_DOMAIN")"
-  import_parent_dir="${import_dir%/*}"
-  import_domain_dir="${import_dir##*/}"
-  echo "Файлы DNS-зоны для импорта ожидаются в папке DNS-настроек домена:"
-  echo -e "${import_parent_dir}/${YELLOW}${import_domain_dir}${WHITE}"
-  echo
+  printf -- "$1\n" "$GREEN$DNS_DOMAIN$WHITE"
+  printf '%s: %s\n' "${MSG[dns.zone]}" "$GREEN$DNS_ZONE_NAME$WHITE" \
+    "${MSG[dns.provider]}" "$YELLOW$(dns_provider_label "$DNS_PROVIDER")$WHITE"
+  printf '\n'
+}
 
-  while IFS= read -r -d '' candidate_with_mtime; do
-    candidate="${candidate_with_mtime#* }"
-    import_files+=("$candidate")
-    import_labels+=("${candidate##*/}")
+dns_apply_import() {
+  local mode="$1" interactive="$2"
+  local -n entries="$3"
+  local i type name total=$((${#entries[@]} / 4)) imported=0 failed=0
+  local choice=0
+
+  if [[ "$mode" == replace ]]; then
+    printf -- "\n${MSG[dns_zone.replace_warning]}\n" "${YELLOW}NS/SOA$WHITE"
+    dns_clear_warning
+    vertical_menu current 2 0 32 "${MSG[common.cancel]}" "${MSG[dns_zone.replace_confirm]}" || choice=$?
+    ((choice == 1)) || return 130
+    if ! delete_dns_user_records; then
+      printf '%s\n' "${MSG[dns_zone.replace_stopped]}" >&2
+      return 1
+    fi
+  fi
+
+  invalidate_records_cache
+  DNS_MENU_DEFAULT_INDEX=0
+  for ((i = 0; i < ${#entries[@]}; i += 4)); do
+    type="${entries[i]}"
+    name="${entries[i + 2]}"
+    if ((interactive)); then
+      printf '[%s/%s] %s ' "$YELLOW$((i / 4 + 1))$WHITE" "$YELLOW$total$WHITE" "$GREEN$type$WHITE $name"
+    fi
+    if provider_add_record_value "$DNS_ZONE_ID" "$name" "$type" "${entries[i + 1]}" "${entries[i + 3]}"; then
+      imported=$((imported + 1))
+      if ((interactive)); then printf '%s\n' "${GREEN}OK$WHITE"; fi
+    else
+      failed=$((failed + 1))
+      if ((interactive)); then printf '%s\n' "$RED${MSG[common.error]}$WHITE"; fi
+      printf -- "${MSG[dns_zone.import_failed]}\n" "$YELLOW$type ${name%.}$WHITE" >&2
+      ((interactive)) || return 1
+    fi
+  done
+
+  if ((interactive)); then
+    printf -- "${MSG[dns_zone.imported]}\n" "$GREEN$imported$WHITE"
+  fi
+  if ((failed)); then
+    printf -- "${MSG[dns_zone.import_errors]}\n" "$RED$failed$WHITE" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Меню и import-zone используют один разбор файла и одинаковые проверки.
+# В командной строке не меняем $ORIGIN и не удаляем существующие записи.
+dns_import_file() {
+  local zone_file="$1" interactive="$2" mode=append choice=0 rows file_origin
+  local target_origin="${DNS_ZONE_NAME%.}."
+  # Переменные для zonefile_abs_name действуют только во время этого импорта.
+  # shellcheck disable=SC2034
+  local ZONEFILE_REWRITE_SOURCE_ORIGIN="" ZONEFILE_REWRITE_TARGET_ORIGIN=""
+  local -a plan=()
+
+  file_origin="$(zonefile_detect_origin "$zone_file" "${DNS_ZONE_NAME%.}")" || return 1
+  if ! dns_names_equal "$file_origin" "$target_origin"; then
+    if ((!interactive)); then
+      printf -- "${MSG[dns_zone.cli_origin]}\n" "$YELLOW$file_origin$WHITE" "$GREEN${target_origin%.}$WHITE" >&2
+      return 1
+    fi
+    printf -- "\n${MSG[dns_zone.file_origin]}\n" "$YELLOW$file_origin$WHITE"
+    printf -- "${MSG[dns_zone.origin_hint]}\n" "$GREEN${target_origin%.}$WHITE"
+    vertical_menu current 2 0 44 "${MSG[common.cancel]}" "${MSG[dns_zone.rewrite]}" || choice=$?
+    ((choice == 1)) || return 130
+    ZONEFILE_REWRITE_SOURCE_ORIGIN="$file_origin"
+    ZONEFILE_REWRITE_TARGET_ORIGIN="$target_origin"
+  fi
+
+  rows="$(parse_zonefile "$zone_file" "${DNS_ZONE_NAME%.}")" || return 1
+  if [[ -z "$rows" ]]; then
+    printf '%s\n' "${MSG[dns_zone.no_records]}"
+    return 0
+  fi
+  if ! validate_provider_import_types "$rows"; then
+    printf '%s\n' "${MSG[dns_zone.stopped]}" >&2
+    return 1
+  fi
+  if ! load_records_cache; then
+    printf '%s\n' "${MSG[dns.records_failed]}" >&2
+    return 1
+  fi
+  if ((interactive && DNS_ZONE_ACTIVE_COUNT > 0)); then
+    printf -- "\n${MSG[dns_zone.existing]}\n" "$YELLOW$DNS_ZONE_ACTIVE_COUNT$WHITE"
+    choice=0
+    vertical_menu current 2 0 44 "${MSG[dns_zone.append]}" "${MSG[dns_zone.replace]}" "${MSG[common.cancel]}" || choice=$?
+    case "$choice" in
+      0) mode=append ;;
+      1) mode=replace ;;
+      *) return 130 ;;
+    esac
+  fi
+  if ! dns_plan_zone_import "$rows" "$mode" plan; then
+    printf '%s\n' "${MSG[dns_zone.stopped]}" >&2
+    return 1
+  fi
+  if ((${#plan[@]} == 0)); then
+    printf '%s\n' "${MSG[dns_zone.unchanged]}"
+    return 0
+  fi
+  dns_apply_import "$mode" "$interactive" plan
+}
+
+import_zone_file_menu() {
+  local import_dir item path label choice=0 status=0 limit=250
+  local -a files=() labels=()
+
+  dns_zone_header "${MSG[dns_zone.import_title]}"
+  import_dir="$(dns_config_dir "$DNS_DOMAIN")"
+  printf -- "${MSG[dns_zone.folder]}\n\n" "$YELLOW$import_dir$WHITE"
+  while IFS= read -r -d '' item; do
+    if ((${#files[@]} >= limit)); then
+      printf -- "${MSG[dns_zone.files_limit]}\n" "$YELLOW$limit$WHITE"
+      break
+    fi
+    path="${item#* }"
+    label="${path##*/}"
+    label="${label//[[:cntrl:]]/ }"
+    # default= — параметр vertical_menu, даже если его встретили среди имён файлов.
+    if [[ "$label" == default=* ]]; then label=" $label"; fi
+    files+=("$path")
+    labels+=("$label")
   done < <(
     find "$import_dir" -maxdepth 1 -type f \
       \( -name '*.txt' -o -name '*.zone' -o -name '*.bind' -o -name '*.dns' \) \
       -printf '%T@ %p\0' | LC_ALL=C sort -z -nr
   )
 
-  if ((${#import_files[@]} == 0)); then
-    echo "Файлы DNS-зоны для импорта не найдены."
-    echo -e "Поместите файл в: ${import_parent_dir}/${YELLOW}${import_domain_dir}${WHITE}"
+  if ((${#files[@]} == 0)); then
+    printf -- "${MSG[dns_zone.no_files]}\n" "$YELLOW.txt, .zone, .bind, .dns$WHITE"
     wait_for_enter
     return
   fi
+  printf '%s\n' "${MSG[dns_zone.choose_file]}"
+  vertical_menu current 2 "$(dns_menu_available_height 9)" 52 "${labels[@]}" "${MSG[common.cancel]}" || choice=$?
+  ((choice < ${#files[@]})) || return 0
 
-  import_labels+=("Отмена")
-  echo "Выберите файл DNS-зоны:"
-  vertical_menu "current" 2 0 52 "${import_labels[@]}"
-  choice=$?
-  if ((choice == 255 || choice >= ${#import_labels[@]} - 1)); then
-    return
-  fi
-  zone_file="${import_files[$choice]}"
-
-  zone_file_origin="$(zonefile_detect_origin "$zone_file" "${DNS_ZONE_NAME%.}")" || {
-    wait_for_enter
-    return
-  }
-  target_origin="$(dns_fqdn "$DNS_ZONE_NAME")"
-  if [[ "$zone_file_origin" != "$target_origin" ]]; then
-    echo
-    echo -e "В файле DNS-зоны указан origin ${YELLOW}${zone_file_origin}${WHITE}"
-    echo -e "Текущая DNS-зона: ${GREEN}${target_origin}${WHITE}"
-    echo "При импорте в другую зону можно заменить origin на текущую DNS-зону."
-    vertical_menu "current" 2 0 44 "Отмена" "Заменить origin на текущую зону"
-    choice=$?
-    if ((choice != 1)); then
-      return
-    fi
-    rewrite_origin=1
-  fi
-
-  records_tmp="$(mktemp)" || {
-    echo -e "Не удалось создать временный файл для импорта." >&2
-    wait_for_enter
-    return
-  }
-  if ((rewrite_origin)); then
-    ZONEFILE_REWRITE_SOURCE_ORIGIN="$zone_file_origin"
-    ZONEFILE_REWRITE_TARGET_ORIGIN="$target_origin"
-    parse_zonefile "$zone_file" "${DNS_ZONE_NAME%.}" > "$records_tmp"
-    parse_status=$?
-    ZONEFILE_REWRITE_SOURCE_ORIGIN=""
-    ZONEFILE_REWRITE_TARGET_ORIGIN=""
-  else
-    parse_zonefile "$zone_file" "${DNS_ZONE_NAME%.}" > "$records_tmp"
-    parse_status=$?
-  fi
-  if ((parse_status != 0)); then
-    rm -f "$records_tmp"
-    wait_for_enter
-    return
-  fi
-  if ! validate_provider_import_types "$records_tmp"; then
-    rm -f "$records_tmp"
-    wait_for_enter
-    return
-  fi
-  while IFS=$'\t' read -r type ttl name records_json; do
-    [[ -n "$type" ]] || continue
-    values_count="$(jq -r 'length' <<< "$records_json" 2>/dev/null)"
-    [[ "$values_count" =~ ^[0-9]+$ ]] || values_count=0
-    total_records=$((total_records + values_count))
-  done < "$records_tmp"
-  if ((total_records == 0)); then
-    rm -f "$records_tmp"
-    echo "В выбранном файле DNS-зоны нет записей для импорта."
-    wait_for_enter
-    return
-  fi
-
-  load_records_cache || {
-    rm -f "$records_tmp"
-    echo -e "Не удалось получить текущие DNS-записи перед импортом." >&2
-    wait_for_enter
-    return
-  }
-
-  existing_records="$(dns_user_records_count)"
-  if ((existing_records > 0)); then
-    echo
-    echo -e "В текущей зоне найдено записей: ${YELLOW}${existing_records}${WHITE}"
-    vertical_menu "current" 2 0 44 "Добавить к существующим" "Удалить текущие записи и импортировать" "Отмена"
-    choice=$?
-    case "$choice" in
-      0)
-        import_mode="append"
-        ;;
-      1)
-        import_mode="replace"
-        ;;
-      *)
-        rm -f "$records_tmp"
-        return
-        ;;
-    esac
-
-    if [[ "$import_mode" == "append" ]] && ! validate_provider_append_limits "$records_tmp"; then
-      rm -f "$records_tmp"
-      wait_for_enter
-      return
-    fi
-
-    if [[ "$import_mode" == "replace" ]]; then
-      echo
-      echo "Перед импортом будут удалены текущие DNS-записи, кроме NS/SOA."
-      echo "Если удаление или импорт прервется ошибкой, зона может остаться частично измененной."
-      vertical_menu "current" 2 0 32 "Отмена" "Удалить и импортировать"
-      choice=$?
-      if ((choice != 1)); then
-        rm -f "$records_tmp"
-        return
-      fi
-
-      echo
-      echo "Удаляем текущие DNS-записи..."
-      if ! delete_dns_user_records; then
-        rm -f "$records_tmp"
-        wait_for_enter
-        return
-      fi
-    fi
-  fi
-
-  while IFS=$'\t' read -r type ttl name records_json; do
-    [[ -n "$type" ]] || continue
-    while IFS= read -r record; do
-      [[ -n "$record" || "$type" == "TXT" ]] || continue
-      current_record=$((current_record + 1))
-      printf '%b' "[${YELLOW}${current_record}${WHITE}/${YELLOW}${total_records}${WHITE}] ${GREEN}${type}${WHITE} ${name} "
-      if provider_add_record_value "$DNS_ZONE_ID" "$name" "$type" "$ttl" "$record"; then
-        imported=$((imported + 1))
-        echo -e "${GREEN}OK${WHITE}"
-      else
-        failed=$((failed + 1))
-        echo
-        echo -e "${RED}Ошибка${WHITE}"
-        echo -e "Не удалось импортировать ${YELLOW}${type} ${name}${WHITE}." >&2
-      fi
-    done < <(jq -r '.[]' <<< "$records_json")
-  done < "$records_tmp"
-  rm -f "$records_tmp"
-
-  echo -e "Импортировано записей: ${GREEN}${imported}${WHITE}"
-  if ((imported > 0)); then
-    invalidate_records_cache
-  fi
-  if ((failed > 0)); then
-    echo -e "Ошибок: ${RED}${failed}${WHITE}"
-  fi
-  wait_for_enter
+  dns_import_file "${files[choice]}" 1 || status=$?
+  if ((status != 130)); then wait_for_enter; fi
 }
 
 dns_export_record_name() {
-  local name="$1"
-  local origin="$2"
-  local suffix=".$origin"
+  local name="$1" origin="$2"
 
-  if [[ "$name" == "$origin" ]]; then
+  if dns_names_equal "$name" "$origin"; then
     printf '@'
-  elif [[ "$name" == *"$suffix" ]]; then
-    printf '%s' "${name%"$suffix"}"
+  elif [[ "${name,,}" == *".${origin,,}" ]]; then
+    printf '%s' "${name:0:${#name}-${#origin}-1}"
   else
     printf '%s' "$name"
   fi
@@ -2512,40 +2513,23 @@ dns_export_absolute_name() {
 }
 
 dns_export_txt_value() {
-  local value="$1"
-  local remaining="$value"
-  local chunk=""
-  local char
-  local char_bytes
-  local chunk_bytes=0
-  local first_chunk=1
-
-  if [[ -z "$remaining" ]]; then
-    printf '""'
-    return
-  fi
-
-  while [[ -n "$remaining" ]]; do
-    char="${remaining:0:1}"
-    remaining="${remaining:1}"
-    char_bytes="$(LC_ALL=C; printf '%s' "${#char}")"
-    if ((chunk_bytes + char_bytes > 255)) && [[ -n "$chunk" ]]; then
-      ((first_chunk)) || printf ' '
-      chunk="${chunk//\\/\\\\}"
-      chunk="${chunk//\"/\\\"}"
-      printf '"%s"' "$chunk"
-      first_chunk=0
-      chunk=""
-      chunk_bytes=0
-    fi
-    chunk+="$char"
-    chunk_bytes=$((chunk_bytes + char_bytes))
-  done
-
-  ((first_chunk)) || printf ' '
-  chunk="${chunk//\\/\\\\}"
-  chunk="${chunk//\"/\\\"}"
-  printf '"%s"' "$chunk"
+  # Лимит фрагмента — 255 байт исходного текста. Экранирование выполняем
+  # после подсчёта длины, не разрезая символы UTF-8.
+  jq -nr --arg value "$1" '
+    def escaped:
+      if . == 34 or . == 92 then "\\" + ([.] | implode)
+      elif . < 32 or . == 127 then "\\" + (("00" + tostring)[-3:])
+      else [.] | implode end;
+    reduce ($value | explode[]) as $c (
+      {chunks: [], text: "", size: 0};
+      ([$c] | implode | utf8bytelength) as $bytes
+      | if .size + $bytes > 255 then
+          .chunks += [.text] | .text = "" | .size = 0
+        else . end
+      | .text += ($c | escaped)
+      | .size += $bytes)
+    | .chunks + [.text] | map("\"" + . + "\"") | join(" ")
+  '
 }
 
 dns_export_record_value() {
@@ -2600,213 +2584,146 @@ dns_export_record_value() {
   esac
 }
 
-export_zone_file_menu() {
-  local export_dir
-  local export_parent_dir
-  local export_domain_dir
-  local export_file
-  local timestamp
-  local origin
-  local i
-  local type
-  local ttl
-  local name
-  local export_name
-  local value
-  local export_value
-  local exported=0
-  local skipped=0
-  local values_count
-  local existing_type
-  local found
-  local -a unsupported_types=()
+dns_export_zone() (
+  local dir="$1" origin="${DNS_ZONE_NAME%.}." tmp timestamp file
+  local i type ttl name value formatted exported=0
+  local -a values=() skipped=() not_importable=()
+  local -A reported=()
 
-  clear
-  echo -e "Экспорт DNS-зоны в файл для сайта ${GREEN}${DNS_DOMAIN}${WHITE}"
-  echo -e "DNS-зона: ${GREEN}${DNS_ZONE_NAME}${WHITE}"
-  echo -e "Provider: ${YELLOW}${DNS_PROVIDER}${WHITE}"
-  echo
-
-  load_records_cache || {
-    echo -e "Не удалось получить текущие DNS-записи." >&2
-    wait_for_enter
-    return
-  }
-
-  export_dir="$(dns_config_dir "$DNS_DOMAIN")"
-  export_parent_dir="${export_dir%/*}"
-  export_domain_dir="${export_dir##*/}"
-  mkdir -p "$export_dir" || {
-    echo -e "Не удалось создать папку экспорта: ${export_parent_dir}/${YELLOW}${export_domain_dir}${WHITE}" >&2
-    wait_for_enter
-    return
-  }
-
-  timestamp="$(date +%Y%m%d-%H%M%S)"
-  export_file="${export_dir}/${DNS_ZONE_NAME%.}-export-${timestamp}.txt"
-  origin="$(dns_fqdn "$DNS_ZONE_NAME")"
+  umask 077
+  timestamp="$(date +%Y%m%d-%H%M%S)" || return 1
+  file="$dir/${origin%.}-export-$timestamp.txt"
+  tmp="$(mktemp "$dir/.rish-zone.XXXXXXXX")" || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  trap 'exit 1' INT TERM HUP
 
   {
-    printf '$ORIGIN %s\n' "$origin"
-    printf '$TTL %s\n' "${DNS_DEFAULT_TTL:-3600}"
-    printf '\n'
-
+    printf '$ORIGIN %s\n$TTL %s\n\n' "$origin" "${DNS_DEFAULT_TTL:-3600}" || return 1
     for i in "${!DNS_RECORD_TYPES[@]}"; do
-      type="${DNS_RECORD_TYPES[$i]}"
-      [[ "$type" != "SOA" ]] || continue
-      ttl="${DNS_RECORD_TTLS[$i]:-${DNS_DEFAULT_TTL:-3600}}"
-      name="${DNS_RECORD_NAMES[$i]}"
-      export_name="$(dns_export_record_name "$name" "$origin")"
-
+      type="${DNS_RECORD_TYPES[i]}"
+      [[ "$type" != SOA ]] && ((DNS_RECORD_COUNTS[i])) || continue
       if declare -F provider_export_type_supported >/dev/null && ! provider_export_type_supported "$type"; then
-        found=0
-        for existing_type in "${unsupported_types[@]}"; do
-          if [[ "$existing_type" == "$type" ]]; then
-            found=1
-            break
-          fi
-        done
-        ((found)) || unsupported_types+=("$type")
-        values_count="$(jq -r 'length' <<< "${DNS_RECORD_VALUES[$i]}" 2>/dev/null)"
-        [[ "$values_count" =~ ^[0-9]+$ ]] || values_count=1
-        skipped=$((skipped + values_count))
+        if [[ -z "${reported[$type]:-}" ]]; then skipped+=("$type"); fi
+        reported[$type]=1
         continue
       fi
-
-      while IFS= read -r value; do
-        [[ -n "$value" || "$type" == "TXT" ]] || continue
-        export_value="$(dns_export_record_value "$type" "$value")"
-        printf '%s %s IN %s %s\n' "$export_name" "$ttl" "$type" "$export_value"
+      if [[ "$type" != NS && -z "${reported[$type]:-}" ]] && ! provider_import_type_supported "$type"; then
+        not_importable+=("$type")
+        reported[$type]=1
+      fi
+      ttl="${DNS_RECORD_TTLS[i]:-${DNS_DEFAULT_TTL:-3600}}"
+      name="$(dns_export_record_name "${DNS_RECORD_NAMES[i]}" "$origin")" || return 1
+      mapfile -d '' -t values < <(jq -j '.[] | ., "\u0000"' <<< "${DNS_RECORD_VALUES[i]}")
+      ((${#values[@]} == DNS_RECORD_COUNTS[i])) || return 1
+      for value in "${values[@]}"; do
+        formatted="$(dns_export_record_value "$type" "$value")" || return 1
+        [[ -n "$formatted" && "$formatted" != *$'\n'* && "$formatted" != *$'\r'* ]] || return 1
+        printf '%s %s IN %s %s\n' "$name" "$ttl" "$type" "$formatted" || return 1
         exported=$((exported + 1))
-      done < <(jq -r '.[]' <<< "${DNS_RECORD_VALUES[$i]}")
+      done
     done
-  } > "$export_file" || {
-    echo -e "Не удалось сохранить export: ${YELLOW}${export_file}${WHITE}" >&2
-    wait_for_enter
-    return
-  }
+  } >"$tmp" || return 1
 
-  chmod 600 "$export_file" 2>/dev/null || true
-
-  if ((exported == 0)); then
-    rm -f "$export_file"
-    if ((skipped > 0)); then
-      echo "Файл не создан: в зоне нет записей поддерживаемых типов для экспорта."
-    else
-      echo "В зоне нет записей для экспорта."
+  if ((exported)); then
+    mv -f -- "$tmp" "$file" || return 1
+    printf -- "${MSG[dns_zone.exported]}\n" "$GREEN$exported$WHITE"
+    printf -- "${MSG[dns_zone.saved]}\n" "$YELLOW$file$WHITE"
+    if ((${#skipped[@]} || DNS_ZONE_DISABLED_COUNT)); then
+      printf '%s\n' "${MSG[dns_zone.incomplete]}"
     fi
+  elif ((${#skipped[@]})); then
+    printf '%s\n' "${MSG[dns_zone.export_unsupported]}"
   else
-    echo -e "Экспортировано записей: ${GREEN}${exported}${WHITE}"
-    echo "Файл сохранен в папке DNS-настроек домена:"
-    echo -e "${export_parent_dir}/${YELLOW}${export_domain_dir}${WHITE}/${YELLOW}${export_file##*/}${WHITE}"
+    printf '%s\n' "${MSG[dns_zone.export_none]}"
   fi
-  if ((skipped > 0)); then
-    echo
-    if ((exported > 0)); then
-      echo -e "${YELLOW}Файл не является полной копией DNS-зоны:${WHITE}"
-    fi
-    echo -e "Записи типов ${YELLOW}${unsupported_types[*]}${WHITE} не экспортированы, поскольку их формат не поддерживается."
+  if ((${#skipped[@]})); then
+    printf -- "${MSG[dns_zone.skipped_types]}\n" "$YELLOW${skipped[*]}$WHITE"
+  fi
+  if ((DNS_ZONE_DISABLED_COUNT)); then
+    printf -- "${MSG[dns_zone.skipped_disabled]}\n" "$YELLOW$DNS_ZONE_DISABLED_COUNT$WHITE"
+  fi
+  if ((${#not_importable[@]})); then
+    printf -- "${MSG[dns_zone.unsupported]}\n" "$YELLOW$(dns_provider_label "$DNS_PROVIDER")$WHITE" "$YELLOW${not_importable[*]}$WHITE"
+  fi
+  return 0
+)
+
+export_zone_file_menu() {
+  local dir
+  dns_zone_header "${MSG[dns_zone.export_title]}"
+  dir="$(dns_config_dir "$DNS_DOMAIN")"
+  if ! load_records_cache; then
+    printf '%s\n' "${MSG[dns.records_failed]}" >&2
+  elif ! mkdir -p "$dir"; then
+    printf -- "${MSG[dns_zone.export_dir_failed]}\n" "$YELLOW$dir$WHITE" >&2
+  elif ! dns_export_zone "$dir"; then
+    printf -- "${MSG[dns_zone.export_failed]}\n" "$YELLOW${DNS_ZONE_NAME%.}$WHITE" >&2
   fi
   wait_for_enter
 }
 
-dns_user_records_count() {
-  local i
-  local type
-  local values_count
-  local total=0
-
-  for i in "${!DNS_RECORD_TYPES[@]}"; do
-    type="${DNS_RECORD_TYPES[$i]}"
-    [[ "$type" != "SOA" && "$type" != "NS" ]] || continue
-    values_count="$(jq -r 'length' <<< "${DNS_RECORD_VALUES[$i]}" 2>/dev/null)"
-    [[ "$values_count" =~ ^[0-9]+$ ]] || values_count=1
-    total=$((total + values_count))
-  done
-
-  printf '%s' "$total"
+dns_clear_warning() {
+  printf -- "${MSG[dns_zone.clear_count]}\n" "$YELLOW$DNS_ZONE_ACTIVE_COUNT$WHITE"
+  if ((DNS_ZONE_DISABLED_COUNT > 0)); then
+    printf -- "${MSG[dns_zone.preserve_disabled]}\n" "$YELLOW$DNS_ZONE_DISABLED_COUNT$WHITE"
+  fi
+  printf '%s\n\n' "${MSG[dns_zone.partial_warning]}"
 }
 
 delete_dns_user_records() {
-  local i
-  local type
-  local name
-  local deleted=0
-  local failed=0
-  local total=0
-  local current=0
+  local i type name deleted=0
+  local -a groups=()
 
   for i in "${!DNS_RECORD_TYPES[@]}"; do
-    type="${DNS_RECORD_TYPES[$i]}"
-    [[ "$type" != "SOA" && "$type" != "NS" ]] || continue
-    total=$((total + 1))
+    type="${DNS_RECORD_TYPES[i]}"
+    [[ "$type" != SOA && "$type" != NS ]] || continue
+    ((DNS_RECORD_COUNTS[i])) || continue
+    groups+=("$i")
   done
 
-  for i in "${!DNS_RECORD_TYPES[@]}"; do
-    type="${DNS_RECORD_TYPES[$i]}"
-    [[ "$type" != "SOA" && "$type" != "NS" ]] || continue
-    name="${DNS_RECORD_NAMES[$i]}"
-    current=$((current + 1))
-    printf '%b' "[${YELLOW}${current}${WHITE}/${YELLOW}${total}${WHITE}] Удаляем ${GREEN}${type}${WHITE} ${name} "
-    if provider_delete_rrset "$DNS_ZONE_ID" "$name" "$type" "${DNS_RECORD_REFS[$i]}"; then
-      deleted=$((deleted + 1))
-      echo -e "${GREEN}OK${WHITE}"
-    else
-      failed=$((failed + 1))
-      echo
-      echo -e "${RED}Ошибка${WHITE}"
-      echo -e "Не удалось удалить ${YELLOW}${type} ${name}${WHITE}." >&2
+  printf '\n%s\n' "${MSG[dns_zone.deleting]}"
+  # Даже при ошибке одного запроса провайдер мог уже удалить часть группы.
+  invalidate_records_cache
+  DNS_MENU_DEFAULT_INDEX=0
+  for i in "${groups[@]}"; do
+    type="${DNS_RECORD_TYPES[i]}"
+    name="${DNS_RECORD_NAMES[i]}"
+    printf '[%s/%s] ' "$YELLOW$((deleted + 1))$WHITE" "$YELLOW${#groups[@]}$WHITE"
+    printf -- "${MSG[dns_zone.delete_item]} " "$GREEN$type$WHITE $name"
+    if ! provider_delete_rrset "$DNS_ZONE_ID" "$name" "$type" "${DNS_RECORD_REFS[i]}"; then
+      printf '%s\n' "$RED${MSG[common.error]}$WHITE"
+      printf -- "${MSG[dns_zone.delete_failed]}\n" "$YELLOW$type ${name%.}$WHITE" >&2
+      break
     fi
+    deleted=$((deleted + 1))
+    printf '%s\n' "${GREEN}OK$WHITE"
   done
-
-  echo -e "Удалено групп записей: ${GREEN}${deleted}${WHITE}"
-  if ((deleted > 0)); then
-    invalidate_records_cache
-  fi
-  if ((failed > 0)); then
-    echo -e "Ошибок удаления: ${RED}${failed}${WHITE}" >&2
-    return 1
-  fi
+  printf -- "${MSG[dns_zone.deleted]}\n" "$GREEN$deleted$WHITE"
+  ((deleted == ${#groups[@]}))
 }
 
 clear_dns_zone_menu() {
-  local existing_records
-  local choice
-
+  local choice=0
   clear
-  echo -e "Очистка DNS-зоны ${GREEN}${DNS_ZONE_NAME}${WHITE}"
-  echo -e "Сайт: ${GREEN}${DNS_DOMAIN}${WHITE}"
-  echo -e "Provider: ${YELLOW}${DNS_PROVIDER}${WHITE}"
-  echo
+  printf -- "${MSG[dns_zone.clear_title]}\n" "$GREEN$DNS_ZONE_NAME$WHITE"
+  printf '%s: %s\n' "${MSG[dns.site]}" "$GREEN$DNS_DOMAIN$WHITE" \
+    "${MSG[dns.provider]}" "$YELLOW$(dns_provider_label "$DNS_PROVIDER")$WHITE"
+  printf '\n'
 
-  load_records_cache || {
-    echo -e "Не удалось получить текущие DNS-записи." >&2
-    wait_for_enter
-    return
-  }
-
-  existing_records="$(dns_user_records_count)"
-  if ((existing_records == 0)); then
-    echo "В зоне нет записей для удаления."
-    wait_for_enter
-    return
+  if ! load_records_cache; then
+    printf '%s\n' "${MSG[dns.records_failed]}" >&2
+  elif ((DNS_ZONE_ACTIVE_COUNT == 0)); then
+    printf '%s\n' "${MSG[dns_zone.clear_empty]}"
+  else
+    printf -- "${MSG[dns_zone.clear_warning]}\n" "${YELLOW}NS/SOA$WHITE"
+    dns_clear_warning
+    vertical_menu current 2 0 22 "${MSG[common.cancel]}" "${MSG[dns.clear]}" || choice=$?
+    if ((choice == 1)); then
+      delete_dns_user_records || :
+    else
+      printf '%s\n' "${MSG[dns_zone.clear_cancelled]}"
+    fi
   fi
-
-  echo -e "Будут удалены все DNS-записи, кроме ${YELLOW}NS/SOA${WHITE}."
-  echo -e "Количество записей к удалению: ${YELLOW}${existing_records}${WHITE}"
-  echo "Если удаление прервется ошибкой, зона может остаться частично измененной."
-  echo
-  vertical_menu "current" 2 0 22 "Отмена" "Очистить зону"
-  choice=$?
-  if ((choice != 1)); then
-    echo "Очистка зоны отменена."
-    wait_for_enter
-    return
-  fi
-
-  echo
-  echo "Удаляем DNS-записи..."
-  delete_dns_user_records
   wait_for_enter
 }
 
@@ -2881,6 +2798,8 @@ dns_domain_menu() {
     DNS_MENU_DEFAULT_INDEX="$choice"
     if ((choice <= row_count)); then
       rish_load_messages dns_records || return 1
+    elif ((choice - row_count >= 3)); then
+      rish_load_messages dns_zone || return 1
     fi
     if ((choice == 0)); then
       create_record
@@ -2925,50 +2844,31 @@ dns_menu_from_mc() {
 }
 
 dns_import_zone_command() {
-  local domain="$1"
-  local zone_file="$2"
-  local type
-  local ttl
-  local name
-  local records_json
-  local record
-  local records_tmp
-
-  require_command curl
-  require_command jq
-  validate_domain "$domain" || fail "${MSG[dns.invalid_domain]}" "$domain"
-  load_domain_config "$domain" || fail "${MSG[dns.missing_config]}" "$domain"
-  load_provider "$DNS_PROVIDER"
-  provider_prepare || exit 1
-
-  records_tmp="$(mktemp)" || exit 1
-  if ! parse_zonefile "$zone_file" "${DNS_ZONE_NAME%.}" > "$records_tmp"; then
-    rm -f "$records_tmp"
-    exit 1
+  local domain="$1" zone_file="$2" cmd
+  # В командной строке ошибки подключения не должны открывать меню.
+  local DNS_SKIP_MAIN=1
+  rish_load_messages dns_zone || return 1
+  if [[ -z "$domain" || -z "$zone_file" ]]; then
+    printf -- "${MSG[dns_zone.cli_usage]}\n" "$0" >&2
+    return 1
   fi
-  if ! validate_provider_import_types "$records_tmp"; then
-    rm -f "$records_tmp"
-    exit 1
+  if ! validate_domain "$domain"; then
+    printf -- "${MSG[dns.invalid_domain]}\n" "$YELLOW$domain$WHITE" >&2
+    return 1
   fi
-  if declare -F provider_import_rrset_limit >/dev/null; then
-    load_records_cache || {
-      rm -f "$records_tmp"
-      exit 1
-    }
-    if ! validate_provider_append_limits "$records_tmp"; then
-      rm -f "$records_tmp"
-      exit 1
+  for cmd in curl jq; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      printf -- "${MSG[common.command_missing]}\n" "$cmd" >&2
+      return 1
     fi
+  done
+  zonefile_check_file "$zone_file" || return 1
+  if ! load_domain_config "$domain"; then
+    printf -- "${MSG[dns.missing_config]}\n" "$YELLOW$domain$WHITE" >&2
+    return 1
   fi
-
-  while IFS=$'\t' read -r type ttl name records_json; do
-    [[ -n "$type" ]] || continue
-    while IFS= read -r record; do
-      [[ -n "$record" || "$type" == "TXT" ]] || continue
-      provider_add_record_value "$DNS_ZONE_ID" "$name" "$type" "$ttl" "$record" || exit 1
-    done < <(jq -r '.[]' <<< "$records_json")
-  done < "$records_tmp"
-  rm -f "$records_tmp"
+  load_provider "$DNS_PROVIDER" && provider_prepare || return 1
+  dns_import_file "$zone_file" 0
 }
 
 main() {

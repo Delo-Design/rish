@@ -972,18 +972,20 @@ provider_find_zone() {
 
 selectel_list_records_json() {
   local zone_id="$1" name="${2:-}" type="${3:-}"
-  local rrsets_json rrsets_count
+  local rrsets_json rrsets_count limit="${DNS_PROVIDER_LIST_LIMIT:-1000}"
 
-  rrsets_json="$(selectel_api GET "/zones/${zone_id}/rrset?limit=1000&sort_by=name.ascend&sort_by=type.ascend")" || return 1
-  rrsets_count="$(jq -sr '
+  rrsets_json="$(selectel_api GET "/zones/${zone_id}/rrset?limit=${limit}&sort_by=name.ascend&sort_by=type.ascend")" || return 1
+  rrsets_count="$(jq -sr --argjson limit "$limit" '
     select(length == 1) | .[0] | select(.result | type == "array")
-    | .count // (.result | length)' <<< "$rrsets_json" 2>/dev/null)"
+    | (.result | length) as $length
+    | (.count // $length | tonumber)
+    | select(. == $length or . > $limit)' <<< "$rrsets_json" 2>/dev/null)" || rrsets_count=""
   [[ "$rrsets_count" =~ ^[0-9]+$ ]] || {
     printf -- "${MSG[dns.records_invalid]}\n" Selectel >&2
     return 1
   }
-  if ((rrsets_count > 1000)); then
-    printf -- "${MSG[dns_selectel.records_limit]}\n" "${YELLOW}1000${WHITE}" >&2
+  if ((rrsets_count > limit)); then
+    printf -- "${MSG[dns_selectel.records_limit]}\n" "$YELLOW$limit$WHITE" >&2
     return 1
   fi
 
@@ -993,22 +995,24 @@ selectel_list_records_json() {
     def user_content($record_type):
       . as $content
       | if $record_type == "TXT" and startswith("\"") and endswith("\"") then
-          try ($content | gsub("\"[[:space:]]+\""; "") | fromjson) catch $content
+          # Сохраняем экранированные символы, убираем только границы частей TXT.
+          try ($content | gsub("(?<escaped>\\\\.)|\"[[:space:]]+\""; .escaped // "") | fromjson) catch $content
         else
           $content
         end;
 
-    .result[]
-    | select(.type != "SOA")
-    | if (.name | test("^$|[[:cntrl:]]")) or (.type | test("^$|[[:cntrl:]]"))
+    .result[] | .type |= ascii_upcase
+    | select($name == "" or (.type == $type and (.name | ascii_downcase) == $name))
+    | if .type == "SOA" then .
+      elif (.name | test("^$|[[:cntrl:]]")) or (.type | test("^$|[[:cntrl:]]"))
         or (.ttl | tostring | test("^[0-9]+$") | not)
         or (.records | type != "array") or any(.records[]; .content | type != "string")
-      then error("rrset") else . end
-    | select($name == "" or ((.name | ascii_downcase) == $name and .type == $type))
-    | .type as $type
-    | .active = [.records | to_entries[]
-        | select(.value.disabled != true)
-        | {index: .key, value: (.value.content | user_content($type))}]
+      then error("rrset")
+      else .type as $type
+        | .active = [.records | to_entries[]
+            | select(.value.disabled != true)
+            | {index: .key, value: (.value.content | user_content($type))}]
+      end
   ' <<< "$rrsets_json" 2>/dev/null || {
     printf -- "${MSG[dns.records_invalid]}\n" Selectel >&2
     return 1
@@ -1018,8 +1022,13 @@ selectel_list_records_json() {
 provider_list_records() {
   local rows
   rows="$(selectel_list_records_json "$1")" || return 1
+  # Лимит загрузки учитывает и служебную группу SOA.
+  # shellcheck disable=SC2034
+  DNS_PROVIDER_TOTAL="$(jq -s 'length' <<< "$rows")" || return 1
   jq -r '
-    "\(.type)\t\(.ttl)\t\(.name)\t\([.active[].value] | tojson)\t\([.active[].index] | tojson)"
+    select(.type != "SOA")
+    | ((.records | length) - (.active | length)) as $disabled
+    | "\(.type)\t\(.ttl)\t\(.name)\t\([.active[].value] | tojson)\t\([.active[].index] | tojson)\t\($disabled)"
   ' <<< "$rows"
 }
 
@@ -1168,10 +1177,21 @@ provider_delete_rrset() {
   local zone_id="$1"
   local name="$2"
   local type="$3"
-  local rrset_id
+  local rrset rrset_id disabled ttl body
 
-  rrset_id="$(selectel_find_rrset_id "$zone_id" "$name" "$type")" || return 1
-  selectel_api DELETE "/zones/${zone_id}/rrset/${rrset_id}" >/dev/null
+  case "${type^^}" in NS | SOA) return 1 ;; esac
+  rrset="$(selectel_get_rrset_json "$zone_id" "$name" "$type")" || return 1
+  rrset_id="$(jq -r '.id' <<< "$rrset")" || return 1
+  # При очистке удаляем только видимые значения, как и при удалении по одному.
+  disabled="$(jq -c '[.records[] | select(.disabled == true)]' <<< "$rrset")" || return 1
+  if [[ "$disabled" == "[]" ]]; then
+    selectel_api DELETE "/zones/${zone_id}/rrset/${rrset_id}" >/dev/null
+    return
+  fi
+  if jq -e '.active | length == 0' <<< "$rrset" >/dev/null; then return 0; fi
+  ttl="$(jq -r '.ttl' <<< "$rrset")" || return 1
+  body="$(selectel_record_body "$name" "$type" "$ttl" "$disabled")" || return 1
+  selectel_api PATCH "/zones/${zone_id}/rrset/${rrset_id}" "$body" >/dev/null
 }
 
 provider_delete_record_value() {
