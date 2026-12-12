@@ -3,8 +3,8 @@
 
 umask 077
 
-SELECTEL_SYNC_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RISH_HOME="${RISH_HOME:-/root/rish}"
+SELECTEL_SYNC_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || { return 1 2>/dev/null || exit 1; }
+RISH_HOME="${RISH_HOME:-$(cd -- "$SELECTEL_SYNC_SCRIPT_DIR/../.." && pwd -P)}"
 SELECTEL_CERTIFICATE_SCRIPT="${RISH_HOME}/scripts/certificates/selectel.sh"
 SELECTEL_SYNC_SERVICE="rish-selectel-certificates-sync.service"
 SELECTEL_SYNC_TIMER="rish-selectel-certificates-sync.timer"
@@ -19,20 +19,27 @@ declare -a SELECTEL_SYNC_PENDING_METADATA_FILES=()
 declare -a SELECTEL_SYNC_PENDING_ITEM_DIRS=()
 SELECTEL_SYNC_RUN_DIR=""
 SELECTEL_SYNC_ROLLBACK_ARMED=0
-SELECTEL_SYNC_KEEP_RUN_DIR=0
+SELECTEL_SYNC_RELOAD_ATTEMPTED=0
 
 if [[ ! -f "$SELECTEL_CERTIFICATE_SCRIPT" ]]; then
   SELECTEL_CERTIFICATE_SCRIPT="${SELECTEL_SYNC_SCRIPT_DIR}/selectel.sh"
 fi
 if [[ ! -f "$SELECTEL_CERTIFICATE_SCRIPT" ]]; then
-  echo "Не найден скрипт управления сертификатами Selectel." >&2
-  exit 1
+  RISH_LANG=ru
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    source "$RISH_HOME/rish_config.sh" >/dev/null || { return 1 2>/dev/null || exit 1; }
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" && rish_load_messages common &&
+    printf -- "${MSG[common.file_missing]}\n" "$SELECTEL_CERTIFICATE_SCRIPT" >&2
+  return 1 2>/dev/null || exit 1
 fi
 
-source "$SELECTEL_CERTIFICATE_SCRIPT"
+source "$SELECTEL_CERTIFICATE_SCRIPT" && rish_load_messages selectel_sync || { return 1 2>/dev/null || exit 1; }
 
 selectel_sync_log() {
-  printf '[RISH Selectel] %s\n' "$*"
+  local template="$1"
+  shift
+  printf -- "[RISH Selectel] $template\n" "$@"
 }
 
 selectel_sync_template_dir() {
@@ -51,7 +58,7 @@ selectel_sync_enable() {
   template_dir="$(selectel_sync_template_dir)"
   if [[ ! -f "${template_dir}/${SELECTEL_SYNC_SERVICE}" ||
     ! -f "${template_dir}/${SELECTEL_SYNC_TIMER}" ]]; then
-    echo "Не найдены шаблоны systemd для синхронизации сертификатов Selectel." >&2
+    printf '%s\n' "${MSG[selectel_sync.templates_missing]}" >&2
     return 1
   fi
 
@@ -64,7 +71,7 @@ selectel_sync_enable() {
   systemctl daemon-reload || return 1
   systemctl enable --now "$SELECTEL_SYNC_TIMER" || return 1
 
-  echo "Автоматическая синхронизация сертификатов Selectel включена."
+  printf '%s\n' "${MSG[selectel_sync.enabled]}"
   systemctl list-timers "$SELECTEL_SYNC_TIMER" --no-pager
 }
 
@@ -72,26 +79,7 @@ selectel_sync_disable() {
   selectel_cert_require_commands systemctl || return 1
 
   systemctl disable --now "$SELECTEL_SYNC_TIMER" || return 1
-  echo "Автоматическая синхронизация сертификатов Selectel выключена."
-}
-
-selectel_sync_collect_vhosts() {
-  local fullchain_file="$1"
-  local result_var="$2"
-  local -n result_ref="$result_var"
-  local vhost_file
-
-  result_ref=()
-  for vhost_file in /etc/httpd/conf.d/*-selectel-ssl.conf; do
-    [[ -f "$vhost_file" ]] || continue
-    selectel_cert_is_owned_vhost "$vhost_file" || continue
-    if awk -v fullchain_file="$fullchain_file" '
-      tolower($1)=="sslcertificatefile" && $2==fullchain_file {found=1}
-      END {exit !found}
-    ' "$vhost_file"; then
-      result_ref+=("$vhost_file")
-    fi
-  done
+  printf '%s\n' "${MSG[selectel_sync.disabled]}"
 }
 
 selectel_sync_validate_vhost_metadata_links() {
@@ -109,7 +97,7 @@ selectel_sync_validate_vhost_metadata_links() {
 
     fullchain_file="$(selectel_cert_apache_directive_value "$vhost_file" SSLCertificateFile)"
     if [[ "$fullchain_file" != "${RISH_SELECTEL_CERT_STORAGE_DIR}/"*/fullchain.pem ]]; then
-      selectel_sync_log "${vhost_file}: некорректный путь сертификата Selectel."
+      selectel_sync_log "${MSG[selectel_sync.invalid_path]}" "$vhost_file"
       status=1
       continue
     fi
@@ -118,14 +106,14 @@ selectel_sync_validate_vhost_metadata_links() {
     zone="${storage_dir#"${RISH_SELECTEL_CERT_STORAGE_DIR}/"}"
     if ! validate_domain "$zone" ||
       [[ "$storage_dir" != "$(selectel_cert_storage_dir "$zone")" ]]; then
-      selectel_sync_log "${vhost_file}: не удалось определить DNS-зону сертификата Selectel."
+      selectel_sync_log "${MSG[selectel_sync.invalid_zone]}" "$vhost_file"
       status=1
       continue
     fi
 
     metadata_file="$(selectel_cert_metadata_file "$zone")"
     if ! selectel_cert_is_owned_metadata "$metadata_file"; then
-      selectel_sync_log "${vhost_file}: не найдены metadata RISH Selectel ${metadata_file}."
+      selectel_sync_log "${MSG[selectel_sync.missing_link]}" "$vhost_file" "$metadata_file"
       status=1
       continue
     fi
@@ -136,12 +124,12 @@ selectel_sync_validate_vhost_metadata_links() {
       [[ "${SELECTEL_CERT_ZONE:-}" == "$zone" ]] || exit 1
       printf '%s' "${SELECTEL_CERT_FULLCHAIN:-}"
     )" || {
-      selectel_sync_log "${vhost_file}: не удалось проверить metadata ${metadata_file}."
+      selectel_sync_log "${MSG[selectel_sync.unverified_link]}" "$vhost_file" "$metadata_file"
       status=1
       continue
     }
     if [[ "$metadata_fullchain" != "$fullchain_file" ]]; then
-      selectel_sync_log "${vhost_file}: metadata ${metadata_file} ссылаются на другой сертификат."
+      selectel_sync_log "${MSG[selectel_sync.other_link]}" "$vhost_file" "$metadata_file"
       status=1
     fi
   done
@@ -158,7 +146,6 @@ selectel_sync_installed_bundle_needs_update() {
   local remote_version="$6"
   local remote_knox_cert_id="$7"
   local certificate_fingerprint
-  local fullchain_fingerprint
   local key_fingerprint
 
   [[ "$current_version" == "$remote_version" ]] || return 0
@@ -168,17 +155,12 @@ selectel_sync_installed_bundle_needs_update() {
     -s "$fullchain_file" &&
     -s "$private_key_file" ]] || return 0
   openssl x509 -in "${storage_dir}/cert.pem" -checkend 604800 -noout >/dev/null 2>&1 || return 0
-  openssl crl2pkcs7 -nocrl -certfile "$fullchain_file" 2>/dev/null |
-    openssl pkcs7 -print_certs -noout >/dev/null 2>&1 || return 0
-  openssl crl2pkcs7 -nocrl -certfile "${storage_dir}/chain.pem" 2>/dev/null |
-    openssl pkcs7 -print_certs -noout >/dev/null 2>&1 || return 0
-
-  certificate_fingerprint="$(selectel_cert_public_key_fingerprint certificate "${storage_dir}/cert.pem")"
-  fullchain_fingerprint="$(selectel_cert_public_key_fingerprint certificate "$fullchain_file")"
-  key_fingerprint="$(selectel_cert_public_key_fingerprint private_key "$private_key_file")"
-  [[ -n "$certificate_fingerprint" &&
-    "$certificate_fingerprint" == "$fullchain_fingerprint" &&
-    "$certificate_fingerprint" == "$key_fingerprint" ]] || return 0
+  openssl verify -partial_chain -trusted "$storage_dir/chain.pem" "$storage_dir/cert.pem" >/dev/null 2>&1 || return 0
+  # Apache читает весь комплект. Старые версии RISH добавляли пустую строку между частями.
+  cmp -s <(awk 'NF' "$storage_dir/cert.pem" "$storage_dir/chain.pem") <(awk 'NF' "$fullchain_file") || return 0
+  certificate_fingerprint="$(selectel_cert_public_key_fingerprint certificate "${storage_dir}/cert.pem")" || return 0
+  key_fingerprint="$(selectel_cert_public_key_fingerprint private_key "$private_key_file")" || return 0
+  [[ -n "$certificate_fingerprint" && "$certificate_fingerprint" == "$key_fingerprint" ]] || return 0
 
   return 1
 }
@@ -189,11 +171,11 @@ selectel_sync_restore_bundle() {
   local metadata_file="$3"
   local status=0
 
-  selectel_cert_restore_file "${backup_dir}/cert.pem" "${storage_dir}/cert.pem" 644 || status=1
-  selectel_cert_restore_file "${backup_dir}/chain.pem" "${storage_dir}/chain.pem" 644 || status=1
-  selectel_cert_restore_file "${backup_dir}/fullchain.pem" "${storage_dir}/fullchain.pem" 644 || status=1
-  selectel_cert_restore_file "${backup_dir}/privkey.pem" "${storage_dir}/privkey.pem" 600 || status=1
-  selectel_cert_restore_file "${backup_dir}/metadata.conf" "$metadata_file" 600 || status=1
+  selectel_cert_restore_file "${backup_dir}/cert.pem" "${storage_dir}/cert.pem" || status=1
+  selectel_cert_restore_file "${backup_dir}/chain.pem" "${storage_dir}/chain.pem" || status=1
+  selectel_cert_restore_file "${backup_dir}/fullchain.pem" "${storage_dir}/fullchain.pem" || status=1
+  selectel_cert_restore_file "${backup_dir}/privkey.pem" "${storage_dir}/privkey.pem" || status=1
+  selectel_cert_restore_file "${backup_dir}/metadata.conf" "$metadata_file" || status=1
   return "$status"
 }
 
@@ -220,7 +202,7 @@ selectel_sync_prepare_bundle() {
   local -a vhost_names=()
 
   if ! selectel_cert_is_owned_metadata "$metadata_file"; then
-    selectel_sync_log "Пропуск ${metadata_file}: metadata не принадлежит RISH."
+    selectel_sync_log "${MSG[selectel.foreign]}" "$metadata_file"
     return 1
   fi
 
@@ -234,7 +216,7 @@ selectel_sync_prepare_bundle() {
     SELECTEL_CERT_FULLCHAIN \
     SELECTEL_CERT_PRIVATE_KEY
   source "$metadata_file" >/dev/null 2>&1 || {
-    selectel_sync_log "Не удалось прочитать ${metadata_file}."
+    selectel_sync_log "${MSG[selectel.read_failed]}" "$metadata_file"
     return 1
   }
 
@@ -249,21 +231,24 @@ selectel_sync_prepare_bundle() {
 
   if ! validate_domain "$zone" ||
     [[ "$metadata_file" != "$(selectel_cert_metadata_file "$zone")" ]] ||
-    [[ "$storage_dir" != "$(selectel_cert_storage_dir "$zone")" ]] ||
+    [[ -L "$storage_dir" || "$storage_dir" != "$(selectel_cert_storage_dir "$zone")" ]] ||
     [[ "$fullchain_file" != "${storage_dir}/fullchain.pem" ]] ||
     [[ "$private_key_file" != "${storage_dir}/privkey.pem" ]] ||
     [[ -z "$certificate_id" || -z "$dns_config" ]]; then
-    selectel_sync_log "Некорректные metadata сертификата ${metadata_file}; комплект оставлен без изменений."
+    selectel_sync_log "${MSG[selectel_sync.invalid_metadata]}" "$metadata_file"
     return 1
   fi
 
-  selectel_sync_collect_vhosts "$fullchain_file" vhost_files
+  selectel_cert_collect_other_references "$fullchain_file" '' vhost_files || return 1
   if ((${#vhost_files[@]} == 0)); then
-    selectel_sync_log "Для ${zone} не найден активный RISH Selectel vhost; синхронизация пропущена."
+    selectel_sync_log "${MSG[selectel_sync.no_vhost]}" "$zone"
     return 0
   fi
+  for vhost_file in "${vhost_files[@]}"; do
+    selectel_cert_check_shared_vhost "$vhost_file" "$fullchain_file" || return 1
+  done
   if [[ ! -f "$dns_config" ]]; then
-    selectel_sync_log "Для ${zone} не найдены сохранённые credentials Selectel: ${dns_config}."
+    selectel_sync_log "${MSG[selectel_sync.credentials_missing]}" "$zone" "$dns_config"
     return 1
   fi
 
@@ -276,7 +261,7 @@ selectel_sync_prepare_bundle() {
     SELECTEL_TOKEN \
     SELECTEL_TOKEN_EXPIRES_EPOCH
   source "$dns_config" >/dev/null 2>&1 || {
-    selectel_sync_log "Не удалось прочитать credentials Selectel для ${zone}."
+    selectel_sync_log "${MSG[selectel_sync.credentials_read]}" "$zone"
     return 1
   }
   if [[ "${DNS_PROVIDER:-}" != "selectel" ||
@@ -284,16 +269,16 @@ selectel_sync_prepare_bundle() {
     -z "${SELECTEL_PASSWORD:-}" ||
     -z "${SELECTEL_ACCOUNT_ID:-}" ||
     -z "${SELECTEL_PROJECT_NAME:-}" ]]; then
-    selectel_sync_log "Credentials Selectel для ${zone} заполнены не полностью."
+    selectel_sync_log "${MSG[selectel_sync.credentials_incomplete]}" "$zone"
     return 1
   fi
 
   SELECTEL_CERT_ZONE="$zone"
   SELECTEL_CERT_DNS_CONFIG="$dns_config"
   DNS_DOMAIN="$zone"
-  load_provider selectel
+  load_provider selectel || return 1
   provider_auth || {
-    selectel_sync_log "Не удалось авторизоваться в Selectel для ${zone}."
+    selectel_sync_log "${MSG[selectel_sync.auth_failed]}" "$zone"
     return 1
   }
 
@@ -301,39 +286,42 @@ selectel_sync_prepare_bundle() {
   mkdir -p "$item_dir" || return 1
   list_file="${item_dir}/certificates.json"
   selectel_cert_list_to_file "$list_file" || {
-    selectel_sync_log "Не удалось получить список сертификатов Selectel для ${zone}."
+    selectel_sync_log "${MSG[selectel_sync.list_failed]}" "$zone"
     return 1
   }
-  certificate_json="$(
-    jq -c --arg certificate_id "$certificate_id" \
-      '.items[]? | select(((.id // "") | tostring) == $certificate_id)' \
-      "$list_file" | head -n 1
-  )"
-  if [[ -z "$certificate_json" ]]; then
-    selectel_sync_log "Сертификат ${certificate_id} для ${zone} больше не найден в Selectel."
+  if ! certificate_json="$(jq -ec --arg certificate_id "$certificate_id" '
+      select(.items | type == "array") |
+      first(.items[] | select(((.id // "") | tostring) == $certificate_id)) // {}
+    ' "$list_file" 2>/dev/null)"; then
+    selectel_sync_log "${MSG[selectel.invalid_list]}"
+    return 1
+  fi
+  if [[ "$certificate_json" == '{}' ]]; then
+    selectel_sync_log "${MSG[selectel_sync.not_found]}" "$certificate_id" "$zone"
     return 1
   fi
 
-  status="$(jq -r '(.status // "") | ascii_upcase' <<< "$certificate_json")"
+  status="$(jq -r '(.status // "") | tostring | ascii_upcase' <<< "$certificate_json")"
   case "$status" in
     ACTIVE|RENEWING|ISSUED)
       ;;
     *)
-      selectel_sync_log "Сертификат ${certificate_id} для ${zone} имеет статус ${status:-UNKNOWN}; обновление пропущено."
+      selectel_sync_log "${MSG[selectel_sync.unavailable]}" "$certificate_id" "$zone" "${status:-${MSG[common.unknown]}}"
       return 1
       ;;
   esac
   remote_version="$(jq -r '(.version // 0) | tostring' <<< "$certificate_json")"
   remote_knox_cert_id="$(jq -r '.knox_cert_id // empty' <<< "$certificate_json")"
   if [[ -z "$remote_knox_cert_id" ]]; then
-    selectel_sync_log "У сертификата ${certificate_id} для ${zone} отсутствует Knox ID."
+    selectel_sync_log "${MSG[selectel_sync.missing_id]}" "$certificate_id" "$zone"
     return 1
   fi
 
   for vhost_file in "${vhost_files[@]}"; do
-    selectel_cert_collect_vhost_names "$vhost_file" vhost_names
-    if ! selectel_cert_json_covers_names "$certificate_json" vhost_names; then
-      selectel_sync_log "Сертификат ${certificate_id} больше не покрывает все имена ${vhost_file}."
+    if ! selectel_cert_collect_vhost_names "$vhost_file" vhost_names ||
+      ((${#vhost_names[@]} == 0)) ||
+      ! selectel_cert_json_covers_names "$certificate_json" vhost_names; then
+      selectel_sync_log "${MSG[selectel_sync.names_mismatch]}" "$certificate_id" "$vhost_file"
       return 1
     fi
   done
@@ -346,13 +334,13 @@ selectel_sync_prepare_bundle() {
     "$current_knox_cert_id" \
     "$remote_version" \
     "$remote_knox_cert_id"; then
-    selectel_sync_log "Сертификат для ${zone} актуален."
+    selectel_sync_log "${MSG[selectel_sync.current]}" "$zone"
     return 0
   fi
 
-  selectel_sync_log "Получена новая версия сертификата для ${zone}; проверяем комплект."
+  selectel_sync_log "${MSG[selectel_sync.checking]}" "$zone"
   selectel_cert_download "$certificate_json" "${vhost_files[0]}" "$item_dir" || {
-    selectel_sync_log "Не удалось скачать или проверить сертификат для ${zone}."
+    selectel_sync_log "${MSG[selectel_sync.download_failed]}" "$zone"
     return 1
   }
   for vhost_file in "${vhost_files[@]:1}"; do
@@ -362,7 +350,7 @@ selectel_sync_prepare_bundle() {
       "${item_dir}/privkey.pem" \
       "$vhost_file" \
       "$certificate_json" || {
-      selectel_sync_log "Новый сертификат для ${zone} не подходит к ${vhost_file}."
+      selectel_sync_log "${MSG[selectel_sync.invalid_download]}" "$zone" "$vhost_file"
       return 1
     }
   done
@@ -395,18 +383,19 @@ selectel_sync_install_prepared_bundles() {
       selectel_cert_backup_file "${storage_dir}/fullchain.pem" "${backup_dir}/fullchain.pem" &&
       selectel_cert_backup_file "${storage_dir}/privkey.pem" "${backup_dir}/privkey.pem" &&
       selectel_cert_backup_file "$metadata_file" "${backup_dir}/metadata.conf" || {
-        selectel_sync_log "Не удалось создать резервную копию сертификата для ${zone}."
+        selectel_sync_log "${MSG[selectel_sync.backup_failed]}" "$zone"
         return 1
       }
 
-    SELECTEL_SYNC_CHANGED_ZONES+=("$zone")
+    # Обработчик сигнала учитывает комплект только после регистрации всех путей отката.
     SELECTEL_SYNC_CHANGED_STORAGE_DIRS+=("$storage_dir")
     SELECTEL_SYNC_CHANGED_METADATA_FILES+=("$metadata_file")
     SELECTEL_SYNC_CHANGED_BACKUP_DIRS+=("$backup_dir")
+    SELECTEL_SYNC_CHANGED_ZONES+=("$zone")
     SELECTEL_SYNC_ROLLBACK_ARMED=1
 
     mkdir -p "$storage_dir" || {
-      selectel_sync_log "Не удалось создать каталог сертификата для ${zone}."
+      selectel_sync_log "${MSG[selectel_sync.directory_failed]}" "$zone"
       return 1
     }
     chmod 700 "$RISH_SELECTEL_CERT_STORAGE_DIR" "$storage_dir" 2>/dev/null || true
@@ -415,7 +404,7 @@ selectel_sync_install_prepared_bundles() {
       install -m 644 -o root -g root "${item_dir}/fullchain.pem" "${storage_dir}/fullchain.pem" &&
       install -m 600 -o root -g root "${item_dir}/privkey.pem" "${storage_dir}/privkey.pem" &&
       install -m 600 -o root -g root "${item_dir}/metadata.conf" "$metadata_file" || {
-        selectel_sync_log "Не удалось установить новую версию сертификата для ${zone}."
+        selectel_sync_log "${MSG[selectel_sync.install_failed]}" "$zone"
         return 1
       }
 
@@ -435,32 +424,36 @@ selectel_sync_rollback_all() {
       "${SELECTEL_SYNC_CHANGED_STORAGE_DIRS[$index]}" \
       "${SELECTEL_SYNC_CHANGED_METADATA_FILES[$index]}" || status=1
   done
-  if ((status == 0)); then
-    SELECTEL_SYNC_ROLLBACK_ARMED=0
+  if ((status != 0)); then
+    selectel_sync_log "${MSG[selectel.rollback_failed]}"
+    return 1
   fi
-  return "$status"
+  if ((SELECTEL_SYNC_RELOAD_ATTEMPTED)) && ! { apachectl configtest && systemctl reload httpd; }; then
+    selectel_sync_log "${MSG[selectel_sync.reload_restore_failed]}"
+    return 1
+  fi
+  SELECTEL_SYNC_ROLLBACK_ARMED=0
+}
+
+selectel_sync_finish_run() {
+  # Не прерываем восстановление повторным сигналом. Копии удаляем только после полного отката.
+  trap '' INT TERM HUP
+  if ((SELECTEL_SYNC_ROLLBACK_ARMED)) && ! selectel_sync_rollback_all; then
+    selectel_sync_log "${MSG[selectel.backups_kept]}" "$SELECTEL_SYNC_RUN_DIR"
+  else
+    rm -rf -- "$SELECTEL_SYNC_RUN_DIR"
+  fi
+  SELECTEL_SYNC_RUN_DIR=""
+  trap - INT TERM HUP
 }
 
 selectel_sync_abort() {
-  trap - INT TERM HUP
-  selectel_sync_log "Синхронизация прервана системным сигналом."
-
-  if [[ "$SELECTEL_SYNC_ROLLBACK_ARMED" -eq 1 ]]; then
-    selectel_sync_log "Восстанавливаем прежние версии сертификатов."
-    if selectel_sync_rollback_all; then
-      apachectl configtest >/dev/null 2>&1 && systemctl reload httpd >/dev/null 2>&1 || true
-    else
-      SELECTEL_SYNC_KEEP_RUN_DIR=1
-      selectel_sync_log "Откат выполнен не полностью; Apache не перезагружен."
-    fi
+  trap '' INT TERM HUP
+  selectel_sync_log "${MSG[selectel_sync.interrupted]}"
+  if ((SELECTEL_SYNC_ROLLBACK_ARMED)); then
+    selectel_sync_log "${MSG[selectel_sync.restoring]}"
   fi
-  if [[ -n "$SELECTEL_SYNC_RUN_DIR" ]]; then
-    if [[ "$SELECTEL_SYNC_KEEP_RUN_DIR" -eq 1 ]]; then
-      selectel_sync_log "Резервные копии сохранены в ${SELECTEL_SYNC_RUN_DIR}."
-    else
-      rm -rf -- "$SELECTEL_SYNC_RUN_DIR"
-    fi
-  fi
+  selectel_sync_finish_run
   exit 1
 }
 
@@ -470,11 +463,10 @@ selectel_sync_run() {
   local status=0
   local result_index=0
   local lock_fd
-  local -a metadata_files=()
 
   selectel_cert_require_commands \
     apachectl \
-    base64 \
+    cmp \
     curl \
     flock \
     install \
@@ -484,22 +476,22 @@ selectel_sync_run() {
     systemctl || return 1
 
   exec {lock_fd}> "$RISH_SELECTEL_CERT_LOCK_FILE" || {
-    selectel_sync_log "Не удалось открыть lock-файл ${RISH_SELECTEL_CERT_LOCK_FILE}."
+    selectel_sync_log "${MSG[selectel.lock_open_failed]}" "$RISH_SELECTEL_CERT_LOCK_FILE"
     return 1
   }
   if ! flock -n "$lock_fd"; then
-    selectel_sync_log "Другая операция с сертификатами Selectel уже выполняется; запуск пропущен."
+    exec {lock_fd}>&-
+    selectel_sync_log "${MSG[selectel_sync.lock_busy]}"
     return 0
   fi
 
   run_dir="$(mktemp -d)" || {
+    selectel_sync_log "${MSG[common.temp_dir_failed]}"
     flock -u "$lock_fd"
     exec {lock_fd}>&-
     return 1
   }
   SELECTEL_SYNC_RUN_DIR="$run_dir"
-  trap selectel_sync_abort INT TERM HUP
-  chmod 700 "$run_dir" 2>/dev/null || true
   SELECTEL_SYNC_CHANGED_ZONES=()
   SELECTEL_SYNC_CHANGED_STORAGE_DIRS=()
   SELECTEL_SYNC_CHANGED_METADATA_FILES=()
@@ -509,75 +501,52 @@ selectel_sync_run() {
   SELECTEL_SYNC_PENDING_METADATA_FILES=()
   SELECTEL_SYNC_PENDING_ITEM_DIRS=()
   SELECTEL_SYNC_ROLLBACK_ARMED=0
-  SELECTEL_SYNC_KEEP_RUN_DIR=0
+  SELECTEL_SYNC_RELOAD_ATTEMPTED=0
+  trap selectel_sync_abort INT TERM HUP
 
-  shopt -s nullglob
-  metadata_files=("${RISH_SELECTEL_CERT_CONFIG_DIR}"/*.conf)
-  shopt -u nullglob
   selectel_sync_validate_vhost_metadata_links || status=1
-  if ((${#metadata_files[@]} == 0)); then
-    if ((status == 0)); then
-      selectel_sync_log "Локальные сертификаты Selectel не найдены."
-    else
-      selectel_sync_log "Для установленных Selectel-vhost отсутствуют корректные metadata."
-    fi
-    trap - INT TERM HUP
-    rm -rf -- "$run_dir"
-    SELECTEL_SYNC_RUN_DIR=""
-    flock -u "$lock_fd"
-    exec {lock_fd}>&-
-    return "$status"
-  fi
-
-  for metadata_file in "${metadata_files[@]}"; do
-    ((result_index++))
+  for metadata_file in "$RISH_SELECTEL_CERT_CONFIG_DIR"/*.conf; do
+    [[ -f "$metadata_file" ]] || continue
+    ((++result_index))
     selectel_sync_prepare_bundle "$metadata_file" "$run_dir" "$result_index" || status=1
   done
+  if ((result_index == 0)); then
+    if ((status == 0)); then
+      selectel_sync_log "${MSG[selectel_sync.none]}"
+    else
+      selectel_sync_log "${MSG[selectel_sync.metadata_missing]}"
+    fi
+  fi
 
   if ((${#SELECTEL_SYNC_PENDING_ZONES[@]} > 0)); then
     if ! selectel_sync_install_prepared_bundles; then
-      selectel_sync_log "Не удалось установить подготовленные сертификаты; восстанавливаем прежние версии."
-      if ! selectel_sync_rollback_all; then
-        SELECTEL_SYNC_KEEP_RUN_DIR=1
-        selectel_sync_log "Откат выполнен не полностью; резервные копии будут сохранены."
+      if ((SELECTEL_SYNC_ROLLBACK_ARMED)); then
+        selectel_sync_log "${MSG[selectel_sync.restoring]}"
       fi
       status=1
     elif ! apachectl configtest; then
-      selectel_sync_log "Apache не принял обновлённые сертификаты; восстанавливаем прежние версии."
-      if ! selectel_sync_rollback_all; then
-        SELECTEL_SYNC_KEEP_RUN_DIR=1
-        selectel_sync_log "Откат выполнен не полностью; резервные копии будут сохранены."
-      fi
-      status=1
-    elif ! systemctl reload httpd; then
-      selectel_sync_log "Не удалось перезагрузить Apache; восстанавливаем прежние версии сертификатов."
-      if selectel_sync_rollback_all; then
-        apachectl configtest >/dev/null 2>&1 && systemctl reload httpd >/dev/null 2>&1 || true
-      else
-        SELECTEL_SYNC_KEEP_RUN_DIR=1
-        selectel_sync_log "Откат выполнен не полностью; Apache повторно не перезагружен."
-      fi
+      selectel_sync_log "${MSG[selectel.config_failed]}"
       status=1
     else
-      selectel_sync_log "Apache перечитал обновлённые сертификаты: ${SELECTEL_SYNC_CHANGED_ZONES[*]}."
-      SELECTEL_SYNC_ROLLBACK_ARMED=0
+      SELECTEL_SYNC_RELOAD_ATTEMPTED=1
+      if ! systemctl reload httpd; then
+        selectel_sync_log "${MSG[selectel.reload_failed]}"
+        status=1
+      else
+        SELECTEL_SYNC_ROLLBACK_ARMED=0
+        selectel_sync_log "${MSG[selectel_sync.updated]}" "${SELECTEL_SYNC_CHANGED_ZONES[*]}"
+      fi
     fi
   fi
 
-  trap - INT TERM HUP
-  if [[ "$SELECTEL_SYNC_KEEP_RUN_DIR" -eq 1 ]]; then
-    selectel_sync_log "Резервные копии сохранены в ${run_dir}."
-  else
-    rm -rf -- "$run_dir"
-  fi
-  SELECTEL_SYNC_RUN_DIR=""
+  selectel_sync_finish_run
   flock -u "$lock_fd"
   exec {lock_fd}>&-
   return "$status"
 }
 
 main() {
-  local command="${1:-run}"
+  local command="${1:-run}" status=0
 
   case "$command" in
     run)
@@ -590,12 +559,14 @@ main() {
       selectel_sync_disable
       ;;
     status)
-      systemctl is-enabled "$SELECTEL_SYNC_TIMER"
-      systemctl is-active "$SELECTEL_SYNC_TIMER"
-      systemctl list-timers "$SELECTEL_SYNC_TIMER" --no-pager
+      selectel_cert_require_commands systemctl || return 1
+      systemctl is-enabled "$SELECTEL_SYNC_TIMER" || status=1
+      systemctl is-active "$SELECTEL_SYNC_TIMER" || status=1
+      systemctl list-timers "$SELECTEL_SYNC_TIMER" --no-pager || status=1
+      return "$status"
       ;;
     *)
-      echo "Неизвестная команда: ${command}." >&2
+      printf -- "${MSG[common.unknown_command]}\n" "$command" >&2
       return 1
       ;;
   esac

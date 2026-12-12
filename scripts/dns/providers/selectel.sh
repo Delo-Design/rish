@@ -228,24 +228,15 @@ provider_import_rrset_limit() {
 }
 
 provider_check_config() {
-  local missing=0
+  local missing=0 key label
 
-  if [[ -z "${SELECTEL_USERNAME:-}" ]]; then
-    echo -e "Не задан ${YELLOW}SELECTEL_USERNAME${WHITE}." >&2
-    missing=1
-  fi
-  if [[ -z "${SELECTEL_PASSWORD:-}" ]]; then
-    echo -e "Не задан ${YELLOW}SELECTEL_PASSWORD${WHITE}." >&2
-    missing=1
-  fi
-  if [[ -z "${SELECTEL_ACCOUNT_ID:-}" ]]; then
-    echo -e "Не задан ${YELLOW}SELECTEL_ACCOUNT_ID${WHITE}." >&2
-    missing=1
-  fi
-  if [[ -z "${SELECTEL_PROJECT_NAME:-}" ]]; then
-    echo -e "Не задан ${YELLOW}SELECTEL_PROJECT_NAME${WHITE}." >&2
-    missing=1
-  fi
+  for key in SELECTEL_USERNAME SELECTEL_PASSWORD SELECTEL_ACCOUNT_ID SELECTEL_PROJECT_NAME; do
+    if [[ -z "${!key:-}" ]]; then
+      printf -v label '%b%s%b' "$YELLOW" "$key" "$WHITE"
+      dns_provider_error selectel_auth.unset "$label"
+      missing=1
+    fi
+  done
 
   ((missing == 0))
 }
@@ -391,11 +382,14 @@ selectel_print_api_error_body() {
   local error_value
   local description
   local location
+  local label
 
   [[ -s "$response_file" ]] || return 0
 
-  if ! jq -e . "$response_file" >/dev/null 2>&1; then
-    sed -n '1,20p' "$response_file" >&2
+  # Ответ при ошибке загрузки сертификата может содержать закрытый ключ.
+  # В журнал попадают только известные поля ошибки, не исходное тело ответа.
+  if ! jq -e 'type == "object"' "$response_file" >/dev/null 2>&1; then
+    dns_provider_error selectel_auth.unknown_response
     return 0
   fi
 
@@ -404,7 +398,7 @@ selectel_print_api_error_body() {
     elif (.error | type) == "string" then .error
     elif (.error | type) == "object" then (.error.title // empty)
     else empty
-    end
+    end | strings
   ' "$response_file")"
   description="$(jq -r '
     if type != "object" then empty
@@ -413,21 +407,23 @@ selectel_print_api_error_body() {
       // .message
       // (if (.error | type) == "object" then .error.message else empty end)
       // empty
-    end
+    end | strings
   ' "$response_file")"
-  location="$(jq -r 'if type == "object" then (.location // empty) else empty end' "$response_file")"
+  location="$(jq -r 'if type == "object" then (.location // empty) else empty end | strings' "$response_file")"
 
   if [[ -n "$error_value" ]]; then
-    printf 'Ошибка: %b%s%b\n' "$YELLOW" "$error_value" "$WHITE" >&2
+    printf -v label '%b%s%b' "$YELLOW" "$error_value" "$WHITE"
+    dns_provider_error selectel_auth.error "$label"
   fi
   if [[ -n "$description" ]]; then
-    printf 'Описание: %s\n' "$description" >&2
+    dns_provider_error selectel_auth.description "$description"
   fi
   if [[ -n "$location" ]]; then
-    printf 'Поле: %b%s%b\n' "$YELLOW" "$location" "$WHITE" >&2
+    printf -v label '%b%s%b' "$YELLOW" "$location" "$WHITE"
+    dns_provider_error selectel_auth.field "$label"
   fi
   if [[ -z "${error_value}${description}${location}" ]]; then
-    sed -n '1,20p' "$response_file" >&2
+    dns_provider_error selectel_auth.unknown_response
   fi
 }
 
@@ -443,6 +439,7 @@ selectel_fetch_token() {
   local token
   local expires_at
   local expires_epoch
+  local label
 
   headers_file="$(mktemp)" || return 1
   body_file="$(mktemp)" || {
@@ -463,7 +460,7 @@ selectel_fetch_token() {
     -d "$body" \
     "$SELECTEL_IDENTITY_URL")" || {
     rm -f "$headers_file" "$body_file"
-    echo -e "Не удалось получить ${YELLOW}IAM token Selectel${WHITE}." >&2
+    dns_provider_error selectel_auth.request_failed 'Selectel Identity API'
     return 1
   }
 
@@ -471,15 +468,17 @@ selectel_fetch_token() {
     rm -f "$headers_file" "$body_file"
     if [[ "$token_scope" == "account" ]]; then
       DNS_PROVIDER_ERROR="account_access_denied"
-      echo -e "Не удалось получить токен уровня аккаунта Selectel. Проверьте, что ${YELLOW}service user${WHITE} имеет роль ${YELLOW}member${WHITE} с областью доступа ${YELLOW}Аккаунт${WHITE}." >&2
+      printf -v label '%bmember%b' "$YELLOW" "$WHITE"
+      dns_provider_error selectel_auth.account_denied "$label"
     else
       DNS_PROVIDER_ERROR="auth_failed"
-      echo -e "Selectel не принял данные авторизации: проверьте ${YELLOW}service user${WHITE}, пароль и ${YELLOW}Account ID${WHITE}." >&2
+      dns_provider_error selectel_auth.auth_failed
     fi
     return 11
   fi
   if [[ ! "$http_code" =~ ^2 ]]; then
-    echo -e "${YELLOW}Selectel Identity API${WHITE} вернул HTTP ${YELLOW}${http_code}${WHITE}." >&2
+    printf -v label '%b%s%b' "$YELLOW" "$http_code" "$WHITE"
+    dns_provider_error selectel_auth.http 'Selectel Identity API' "$label"
     selectel_print_api_error_body "$body_file"
     rm -f "$headers_file" "$body_file"
     return 1
@@ -491,13 +490,19 @@ selectel_fetch_token() {
   fi
 
   token="$(
-    awk 'BEGIN {IGNORECASE=1} /^X-Subject-Token:/ {sub(/\r$/, "", $0); print substr($0, index($0, ":") + 2)}' "$headers_file" | tail -n 1
+    awk 'tolower($0) ~ /^x-subject-token:/ {
+      sub(/^[^:]*:[ \t]*/, "")
+      sub(/[ \t\r]+$/, "")
+      token = $0
+    }
+    END { print token }' "$headers_file"
   )"
   expires_at="$(jq -r '.token.expires_at // empty' "$body_file" 2>/dev/null)"
   rm -f "$headers_file" "$body_file"
 
   if [[ -z "$token" ]]; then
-    echo -e "Ответ ${YELLOW}Selectel Identity API${WHITE} не содержит ${YELLOW}X-Subject-Token${WHITE}." >&2
+    printf -v label '%bX-Subject-Token%b' "$YELLOW" "$WHITE"
+    dns_provider_error selectel_auth.no_token 'Selectel Identity API' "$label"
     return 1
   fi
 

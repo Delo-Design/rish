@@ -1,0 +1,12 @@
+# shellcheck shell=bash disable=SC2034,SC2154
+MSG[selectel_auth.provider_not_found]='DNS provider %s was not found.'
+MSG[selectel_auth.unset]='Parameter %s is not set.'
+MSG[selectel_auth.request_failed]='Could not send a request to %s.'
+MSG[selectel_auth.account_denied]='Could not obtain an account-level Selectel token. Check that the service user has the %s role with Account scope.'
+MSG[selectel_auth.auth_failed]='Selectel rejected the credentials. Check the service username, password and Account ID.'
+MSG[selectel_auth.http]='%s returned HTTP %s.'
+MSG[selectel_auth.no_token]='The %s response does not contain the %s header.'
+MSG[selectel_auth.error]='Error: %s'
+MSG[selectel_auth.description]='Description: %s'
+MSG[selectel_auth.field]='Field: %s'
+MSG[selectel_auth.unknown_response]='The API response does not include an error description.'

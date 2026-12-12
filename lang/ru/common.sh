@@ -46,6 +46,7 @@ MSG[common.check_status]='Проверьте состояние: %s'
 MSG[common.backup_file]='Резервная копия: %s'
 MSG[common.file_missing]='Файл %s не существует.'
 MSG[common.command_missing]='Не найдена команда: %s'
+MSG[common.unknown_command]='Неизвестная команда: %s.'
 MSG[common.root_required]='Запустите от root.'
 MSG[common.dns_unchanged]='Настройки DNS не изменены.'
 

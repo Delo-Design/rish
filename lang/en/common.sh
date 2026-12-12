@@ -46,6 +46,7 @@ MSG[common.check_status]='Check the service status: %s'
 MSG[common.backup_file]='Backup file: %s'
 MSG[common.file_missing]='File %s does not exist.'
 MSG[common.command_missing]='Command not found: %s'
+MSG[common.unknown_command]='Unknown command: %s.'
 MSG[common.root_required]='Run this command as root.'
 MSG[common.dns_unchanged]='DNS settings unchanged.'
 

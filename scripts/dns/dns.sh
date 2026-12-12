@@ -429,13 +429,36 @@ activate_saved_provider_config() {
   chmod 600 "$config_file" 2>/dev/null || true
 }
 
+# Сертификаты уже загрузили словарь. При прямом запуске DNS читаем его только
+# для диагностики, не меняя конфигурацию и переменные вызывающего скрипта.
+dns_provider_error() (
+  local key="$1"
+  shift
+  if ! declare -F rish_load_messages >/dev/null || ! declare -p MSG &>/dev/null; then
+    local RISH_HOME="${RISH_HOME:-/root/rish}" RISH_LANG=ru
+    [[ -f "$RISH_HOME/scripts/i18n.sh" ]] || RISH_HOME="$SCRIPT_DIR/../.."
+    if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+      # shellcheck source=/dev/null
+      source "$RISH_HOME/rish_config.sh" >/dev/null || return 1
+    fi
+    # shellcheck source=scripts/i18n.sh
+    source "$RISH_HOME/scripts/i18n.sh" || return 1
+  fi
+  [[ -n "${MSG[$key]:-}" ]] || rish_load_messages selectel_auth || return 1
+  printf -- "${MSG[$key]}\n" "$@" >&2
+)
+
 load_provider() {
   local provider="$1"
   local provider_file="${SCRIPT_DIR}/providers/${provider}.sh"
 
-  if [[ ! -f "$provider_file" ]]; then
-    fail "Provider ${provider} не найден."
+  if [[ ! -f "$provider_file" || ! -r "$provider_file" ]]; then
+    dns_provider_error selectel_auth.provider_not_found "$provider"
+    [[ "${DNS_SKIP_MAIN:-0}" == 1 ]] && return 1
+    wait_for_enter
+    exit 1
   fi
+  # shellcheck source=/dev/null
   source "$provider_file"
 }
 
