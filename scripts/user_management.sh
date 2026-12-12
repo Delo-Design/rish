@@ -3,17 +3,26 @@
 RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || exit 1
 export RISH_HOME
 
+RISH_LANG=ru
+if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+  source "$RISH_HOME/rish_config.sh" || exit 1
+fi
+source "$RISH_HOME/scripts/i18n.sh" || exit 1
+rish_load_messages common || exit 1
+rish_load_messages mc_menu || exit 1
+rish_load_messages user_management || exit 1
+
 # These color globals are used by the sourced user-management modules.
 # shellcheck disable=SC2034
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-LRED='\033[1;31m'
-VIOLET='\033[0;35m'
-WHITE='\033[0m'
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+LRED=$'\033[1;31m'
+VIOLET=$'\033[0;35m'
+WHITE=$'\033[0m'
 # Used by scripts/delete_user.sh loaded below.
 # shellcheck disable=SC2034
-YELLOW='\033[0;33m'
-CURSORUP='\033[1A'
+YELLOW=$'\033[0;33m'
+CURSORUP=$'\033[1A'
 
 source "${RISH_HOME}/windows.sh"
 source "${RISH_HOME}/create_hotlist.sh"
@@ -67,7 +76,7 @@ get_context_rish_user() {
 }
 
 wait_for_user_menu() {
-  vertical_menu "current" 2 0 5 nomouse "Нажмите Enter"
+  vertical_menu "current" 2 0 5 nomouse "${MSG[common.press_enter]}"
 }
 
 load_user_www_entries() {
@@ -85,11 +94,11 @@ load_user_www_entries() {
   USER_WWW_ERROR=""
 
   if [[ ! -e "$www_dir" && ! -L "$www_dir" ]]; then
-    USER_WWW_ERROR="папка отсутствует: ${www_dir}"
+    printf -v USER_WWW_ERROR -- "${MSG[users.www.missing]}" "$www_dir"
     return 1
   fi
   if [[ ! -d "$www_dir" || -L "$www_dir" ]]; then
-    USER_WWW_ERROR="путь имеет неверный тип: ${www_dir}"
+    printf -v USER_WWW_ERROR -- "${MSG[users.www.wrong_type]}" "$www_dir"
     return 1
   fi
 
@@ -98,7 +107,7 @@ load_user_www_entries() {
     if [[ -L "$entry" ]]; then
       target="$(readlink -- "$entry" 2>/dev/null || true)"
       USER_WWW_LINK_NAMES+=("$name")
-      USER_WWW_LINK_TARGETS+=("${target:-не удалось прочитать цель}")
+      USER_WWW_LINK_TARGETS+=("${target:-${MSG[users.www.unreadable]}}")
     elif [[ -d "$entry" ]]; then
       USER_WWW_DIRECTORIES+=("$name")
     elif [[ -f "$entry" ]]; then
@@ -111,21 +120,19 @@ load_user_www_entries() {
 
 get_user_info_menu_label() {
   local user="$1"
-  local label
 
   if ! load_user_www_entries "$user"; then
-    printf '%s' "Инфо: ошибка папки www"
+    printf '%s' "${MSG[users.info.error]}"
     return
   fi
 
-  label="Инфо: в www папок ${#USER_WWW_DIRECTORIES[@]}, файлов ${#USER_WWW_FILES[@]}"
+  printf -- "${MSG[users.info]}" "${#USER_WWW_DIRECTORIES[@]}" "${#USER_WWW_FILES[@]}"
   if ((${#USER_WWW_LINK_NAMES[@]} > 0)); then
-    label+=", ссылок ${#USER_WWW_LINK_NAMES[@]}"
+    printf -- "${MSG[users.info.links]}" "${#USER_WWW_LINK_NAMES[@]}"
   fi
   if ((${#USER_WWW_OTHER_OBJECTS[@]} > 0)); then
-    label+=", прочих ${#USER_WWW_OTHER_OBJECTS[@]}"
+    printf -- "${MSG[users.info.other]}" "${#USER_WWW_OTHER_OBJECTS[@]}"
   fi
-  printf '%s' "$label"
 }
 
 get_user_database_names() {
@@ -165,7 +172,7 @@ get_user_database_names() {
 load_user_php_pools() {
   local user="$1"
   local pool_file
-  local version
+  local version pool_error
   local -a pool_files=()
 
   USER_PHP_VERSIONS=()
@@ -182,10 +189,12 @@ load_user_php_pools() {
       if [[ -x "/opt/remi/${version}/root/usr/sbin/php-fpm" ]]; then
         USER_PHP_VERSIONS+=("$version")
       else
-        USER_PHP_POOL_ERRORS+=("${pool_file}: отсутствует /opt/remi/${version}/root/usr/sbin/php-fpm")
+        printf -v pool_error -- "${MSG[users.pools.missing]}" "$pool_file" "/opt/remi/${version}/root/usr/sbin/php-fpm"
+        USER_PHP_POOL_ERRORS+=("$pool_error")
       fi
     elif [[ -e "$pool_file" || -L "$pool_file" ]]; then
-      USER_PHP_POOL_ERRORS+=("${pool_file}: объект имеет неожиданный тип")
+      printf -v pool_error -- "${MSG[users.pools.wrong_type]}" "$pool_file"
+      USER_PHP_POOL_ERRORS+=("$pool_error")
     fi
   done
 }
@@ -194,7 +203,7 @@ format_user_info_items() {
   local item
 
   if (($# == 0)); then
-    printf '%s' "нет"
+    printf '%s' "${MSG[common.none]}"
     return
   fi
 
@@ -230,9 +239,9 @@ print_user_table_header() {
   local name_width="$2"
   local target_width="$3"
   local show_target_column="$4"
-  local type_header="Тип"
-  local name_header="Имя"
-  local target_header="Назначение"
+  local type_header="${MSG[users.www.type]}"
+  local name_header="${MSG[users.www.name]}"
+  local target_header="${MSG[users.www.target]}"
 
   printf '│ %s' "$type_header"
   repl " " "$((type_width - ${#type_header} + 1))"
@@ -296,9 +305,9 @@ print_user_www_table() {
   local escaped_item
   local escaped_target
   local i
-  local type_header="Тип"
-  local name_header="Имя"
-  local target_header="Назначение"
+  local type_header="${MSG[users.www.type]}"
+  local name_header="${MSG[users.www.name]}"
+  local target_header="${MSG[users.www.target]}"
   local type_width=${#type_header}
   local name_width=${#name_header}
   local target_width=${#target_header}
@@ -317,20 +326,20 @@ print_user_www_table() {
 
   for item in "${USER_WWW_DIRECTORIES[@]}"; do
     printf -v escaped_item '%q' "$item"
-    types+=("Папка")
+    types+=("${MSG[users.www.folder]}")
     names+=("$escaped_item")
     targets+=("")
   done
   for item in "${USER_WWW_FILES[@]}"; do
     printf -v escaped_item '%q' "$item"
-    types+=("Файл")
+    types+=("${MSG[users.www.file]}")
     names+=("$escaped_item")
     targets+=("")
   done
   for i in "${!USER_WWW_LINK_NAMES[@]}"; do
     printf -v escaped_item '%q' "${USER_WWW_LINK_NAMES[$i]}"
     printf -v escaped_target '%q' "${USER_WWW_LINK_TARGETS[$i]}"
-    types+=("Ссылка")
+    types+=("${MSG[users.www.link]}")
     names+=("$escaped_item")
     targets+=("$escaped_target")
   done
@@ -339,14 +348,14 @@ print_user_www_table() {
   fi
   for item in "${USER_WWW_OTHER_OBJECTS[@]}"; do
     printf -v escaped_item '%q' "$item"
-    types+=("Прочее")
+    types+=("${MSG[users.www.other]}")
     names+=("$escaped_item")
     targets+=("")
   done
 
   if ((${#types[@]} == 0)); then
-    types+=("Пусто")
-    names+=("нет")
+    types+=("${MSG[users.www.empty]}")
+    names+=("${MSG[common.none]}")
     targets+=("")
   fi
 
@@ -458,16 +467,16 @@ show_user_info() {
   if ((cron_status == 0)); then
     cron_task_count="$(printf '%s\n' "$cron_output" | awk '!/^[[:space:]]*($|#)/ { count++ } END { print count + 0 }')"
     if ((cron_task_count == 0)); then
-      cron_label="заданий нет (crontab пуст)"
+      cron_label="${MSG[users.cron.empty]}"
     else
-      cron_label="настроен, заданий: ${cron_task_count}"
+      printf -v cron_label -- "${MSG[users.cron.jobs]}" "$cron_task_count"
     fi
     cron_color="$GREEN"
   elif grep -Fqi "no crontab for" <<< "$cron_output"; then
-    cron_label="заданий нет (crontab не создан)"
+    cron_label="${MSG[users.cron.absent]}"
     cron_color="$GREEN"
   else
-    cron_label="не удалось проверить"
+    cron_label="${MSG[common.check_failed]}"
     cron_color="$RED"
   fi
 
@@ -479,59 +488,60 @@ show_user_info() {
       key_label="${key_count}"
       key_color="$GREEN"
     else
-      key_label="${key_count}; небезопасные права: файл ${key_permissions:-неизвестно}, папка ${key_directory_permissions:-неизвестно}"
+      printf -v key_label -- "${MSG[users.keys.permissions]}" "$key_count" \
+        "${key_permissions:-${MSG[common.unknown]}}" "${key_directory_permissions:-${MSG[common.unknown]}}"
       key_color="$RED"
     fi
   elif [[ -e "$key_file" || -L "$key_file" ]]; then
-    key_label="файл имеет небезопасный тип"
+    key_label="${MSG[users.keys.wrong_type]}"
     key_color="$RED"
   else
-    key_label="файл отсутствует"
+    key_label="${MSG[users.keys.missing]}"
     key_color="$YELLOW"
   fi
 
   credentials_file="$(rish_credentials_file "$user" 2>/dev/null || true)"
   if [[ -n "$credentials_file" ]] && validate_user_credentials "$user"; then
-    credentials_label="корректен"
+    credentials_label="${MSG[users.credentials.valid]}"
     credentials_color="$GREEN"
   elif [[ -n "$credentials_file" && (-e "$credentials_file" || -L "$credentials_file") ]]; then
-    credentials_label="повреждён или имеет небезопасные права"
+    credentials_label="${MSG[users.credentials.invalid]}"
     credentials_color="$RED"
   else
-    credentials_label="отсутствует"
+    credentials_label="${MSG[users.credentials.missing]}"
     credentials_color="$YELLOW"
   fi
 
   clear
-  echo -e "Пользователь: ${GREEN}${user}${WHITE}"
-  echo -e "UID: ${GREEN}${uid:-неизвестно}${WHITE}"
-  echo -e "Домашняя папка: ${GREEN}${home_dir:-неизвестно}${WHITE}"
-  echo -e "Папка данных: ${GREEN}${user_root}${WHITE}"
+  printf -- "${MSG[users.user]}\n" "${GREEN}${user}${WHITE}"
+  printf 'UID: %s\n' "${GREEN}${uid:-${MSG[common.unknown]}}${WHITE}"
+  printf -- "${MSG[users.home]}\n" "${GREEN}${home_dir:-${MSG[common.unknown]}}${WHITE}"
+  printf -- "${MSG[users.data]}\n" "${GREEN}${user_root}${WHITE}"
   echo
-  echo -e "Содержимое папки ${GREEN}${sites_dir}${WHITE}"
-  echo "(только верхний уровень):"
+  printf -- "${MSG[users.www.contents]}\n" "${GREEN}${sites_dir}${WHITE}"
+  printf '%s\n' "${MSG[users.www.top_level]}"
   if ((www_status == 0)); then
     print_user_www_table
   else
-    echo -e "${RED}Ошибка:${WHITE} ${USER_WWW_ERROR}"
+    printf '%s%s:%s %s\n' "$RED" "${MSG[common.error]}" "$WHITE" "$USER_WWW_ERROR"
   fi
   echo
   if ((database_status == 0)); then
-    echo -e "Базы MariaDB (${#databases[@]}): ${GREEN}$(format_user_info_items "${databases[@]}")${WHITE}"
+    printf -- "${MSG[users.databases]}\n" "${#databases[@]}" "${GREEN}$(format_user_info_items "${databases[@]}")${WHITE}"
   else
-    echo -e "Базы MariaDB: ${RED}не удалось проверить${WHITE}"
+    printf -- "${MSG[users.databases_error]}\n" "${RED}${MSG[common.check_failed]}${WHITE}"
   fi
   if ((${#USER_PHP_POOL_ERRORS[@]} > 0)); then
-    echo -e "Корректные PHP-FPM-пулы: ${GREEN}$(format_user_info_items "${USER_PHP_VERSIONS[@]}")${WHITE}"
+    printf -- "${MSG[users.pools.valid]}\n" "${GREEN}$(format_user_info_items "${USER_PHP_VERSIONS[@]}")${WHITE}"
     for i in "${!USER_PHP_POOL_ERRORS[@]}"; do
-      echo -e "Проблемный PHP-FPM-пул: ${RED}${USER_PHP_POOL_ERRORS[$i]}${WHITE}"
+      printf -- "${MSG[users.pools.problem]}\n" "${RED}${USER_PHP_POOL_ERRORS[$i]}${WHITE}"
     done
   else
-    echo -e "PHP-FPM-пулы: ${GREEN}$(format_user_info_items "${USER_PHP_VERSIONS[@]}")${WHITE}"
+    printf -- "${MSG[users.pools]}\n" "${GREEN}$(format_user_info_items "${USER_PHP_VERSIONS[@]}")${WHITE}"
   fi
-  echo -e "CRON: ${cron_color}${cron_label}${WHITE}"
-  echo -e "Публичные ключи SFTP: ${key_color}${key_label}${WHITE}"
-  echo -e "Файл учётных данных: ${credentials_color}${credentials_label}${WHITE}"
+  printf 'CRON: %s%s%s\n' "$cron_color" "$cron_label" "$WHITE"
+  printf -- "${MSG[users.keys]}\n" "${key_color}${key_label}${WHITE}"
+  printf -- "${MSG[users.credentials]}\n" "${credentials_color}${credentials_label}${WHITE}"
   wait_for_user_menu
 }
 
@@ -545,7 +555,8 @@ select_server_user() {
     USER_MENU_DEFAULT_INDEX="$max_user_index"
   fi
 
-  vertical_menu "current_noclear" 2 20 30 "default=${USER_MENU_DEFAULT_INDEX}" "Создать пользователя" "${SERVER_USERS[@]}" "Выйти"
+  vertical_menu "current_noclear" 2 20 30 "default=${USER_MENU_DEFAULT_INDEX}" \
+    "${MSG[users.create]}" "${SERVER_USERS[@]}" "${MSG[common.exit]}"
   choice=$?
   LAST_USER_MENU_ACTION_X="$(vertical_menu_next_x 2)"
   LAST_USER_MENU_RIGHT_X="$VERTICAL_MENU_LAST_RIGHT_X"
@@ -582,15 +593,36 @@ draw_user_action_connector() {
 
 user_actions_menu() {
   local user="$1"
-  local info_label
-  local choice
-  local action_menu_y
-
+  local choice label info_label action_menu_x action_menu_y columns
+  local content_width=24 frame_width=7
+  local -a labels
   info_label="$(get_user_info_menu_label "$user")"
+  labels=("$info_label" "${MSG[users.delete]}" "${MSG[common.back]}")
+  for label in "${labels[@]}"; do
+    if ((${#label} > content_width)); then
+      content_width=${#label}
+    fi
+  done
+
   while true; do
-    action_menu_y=$((LAST_USER_SELECTED_ROW - 1))
-    draw_user_action_connector
-    vertical_menu "$action_menu_y" "$LAST_USER_MENU_ACTION_X" 0 24 "$info_label" "Удалить пользователя" "Назад"
+    columns="$(stty size 2>/dev/null || true)"
+    columns="${columns##* }"
+    action_menu_x="$LAST_USER_MENU_ACTION_X"
+    labels[0]="$info_label"
+    if [[ "$columns" =~ ^[0-9]+$ ]] && ((action_menu_x + content_width + frame_width - 1 > columns)); then
+      clear
+      printf -- "${MSG[users.user]}\n\n" "${GREEN}${user}${WHITE}"
+      action_menu_y=current
+      action_menu_x=2
+      if ((action_menu_x + ${#info_label} + frame_width - 1 > columns)); then
+        printf '%s\n' "$info_label"
+        labels[0]="${MSG[users.info.short]}"
+      fi
+    else
+      action_menu_y=$((LAST_USER_SELECTED_ROW - 1))
+      draw_user_action_connector
+    fi
+    vertical_menu "$action_menu_y" "$action_menu_x" 0 24 "${labels[@]}"
     choice=$?
 
     case "$choice" in
@@ -638,7 +670,7 @@ UserManagementMenu() {
     else
       clear
     fi
-    echo "Пользователи сервера:"
+    printf '%s:\n' "${MSG[mc.users]}"
     echo
 
     select_server_user
