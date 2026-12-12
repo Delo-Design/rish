@@ -37,9 +37,10 @@ rish_fw_paths() {
 
 rish_fw_cmd() { command firewall-cmd "$@"; }
 rish_fw_error() {
-  local red="" reset=""
+  local red="" reset="" message="$1"
+  if (($# > 1)); then printf -v message -- "$1" "${@:2}"; fi
   if [[ -t 2 ]]; then red=$'\033[0;31m'; reset=$'\033[0m'; fi
-  printf '%sОшибка:%s %s\n' "$red" "$reset" "$*" >&2
+  printf '%s%s:%s %s\n' "$red" "${MSG[common.error]}" "$reset" "$message" >&2
 }
 
 # These renderers are only for human-facing output, never saved/parsed values.
@@ -49,15 +50,14 @@ rish_fw_field() {
 
 rish_fw_ui_entries() {
   local entry
-  if [[ -z "$1" ]]; then printf '  (список пуст)\n'; return 0; fi
+  if [[ -z "$1" ]]; then printf '  (%s)\n' "${MSG[common.list_empty]}"; return 0; fi
   while IFS= read -r entry; do
     [[ -z "$entry" ]] || printf '  %s%s%s\n' "$RISH_FW_GREEN" "$entry" "$RISH_FW_RESET"
   done <<<"$1"
 }
 
 rish_fw_shared_notice() {
-  printf 'Изменение затронет %sвсе зоны%s,\nиспользующие %s.\n' \
-    "$RISH_FW_YELLOW" "$RISH_FW_RESET" "${1:-этот постоянный список}"
+  printf -- "${MSG[firewall.shared_notice]}\n" "$RISH_FW_YELLOW${1:-${MSG[firewall.shared_list]}}$RISH_FW_RESET"
 }
 
 # Only uncaptured actions use this helper; queries and parsed responses stay raw.
@@ -72,8 +72,7 @@ rish_fw_quiet() {
 
 rish_fw_check_config() {
   rish_fw_quiet --check-config || return $?
-  printf 'Конфигурация %sfirewalld%s %sв порядке%s.\n' \
-    "$RISH_FW_GREEN" "$RISH_FW_RESET" "$RISH_FW_GREEN" "$RISH_FW_RESET"
+  printf -- "${MSG[firewall.config_ok]}\n" "${RISH_FW_GREEN}firewalld${RISH_FW_RESET}"
 }
 
 rish_fw_zone_fields() {
@@ -97,13 +96,13 @@ rish_fw_header() {
   state=$(rish_fw_cmd --state 2>&1); state_rc=$?
   color=$RISH_FW_YELLOW
   case "$state" in
-    running) if [[ "$state_rc" == 0 ]]; then state="работает"; color=$RISH_FW_GREEN; fi ;;
-    'not running') state="не работает"; color=$RISH_FW_RED ;;
+    running) if [[ "$state_rc" == 0 ]]; then state="${MSG[common.running]}"; color=$RISH_FW_GREEN; fi ;;
+    'not running') state="${MSG[common.not_running]}"; color=$RISH_FW_RED ;;
   esac
-  printf 'Управление %sfirewalld%s\n' "$RISH_FW_GREEN" "$RISH_FW_RESET"
-  rish_fw_field "Состояние" "$state" "$color"
+  printf -- "${MSG[firewall.title]}\n" "${RISH_FW_GREEN}firewalld${RISH_FW_RESET}"
+  rish_fw_field "${MSG[common.status]}" "$state" "$color"
   color=$RISH_FW_GREEN; [[ -n "$RISH_FW_ZONE" ]] || color=$RISH_FW_YELLOW
-  rish_fw_field "Зона" "${RISH_FW_ZONE:-не выбрана}" "$color"
+  rish_fw_field "${MSG[firewall.zone]}" "${RISH_FW_ZONE:-${MSG[firewall.zone_none]}}" "$color"
   RISH_FW_HEADER_INFO=""; RISH_FW_HEADER_INFO_RC=1
   if [[ -n "$RISH_FW_ZONE" ]]; then
     RISH_FW_HEADER_INFO=$(rish_fw_cmd --zone="$RISH_FW_ZONE" --list-all 2>/dev/null); RISH_FW_HEADER_INFO_RC=$?
@@ -112,11 +111,11 @@ rish_fw_header() {
       interfaces=$RISH_FW_ZONE_INTERFACES; sources=$RISH_FW_ZONE_SOURCES
     else interfaces=""; sources=""; fi
     if [[ -n "$interfaces" ]]; then
-      label="Интерфейс"; [[ "$interfaces" != *' '* ]] || label="Интерфейсы"
+      label="${MSG[common.interface]}"; [[ "$interfaces" != *' '* ]] || label="${MSG[common.interfaces]}"
       rish_fw_field "$label" "$interfaces"
     fi
     if [[ -n "$sources" ]]; then
-      rish_fw_field "Адреса зоны" "$sources"
+      rish_fw_field "${MSG[firewall.sources]}" "$sources"
     fi
   fi
   rish_fw_server_lock_refresh
@@ -139,36 +138,36 @@ PY
 
 rish_fw_duration_label() {
   local seconds="$1"
-  if [[ "$seconds" == permanent ]]; then printf 'постоянно';
-  elif ((seconds % 86400 == 0 && seconds >= 86400)); then printf '%s дн.' "$((seconds / 86400))";
-  elif ((seconds % 3600 == 0 && seconds >= 3600)); then printf '%s ч.' "$((seconds / 3600))";
-  elif ((seconds % 60 == 0 && seconds >= 60)); then printf '%s мин.' "$((seconds / 60))";
-  else printf '%s сек.' "$seconds"; fi
+  if [[ "$seconds" == permanent ]]; then printf '%s' "${MSG[common.permanent]}";
+  elif ((seconds % 86400 == 0 && seconds >= 86400)); then printf -- "${MSG[common.days_short]}" "$((seconds / 86400))";
+  elif ((seconds % 3600 == 0 && seconds >= 3600)); then printf -- "${MSG[common.hours_short]}" "$((seconds / 3600))";
+  elif ((seconds % 60 == 0 && seconds >= 60)); then printf -- "${MSG[common.minutes_short]}" "$((seconds / 60))";
+  else printf -- "${MSG[common.seconds_short]}" "$seconds"; fi
 }
 
 rish_fw_confirm() {
   printf '\n%s\n' "$1"
-  vertical_menu current 2 0 32 default=0 "Отмена" "Продолжить"
+  vertical_menu current 2 0 32 default=0 "${MSG[common.cancel]}" "${MSG[common.continue]}"
   [[ $? == 1 ]]
 }
 
 rish_fw_require() {
   local tool
-  [[ $EUID == 0 || "${RISH_FIREWALL_TEST_MODE:-0}" == 1 ]] || { rish_fw_error "Запустите модуль от root."; return 1; }
+  [[ $EUID == 0 || "${RISH_FIREWALL_TEST_MODE:-0}" == 1 ]] || { rish_fw_error "${MSG[common.root_required]}"; return 1; }
   for tool in firewall-cmd python3 flock mktemp sort cmp diff stat; do
-    command -v "$tool" >/dev/null 2>&1 || { rish_fw_error "Не найдена команда ${tool}."; return 1; }
+    command -v "$tool" >/dev/null 2>&1 || { rish_fw_error "${MSG[common.command_missing]}" "$tool"; return 1; }
   done
   rish_fw_paths || return 1
 }
 
 rish_fw_active() {
   rish_fw_cmd --state >/dev/null 2>&1 || {
-    rish_fw_error "firewalld не работает. Модуль не запускает и не устанавливает службу автоматически."
+    rish_fw_error "${MSG[firewall.inactive]}"
     return 1
   }
-  [[ "$RISH_FW_ZONE" =~ ^[A-Za-z0-9_.-]+$ ]] || { rish_fw_error "Зона не выбрана."; return 1; }
+  [[ "$RISH_FW_ZONE" =~ ^[A-Za-z0-9_.-]+$ ]] || { rish_fw_error "${MSG[firewall.zone_required]}"; return 1; }
   rish_fw_cmd --get-zones | tr ' ' '\n' | grep -Fxq -- "$RISH_FW_ZONE" || {
-    rish_fw_error "Зона ${RISH_FW_ZONE} не найдена."; return 1;
+    rish_fw_error "${MSG[firewall.zone_missing]}" "$RISH_FW_ZONE"; return 1;
   }
 }
 
@@ -1147,23 +1146,27 @@ rish_fw_server_lock_read() {
   rish_fw_paths || return 1
   [[ -e "$RISH_FW_SERVER_LOCK_FILE" || -L "$RISH_FW_SERVER_LOCK_FILE" ]] || return 0
   rish_fw_secure_path "$RISH_FW_SERVER_LOCK_FILE" && [[ -f "$RISH_FW_SERVER_LOCK_FILE" ]] || return 1
-  record=$(python3 - "$RISH_FW_SERVER_LOCK_FILE" <<'PY'
+  record=$(python3 - "$RISH_FW_SERVER_LOCK_FILE" "${MSG[firewall.lock.read_failed]}" \
+    "${MSG[firewall.lock.invalid_count]}" "${MSG[firewall.lock.invalid_fields]}" \
+    "${MSG[firewall.lock.duplicate_rule]}" "${MSG[firewall.lock.unknown_rule]}" \
+    "${MSG[firewall.lock.invalid_drop]}" "${MSG[firewall.lock.incomplete_snapshot]}" <<'PY'
 import ipaddress, re, sys
+path, read_failed, invalid_count, invalid_fields, duplicate_rule, unknown_rule, invalid_drop, incomplete = sys.argv[1:]
 try:
-    with open(sys.argv[1], encoding='utf-8') as handle:
+    with open(path, encoding='utf-8') as handle:
         rows = handle.read().splitlines()
     if not rows or len(rows) > 4106:
-        raise ValueError('недопустимое число записей')
+        raise ValueError(invalid_count)
     zone, peer, expiry = rows[0].split('\t')
     address = ipaddress.ip_address(peer)
     if (not re.fullmatch(r'[A-Za-z0-9_.-]+', zone) or str(address) != peer or
             '%' in peer or address.is_unspecified or address.is_multicast or
             not re.fullmatch(r'0|[1-9][0-9]{0,11}', expiry)):
-        raise ValueError('некорректные поля')
+        raise ValueError(invalid_fields)
     rules = rows[1:]
     if rules:
         if len(rules) != len(set(rules)):
-            raise ValueError('повторное правило')
+            raise ValueError(duplicate_rule)
         kinds = {'neighbour-advertisement', 'neighbour-solicitation', 'router-advertisement', 'redirect',
                  'mld-listener-done', 'mld-listener-query', 'mld-listener-report', 'mld2-listener-report'}
         support = {'rule priority="-32001" family="ipv6" icmp-type name="%s" accept' % kind for kind in kinds}
@@ -1175,17 +1178,17 @@ try:
                 continue
             match = re.fullmatch(r'rule priority="-32000" family="ipv([46])" source address="([^"\s]+)" drop', rule)
             if not match:
-                raise ValueError('неизвестное правило снимка')
+                raise ValueError(unknown_rule)
             net = ipaddress.ip_network(match[2], strict=True)
             if str(net.version) != match[1] or str(net) != match[2] or (net.version == address.version and address in net):
-                raise ValueError('некорректное DROP-правило снимка')
+                raise ValueError(invalid_drop)
         if not support <= set(rules):
-            raise ValueError('неполный служебный снимок')
+            raise ValueError(incomplete)
     print('\t'.join((zone, peer, expiry)))
     for rule in rules:
         print(rule)
 except (OSError, UnicodeError, ValueError) as error:
-    print('Не удалось прочитать журнал блокировки сервера: %s.' % error, file=sys.stderr)
+    print(read_failed % error, file=sys.stderr)
     sys.exit(1)
 PY
   ) || return 1
@@ -1247,22 +1250,23 @@ rish_fw_server_lock_refresh() {
       ! rish_fw_cmd --zone="$RISH_FW_SERVER_LOCK_ZONE" --list-rich-rules >"$work/actual"; then
     rm -rf -- "$work"; return 1
   fi
-  output=$(python3 - "$work" <<'PY'
+  output=$(python3 - "$work" "${MSG[firewall.lock.compare_failed]}" "${MSG[firewall.lock.invalid_rules]}" <<'PY'
 import os, shlex, sys
+work, compare_failed, invalid_rules = sys.argv[1:]
 try:
     def read(name):
-        with open(os.path.join(sys.argv[1], name), encoding='utf-8') as handle:
+        with open(os.path.join(work, name), encoding='utf-8') as handle:
             return {tuple(sorted(shlex.split(line))) for line in handle if line.strip()}
     expected, actual = read('expected'), read('actual')
     if not expected or any(not row or 'rule' not in row for row in actual):
-        raise ValueError('неверный снимок rich rules')
+        raise ValueError(invalid_rules)
     present = expected & actual
     foreign = sum(any(token.startswith('priority=') and int(token.split('=', 1)[1]) <= -32000
                       for token in row) for row in actual - expected)
     print(len(expected), sum('drop' in row for row in expected), len(present),
           sum('drop' in row for row in present), foreign)
 except (OSError, UnicodeError, ValueError) as error:
-    print('Не удалось сверить правила блокировки сервера: %s.' % error, file=sys.stderr)
+    print(compare_failed % error, file=sys.stderr)
     sys.exit(1)
 PY
   ) || { rm -rf -- "$work"; return 1; }
@@ -1291,20 +1295,20 @@ rish_fw_server_lock_summary() {
   case "$RISH_FW_SERVER_LOCK_STATE" in
     off) return 0 ;;
     active)
-      rish_fw_field "Блокировка сервера" "включена" "$RISH_FW_YELLOW"
-      rish_fw_field "Разрешённый IP" "$RISH_FW_SERVER_LOCK_IP"
-      printf 'Исключения белого списка также сохраняют доступ по разрешённым портам.\n'
-      rish_fw_field "Зона ограничения" "$RISH_FW_SERVER_LOCK_ZONE"
+      rish_fw_field "${MSG[firewall.lock.title]}" "${MSG[firewall.lock.active]}" "$RISH_FW_YELLOW"
+      rish_fw_field "${MSG[firewall.lock.allowed_ip]}" "$RISH_FW_SERVER_LOCK_IP"
+      printf '%s\n' "${MSG[firewall.lock.exceptions]}"
+      rish_fw_field "${MSG[firewall.lock.zone]}" "$RISH_FW_SERVER_LOCK_ZONE"
       if [[ "$RISH_FW_SERVER_LOCK_EXPIRY" == 0 ]]; then
-        rish_fw_field "Срок" "до ручного снятия / перезагрузки" "$RISH_FW_YELLOW"
+        rish_fw_field "${MSG[common.duration]}" "${MSG[firewall.lock.indefinite]}" "$RISH_FW_YELLOW"
       else
-        rish_fw_field "Действует до" "$(rish_fw_date "$RISH_FW_SERVER_LOCK_EXPIRY")" "$RISH_FW_YELLOW"
+        rish_fw_field "${MSG[common.valid_until]}" "$(rish_fw_date "$RISH_FW_SERVER_LOCK_EXPIRY")" "$RISH_FW_YELLOW"
       fi ;;
     partial)
-      rish_fw_field "Блокировка сервера" "требует сверки" "$RISH_FW_YELLOW"
-      rish_fw_field "Разрешённый IP режима" "$RISH_FW_SERVER_LOCK_IP"
-      printf 'Правила режима применены не полностью или настройки изменились.\n' ;;
-    unknown) rish_fw_field "Блокировка сервера" "не удалось проверить" "$RISH_FW_YELLOW" ;;
+      rish_fw_field "${MSG[firewall.lock.title]}" "${MSG[firewall.lock.partial]}" "$RISH_FW_YELLOW"
+      rish_fw_field "${MSG[firewall.lock.saved_ip]}" "$RISH_FW_SERVER_LOCK_IP"
+      printf '%s\n' "${MSG[firewall.lock.incomplete]}" ;;
+    unknown) rish_fw_field "${MSG[firewall.lock.title]}" "${MSG[common.check_failed]}" "$RISH_FW_YELLOW" ;;
   esac
 }
 
@@ -1700,15 +1704,19 @@ rish_fw_secure_path() {
       parent=/
       continue
     fi
-    [[ ! -L "$parent" ]] || { rish_fw_error "Символическая ссылка недопустима: ${parent}"; return 1; }
+    [[ ! -L "$parent" ]] || { rish_fw_error "${MSG[common.symlink_forbidden]}" "$parent"; return 1; }
     if [[ -e "$parent" ]]; then
       attributes=$(stat -c '%u %a' -- "$parent") || return 1
       read -r uid mode <<<"$attributes" || return 1
-      [[ "$uid" == 0 || "${RISH_FIREWALL_TEST_MODE:-0}" == 1 && "$uid" == "$EUID" ]] || { rish_fw_error "Владелец ${parent} должен быть root."; return 1; }
-      [[ "$parent" == "$path" || -d "$parent" ]] || { rish_fw_error "Родительский путь не является каталогом: ${parent}"; return 1; }
+      [[ "$uid" == 0 || "${RISH_FIREWALL_TEST_MODE:-0}" == 1 && "$uid" == "$EUID" ]] || {
+        rish_fw_error "${MSG[common.root_owner_required]}" "$parent"; return 1;
+      }
+      [[ "$parent" == "$path" || -d "$parent" ]] || {
+        rish_fw_error "${MSG[common.parent_not_directory]}" "$parent"; return 1;
+      }
       # /tmp is allowed only as a test-harness ancestor, never as a production state directory.
       if [[ "${RISH_FIREWALL_TEST_MODE:-0}" != 1 || "$parent" != /tmp && "$parent" != /private/tmp ]]; then
-        (( (8#$mode & 18) == 0 )) || { rish_fw_error "Каталог/файл доступен группе или всем на запись: ${parent}"; return 1; }
+        (( (8#$mode & 18) == 0 )) || { rish_fw_error "${MSG[common.writable_by_others]}" "$parent"; return 1; }
       fi
     fi
     parent="${parent%/*}"
@@ -3141,13 +3149,13 @@ rish_fw_service_change() { rish_fw_endpoint_change service "$1" "$2"; }
 
 rish_fw_status() {
   rish_fw_header
-  printf '\nАктивные зоны, интерфейсы и привязанные адреса:\n'
+  printf '\n%s\n' "${MSG[firewall.status.zones]}"
   rish_fw_cmd --get-active-zones || return 1
   [[ -n "$RISH_FW_ZONE" ]] || return 0
-  printf '\nАктивные правила:\n'
+  printf '\n%s\n' "${MSG[firewall.status.runtime]}"
   if [[ "$RISH_FW_HEADER_INFO_RC" == 0 ]]; then printf '%s\n' "$RISH_FW_HEADER_INFO";
   else rish_fw_cmd --zone="$RISH_FW_ZONE" --list-all || return 1; fi
-  printf '\nПостоянные правила:\n'
+  printf '\n%s\n' "${MSG[firewall.status.permanent]}"
   rish_fw_cmd --permanent --zone="$RISH_FW_ZONE" --list-all
 }
 
@@ -4212,7 +4220,7 @@ rish_fw_context_menu() {
   fi
 }
 
-rish_fw_pause() { vertical_menu current 2 0 25 "Нажмите Enter"; }
+rish_fw_pause() { vertical_menu current 2 0 25 "$@" "${MSG[common.press_enter]}"; }
 
 rish_fw_ui_changed() {
   [[ -z "${RISH_FW_UI_CHANGED_FILE:-}" ]] || : >"$RISH_FW_UI_CHANGED_FILE"
@@ -6021,7 +6029,7 @@ rish_fw_access_menu() (
         result=0
         rish_fw_block_menu "${detail_targets[$detail_choice]}" || result=$?
         bans_refresh=1
-        if [[ "$result" != 2 ]]; then vertical_menu current 2 0 25 nomouse "Нажмите Enter"; fi
+        if [[ "$result" != 2 ]]; then rish_fw_pause nomouse; fi
       fi
     else
       case "$((choice-count))" in
@@ -6047,6 +6055,7 @@ rish_fw_access_menu() (
 )
 
 rish_fw_menu() {
+  local LC_ALL=C.UTF-8
   local choice columns width menu_width site_label i server_lock_state
   local -a labels=() actions=()
   if ! declare -F vertical_menu >/dev/null 2>&1; then
@@ -6060,20 +6069,24 @@ rish_fw_menu() {
     [[ "$columns" =~ ^[0-9]{1,5}$ ]] || columns=80
     width=$((columns-9)); ((width >= 1)) || width=1
     menu_width=46; ((menu_width <= width)) || menu_width="$width"
-    labels=("Заблокировать адрес / подсеть" "Списки блокировок" "Импорт списка" "Редактирование белого списка" "Добавить свой IP в белый список" "Порты и службы" "Проверить IP")
+    labels=(
+      "${MSG[firewall.menu.block]}" "${MSG[firewall.menu.lists]}" "${MSG[firewall.menu.import]}"
+      "${MSG[firewall.menu.whitelist]}" "${MSG[firewall.menu.whitelist_peer]}"
+      "${MSG[firewall.menu.ports]}" "${MSG[firewall.menu.lookup]}"
+    )
     actions=(block lists import whitelist whitelist-peer ports lookup)
     case "$RISH_FW_SERVER_LOCK_STATE" in
-      off) labels+=("Блокировка сервера кроме моего IP и белого списка") ;;
-      active) labels+=("Снять блокировку сервера") ;;
-      *) labels+=("Проверить состояние блокировки сервера") ;;
+      off) labels+=("${MSG[firewall.menu.lock]}") ;;
+      active) labels+=("${MSG[firewall.menu.unlock]}") ;;
+      *) labels+=("${MSG[firewall.menu.lock_status]}") ;;
     esac
     actions+=(server-lock)
     if [[ -n "$RISH_FW_SITE_NAME" ]]; then
-      site_label="Самые активные IP ${RISH_FW_SITE_NAME}"
-      if ((${#site_label} > width)); then rish_fw_field "Сайт" "$RISH_FW_SITE_NAME"; fi
+      printf -v site_label -- "${MSG[firewall.menu.access]}" "$RISH_FW_SITE_NAME"
+      if ((${#site_label} > width)); then rish_fw_field "${MSG[common.site_label]}" "$RISH_FW_SITE_NAME"; fi
       labels+=("$site_label"); actions+=(access)
     fi
-    labels+=("Проверить конфигурацию" "Выйти"); actions+=(check back)
+    labels+=("${MSG[firewall.menu.check]}" "${MSG[common.exit]}"); actions+=(check back)
     for ((i=0; i<${#labels[@]}; i++)); do
       if ((${#labels[i]} > width)); then labels[i]="${labels[i]:0:$((width-1))}…"; fi
     done
@@ -6088,33 +6101,41 @@ rish_fw_menu() {
       ports) rish_fw_ports_menu; continue ;;
       server-lock)
         rish_fw_server_lock_menu "$server_lock_state"
-        vertical_menu current 2 0 25 nomouse "Нажмите Enter"
+        rish_fw_pause nomouse
         continue ;;
       lookup) rish_fw_ip_lookup_menu; continue ;;
       access) rish_fw_access_menu; continue ;;
       check) rish_fw_check_config ;;
       *) return 0 ;;
     esac
-    vertical_menu current 2 0 25 "Нажмите Enter"
+    rish_fw_pause
   done
 }
 
 rish_fw_main() {
+  local RISH_HOME="$RISH_FIREWALL_HOME" RISH_LANG=ru
   local action="${1:-menu}"
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    source "$RISH_HOME/rish_config.sh" || return 1
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" || return 1
+  rish_load_messages common || return 1
+  rish_load_messages firewall || return 1
+
   RISH_FW_SITE_NAME=""; RISH_FW_SITE_LOG=""
   case "$action" in
-    -h|--help) printf 'Использование: bash %s [menu|status|check-config|menu-from-mc <каталог> <сайт>|block-from-monitor <IP>]\n' "$0"; return 0 ;;
+    -h|--help) printf -- "${MSG[firewall.usage]}\n" "$0"; return 0 ;;
     --status) action=status ;;
     --check-config) action=check-config ;;
     menu-from-mc) rish_fw_site_context "${2:-}" "${3:-}" || true; action=menu ;;
     block-from-monitor)
       if [[ $# != 2 || ! -t 0 || ! -t 1 ]]; then
-        rish_fw_error "Для block-from-monitor укажите один IP в интерактивном терминале."
+        rish_fw_error "${MSG[firewall.monitor_usage]}"
         return 1
       fi
       ;;
     menu|status|check-config) ;;
-    *) rish_fw_error "Неизвестная команда ${action}."; return 2 ;;
+    *) rish_fw_error "${MSG[common.unknown_command]}" "$action"; return 2 ;;
   esac
   rish_fw_require || return 1
   RISH_FW_ZONE=$(rish_fw_cmd --get-default-zone 2>/dev/null) || RISH_FW_ZONE=""
