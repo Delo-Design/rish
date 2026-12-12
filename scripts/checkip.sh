@@ -1,68 +1,49 @@
 #!/bin/bash
-  clear
-  GREEN='\033[0;32m'
-  LGREEN='\033[1;32m'
-  LWHITE='\033[1;37m'
-  RED='\033[0;31m'
-  YELLOW='\033[0;33m'
-  WHITE='\033[0m'
 
-function check_certificate() {
-    local DOMAIN=$1
-    local PORT=443 # Установка стандартного порта 443
-    local CERT_INFO
-    CERT_INFO=$(echo | timeout -k 1s 5s openssl s_client -servername "${DOMAIN}" -connect "${DOMAIN}:${PORT}" 2>/dev/null | openssl x509 -noout -checkhost "${DOMAIN}" 2>/dev/null) || :
+# Запрашиваем сертификат по адресу, с которого ответил сайт, с его именем в SNI.
+checkip_certificate() {
+    local domain="$1" address="$2" certificate hostname expires end now
+    [[ "$address" != *:* ]] || address="[$address]"
+    certificate="$(timeout -k 1s 5s openssl s_client -servername "$domain" \
+      -connect "$address:443" </dev/null 2>/dev/null)" || return 1
+    [[ -n "$certificate" ]] || return 1
+    hostname="$(openssl x509 -noout -checkhost "$domain" <<< "$certificate" 2>/dev/null)" || :
+    [[ -n "$hostname" ]] || return 1
 
-    if [ -n "$CERT_INFO" ]; then
-        # Код возврата -checkhost может быть 0 и при несовпадении имени.
-        if [ "$CERT_INFO" = "Hostname ${DOMAIN} does match certificate" ]; then
-            echo -e -n "${GREEN}https://${WHITE}"
-        else
-            echo -e -n "${RED}https://${WHITE}"
-        fi
+    # Код возврата -checkhost может быть 0 и при несовпадении имени.
+    if [[ "$hostname" == "Hostname $domain does match certificate" ]]; then
+        scheme_color="$GREEN"
     else
-        echo -n " http://"
+        scheme_color="$RED"
+    fi
+
+    expires="$(openssl x509 -noout -enddate <<< "$certificate" 2>/dev/null)" || return 1
+    [[ "$expires" == notAfter=?* ]] || return 1
+    end="$(date -d "${expires#notAfter=}" +%s 2>/dev/null)" || return 1
+    now="$(date +%s)" || return 1
+    if ((end <= now)); then
+        ssl_days="${MSG[checkip.expired]}"
+    else
+        ssl_days=$(((end - now) / 86400))
     fi
 }
-function check_certificate_expiration() {
-    local DOMAIN=$1
-    local PORT=443
-    local CERT
-    CERT=$(echo | timeout -k 1s 5s openssl s_client -servername "${DOMAIN}" -connect "${DOMAIN}:${PORT}" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null)
 
-    if [ -n "$CERT" ]; then
-        local END_DATE
-        END_DATE=$(echo "$CERT" | cut -d'=' -f2)
-        local FORMATTED_END_DATE
-        FORMATTED_END_DATE=$(date -d "${END_DATE}" +"%d %B %Y")
-        local END_DATE_TS
-        END_DATE_TS=$(date -d "${END_DATE}" +%s)
-        local CURRENT_DATE_TS
-        CURRENT_DATE_TS=$(date +%s)
-
-        local DAYS_LEFT=$(((END_DATE_TS - CURRENT_DATE_TS) / 86400))
-        printf "SSL %4s дней" "${DAYS_LEFT}"
-    else
-        printf "%13s" "-"
-    fi
-}
-unicode_printf() {
-  local field_width="$1"
-  local unicode_string="$2"
-  local string_length
-  local formatted_string
-  # Вычисляем количество символов в строке
-  string_length=$(echo -n "$unicode_string" | awk '{print length}')
-  # Вычисляем количество пробелов для заполнения
-  local padding=$((field_width - string_length))
-  # Если строка короче заданной ширины поля, добавляем пробелы
-  for ((i=1; i<=padding; i++)); do
-    formatted_string+=" "
+checkip_number() {
+  local number="$1" suffix=""
+  while ((${#number} > 3)); do
+    suffix=" ${number: -3}$suffix"
+    number="${number:0:-3}"
   done
-  # Добавляем пробелы справа от строки
-  unicode_string+="$formatted_string"
-  # Выводим отформатированную строку
-  echo -n "$unicode_string"
+  printf '%s%s' "$number" "$suffix"
+}
+
+checkip_size() {
+  local size
+  if size="$(du -sm "$1" 2>/dev/null)" && [[ "$size" =~ ^([0-9]+)[[:space:]] ]]; then
+    checkip_number "${BASH_REMATCH[1]}"
+  else
+    return 1
+  fi
 }
 
 checkip_php_code() {
@@ -125,7 +106,7 @@ checkip_php_string() {
 checkip_document_root() {
     local vhost_file=$1
     local site_directory=$2
-    local document_root canonical_site
+    local document_root canonical_site joomla_root
     [[ -f "$vhost_file" && -r "$vhost_file" ]] || return 1
     document_root=$(awk '
       tolower($1) == "documentroot" {
@@ -145,6 +126,12 @@ checkip_document_root() {
     document_root=$(cd -P -- "$document_root" 2>/dev/null && pwd -P) || return 1
     [[ -d "$document_root" ]] || return 1
     [[ "$document_root" == "$canonical_site" || "$document_root" == "$canonical_site/"* ]] || return 1
+    # У Joomla с отдельным public манифест остаётся в корне сайта.
+    if [[ "$document_root" != "$canonical_site" && -f "$canonical_site/administrator/manifests/files/joomla.xml" ]] &&
+      joomla_root="$(rish_joomla_root_from_public_directory "$canonical_site" "$document_root")" &&
+      [[ "$joomla_root" == "$canonical_site" ]]; then
+        document_root="$joomla_root"
+    fi
     printf '%s\n' "$document_root"
 }
 
@@ -170,7 +157,7 @@ get_cms_info() {
         local core_config="$site_root/config.core.php"
         local core_define="define[[:space:]]*\\([[:space:]]*['\"]MODX_CORE_PATH['\"][[:space:]]*,"
         local core_const='const[[:space:]]+MODX_CORE_PATH[[:space:]]*='
-        if checkip_php_code "$core_config" | grep -Eq "^[[:space:]]*($core_define|$core_const)"; then
+        if grep -Eq "^[[:space:]]*($core_define|$core_const)" < <(checkip_php_code "$core_config"); then
             core_path=""
             local core_style core_prefix core_suffix core_base relative_core
             for core_style in define const; do
@@ -218,164 +205,149 @@ get_cms_info() {
     fi
 }
 
-get_php_version() {
-    local DOMAIN=$1
-    local CONF_FILE="/etc/httpd/conf.d/${DOMAIN}.conf"
+# Ширину считаем по видимому тексту до добавления цвета.
+checkip_row() {
+  local number="$1" address="$2" ip="$3" days="$4" cms="$5" php="$6" size="$7"
+  local display="${8:-$address}" ip_color="" padding=$((address_width - ${#address}))
+  [[ -n "$server_ip" && "$ip" == "$server_ip" ]] && ip_color="$GREEN"
 
-    if [ -f "$CONF_FILE" ]; then
-        local PHP_VERSION
-        PHP_VERSION=$(grep -oP 'SetHandler\s+"proxy:unix:/var/opt/remi/php\K[0-9]+' "$CONF_FILE")
-        if [ -n "$PHP_VERSION" ]; then
-            echo "php ${PHP_VERSION}"
-        else
-            echo "-"
-        fi
-    else
-        echo "-"
-    fi
+  # Длинное имя оставляем целиком. Для IPv6 и длинной версии CMS даём место во второй строке.
+  printf '%3s %s' "$number" "$display"
+  if ((padding < 0 || ${#ip} > 15 || ${#cms} > 16)); then
+    printf '\n'
+    padding=$((address_width + 4))
+    if ((${#ip} > 15)); then padding=$((padding - ${#ip} + 15)); fi
+    if ((${#cms} > 16)); then padding=$((padding - ${#cms} + 16)); fi
+    if ((padding < 0)); then padding=0; fi
+  fi
+  printf '%*s │ %s%-15s%s │ %*s%s │ %-16s │ %4s │ %*s%s\n' \
+    "$padding" '' "$ip_color" "$ip" "$WHITE" "$((9 - ${#days}))" '' "$days" \
+    "$cms" "$php" "$((11 - ${#size}))" '' "$size"
 }
 
-CheckIP() {
-  clear
-  echo "Что значат цвета IP:"
-  echo -e "${RED}Красный цвет${WHITE} – сайт недоступен (проблемы с доменом)"
-  echo -e "${GREEN}Зеленый цвет${WHITE} – все ок, сайт доступен по IP адресу этого сервера"
-  echo -e "Белый цвет – сайт доступен по другому IP адресу"
-  echo
-
-  local myip
-  myip="($(ip route get 1 | grep -Eo 'src [0-9\.]{1,20}' | awk '{print $NF;exit}'))"
-  echo -e "Адрес этого сервера: ${GREEN}${myip}${WHITE}"
-
-  echo "───────────────────────────────────────────"
-  local site_number=1
-  for file in /var/www/*; do
-    if [ -d "$file" ]; then
-      local SiteUser="${file##*/}"
-      if [[ ${SiteUser} == "cgi-bin" ]]; then
-        continue
-      fi
-      if [[ ${SiteUser} == "html" ]]; then
-        continue
-      fi
-      echo -e "${YELLOW}${SiteUser}${WHITE}:"
-      for PathToSiteName in ${file}/www/*; do
-        if [ -d "$PathToSiteName" ]; then
-          local SiteName="${PathToSiteName##*/}"
-          local CONF_FILE="/etc/httpd/conf.d/${SiteName}.conf"
-
-          if [ -f "$CONF_FILE" ]; then
-            local site_available=false
-            local ip=""
-            local protocol=""
-            local certificate_expiration=""
-            if timeout -k 1s 10s curl --connect-timeout 3 --max-time 8 -I "http://${SiteName}" &>/dev/null; then
-              site_available=true
-              ip=$(timeout -k 1s 5s ping -n -c 1 -W 2 "$SiteName" 2>/dev/null | grep PING | awk '{ print $3 }')
-              protocol=$(check_certificate "$SiteName")
-              certificate_expiration=$(check_certificate_expiration "$SiteName")
-            fi
-            printf " %3d │ " "$site_number"
-            ((site_number++))
-            if "$site_available"; then
-              if [[ "$myip" == "$ip" ]]; then
-                printf "${GREEN}%-19s${WHITE}" "$ip"
-              else
-                printf "%-19s" "$ip"
-              fi
-              printf "%s" "$protocol"
-              if [[ "$SiteName" =~ (xn\-\-) ]]
-              then
-                unicode_domain=$(idn2 -d "$SiteName")
-              else
-                unicode_domain=$SiteName
-              fi
-              echo -e -n " ${LGREEN}"
-              unicode_printf 32 "$unicode_domain"
-              echo -e -n " ${WHITE}│ "
-              printf "%s" "$certificate_expiration"
-            else
-              # Держим ту же сетку колонок, что и у "живой" строки: IP(19) + proto(8)
-              printf "%-19s%-8s" " " " "
-              if [[ "$SiteName" =~ (xn\-\-) ]]
-              then
-                unicode_domain=$(idn2 -d "$SiteName")
-              else
-                unicode_domain=$SiteName
-              fi
-              echo -e -n " ${RED}"
-              unicode_printf 32 "$unicode_domain"
-              echo -e -n " ${WHITE}│ "
-              printf "%13s" "-"
-            fi
-            local cms_info="-"
-            local cms_root
-            if cms_root=$(checkip_document_root "$CONF_FILE" "$PathToSiteName"); then
-              cms_info=$(get_cms_info "$cms_root")
-            fi
-            printf " │ %21s" "$cms_info"
-            PHP_VERSION=$(get_php_version "$SiteName")
-            printf " │ %6s" "${PHP_VERSION}"
-            FOLDER_SIZE_MB=$(du -sm "${PathToSiteName}" | awk '{print $1}' | sed ':a;s/\([^0-9.][0-9]\+\|^[0-9]\+\)\([0-9]\{3\}\)/\1\ \2/g;ta')
-            printf " │ ${LWHITE}%9s ${WHITE}Mb" "${FOLDER_SIZE_MB} "
-            echo
-          else
-            printf "     │ %-19s" " "
-            input_variable="папка ${RED}${SiteName}${WHITE} не сайт"
-
-            # Убираем управляющие символы для подсчета длины строки
-            plain_text=$(echo -e "$input_variable" | sed -r 's/\x1B\[[0-9;]*[a-zA-Z]//g')
-
-            # Вычисляем длину строки без учета управляющих символов
-            plain_length=${#plain_text}
-
-            # Выравниваем левую часть до той же позиции, где у обычных строк начинается колонка SSL.
-            left_width=41
-            if (( plain_length < left_width )); then
-              padding_length=$((left_width - plain_length))
-              padding=$(printf "%${padding_length}s" "")
-            else
-              padding=""
-            fi
-
-            echo -e -n "${input_variable}${padding}"
-            printf " │ %13s │ %21s │ %6s │" "-" "-" "-"
-            FOLDER_SIZE_MB=$(du -sm "${PathToSiteName}" | awk '{print $1}' | sed ':a;s/\([^0-9.][0-9]\+\|^[0-9]\+\)\([0-9]\{3\}\)/\1\ \2/g;ta')
-            printf " ${LWHITE}%9s ${WHITE}Mb" "${FOLDER_SIZE_MB} "
-            echo
-          fi
-        fi
-      done
-    fi
-  done
-  echo "───────────────────────────────────────────"
-  # Функция красивого форматирования чисел через пробел
-  format_number() {
-    LC_NUMERIC=en_US.UTF-8 printf "%'d" "$1" | sed 's/,/ /g'
-  }
-
-  # --- 1. Данные диска ---
-  read TOTAL USED AVAIL <<< "$(df --output=size,used,avail -m /var/www | tail -1)"
-
-  # --- 2. Размер сайтов ---
-  SITES_MB=$(du -sm /var/www | awk '{print $1}')
-
-  # --- 3. Процент свободного места ---
-  PERCENT_FREE=$(( AVAIL * 100 / TOTAL ))
-
-  # --- 4. Цвет ---
-  if   (( PERCENT_FREE >= 30 )); then
-    COLOR_FREE="$GREEN"
-  elif (( PERCENT_FREE >= 15 )); then
-    COLOR_FREE="$YELLOW"
-  else
-    COLOR_FREE="$RED"
+checkip_site() {
+  local number="$1" path="$2" conf="$3" size="$4"
+  local domain="${path##*/}" name protocol scheme="" scheme_color="" display ip="-" remote_ip ssl_days="-"
+  local cms_root cms="-" php="-" version
+  name="$domain"
+  if [[ "$domain" == *xn--* ]]; then
+    name="$(idn2 -d "$domain" 2>/dev/null)" || name="$domain"
   fi
 
-  # --- 5. Красивый вывод с пробелами между тысячами ---
-  printf "Общий объём диска:    ${LWHITE}%10s${WHITE} MB\n" "$(format_number "$TOTAL")"
-  printf "Размер всех сайтов:   ${LWHITE}%10s${WHITE} MB\n" "$(format_number "$SITES_MB")"
-  printf "Свободно на диске:    ${COLOR_FREE}%10s${WHITE} MB (%2d%%)\n" \
-    "$(format_number "$AVAIL")" "$PERCENT_FREE"
-  vertical_menu "current" 2 0 5 "Нажмите Enter"
+  # Проверяем только ответ на HEAD без авторизации. Ошибка сертификата не должна
+  # скрывать доступный HTTPS-сайт и срок его сертификата.
+  display="$RED$name$WHITE"
+  for protocol in https:// http://; do
+    if remote_ip="$(timeout -k 1s 10s curl -q --noproxy '*' --connect-timeout 3 --max-time 8 \
+      -s -k -I -o /dev/null -w '%{remote_ip}' "$protocol$domain" 2>/dev/null)" && [[ -n "$remote_ip" ]]; then
+      ip="$remote_ip"
+      scheme="$protocol"
+      if [[ "$scheme" == https:// ]]; then
+        checkip_certificate "$domain" "$ip" || :
+      fi
+      display="$scheme_color$scheme$WHITE$name"
+      break
+    fi
+  done
+
+  if cms_root="$(checkip_document_root "$conf" "$path")"; then
+    cms="$(get_cms_info "$cms_root")"
+  fi
+  if version="$(get_site_php_version "$domain")"; then
+    version="${version#php}"
+    php="${version:0:1}.${version:1}"
+  fi
+  checkip_row "$number" "$scheme$name" "$ip" "$ssl_days" "$cms" "$php" "$size" "$display"
 }
+
+checkip_disk_usage() {
+  local stats total available sites percent color
+  if stats="$(df --output=size,avail -m /var/www 2>/dev/null)" &&
+    read -r total available <<< "${stats##*$'\n'}" &&
+    [[ "$total" =~ ^[1-9][0-9]*$ && "$available" =~ ^[0-9]+$ ]]; then
+    percent=$((available * 100 / total))
+    color="$GREEN"
+    if ((percent < 15)); then
+      color="$RED"
+    elif ((percent < 30)); then
+      color="$YELLOW"
+    fi
+    printf -- "${MSG[common.disk_total]}\n" "$(checkip_number "$total") ${MSG[common.mib]}"
+    printf -- "${MSG[common.disk_free]}\n" "$color$(checkip_number "$available") ${MSG[common.mib]} ($percent%)$WHITE"
+  else
+    printf -- "${MSG[common.disk_stats_failed]}\n" /var/www >&2
+  fi
+  if sites="$(checkip_size /var/www)"; then
+    sites+=" ${MSG[common.mib]}"
+  else
+    sites="${MSG[common.unknown]}"
+  fi
+  printf -- "${MSG[checkip.sites_size]}\n" "$sites"
+}
+
+CheckIP() (
+  local RISH_HOME RISH_LANG=ru
+  RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    source "$RISH_HOME/rish_config.sh" || return 1
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" || return 1
+  rish_load_messages common || return 1
+  rish_load_messages server_management || return 1
+  rish_load_messages checkip || return 1
+  source "$RISH_HOME/php_helpers.sh" || return 1
+  source "$RISH_HOME/scripts/site_helpers.sh" || return 1
+  if ! declare -F vertical_menu >/dev/null; then
+    source "$RISH_HOME/windows.sh" || return 1
+  fi
+
+  local LC_ALL=C.UTF-8
+  local server_ip user_dir path name conf size label columns address_width line
+  local site_number=1
+  clear
+  printf '%s\n' "${MSG[checkip.legend]}"
+  printf -- "${MSG[checkip.unreachable]}\n" "$RED${MSG[common.red]}$WHITE"
+  printf -- "${MSG[checkip.local]}\n" "$GREEN${MSG[common.green]}$WHITE"
+  printf -- "${MSG[checkip.other]}\n" "${MSG[common.white]}"
+  printf -- "${MSG[checkip.mismatch]}\n\n" "${RED}https://$WHITE"
+
+  server_ip="$(ip route get 1 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}')" || server_ip=""
+  printf -- "${MSG[server.info.ip]}\n" "$GREEN${server_ip:-${MSG[common.unknown]}}$WHITE"
+
+  read -r _ columns <<< "$(stty size 2>/dev/null)"
+  [[ "$columns" =~ ^[1-9][0-9]*$ ]] || columns=120
+  # Номер с отступом (4), пять разделителей (15), IP (15), SSL (9), CMS (16), PHP (4) и размер (11).
+  address_width=$((columns - 74))
+  if ((address_width < 1)); then address_width=1; fi
+  printf -v line '%*s' "$columns" ''
+  line="${line// /─}"
+  printf '%s\n' "$line"
+  printf -v label -- "${MSG[common.size_unit]}" "${MSG[common.mib]}"
+  checkip_row '#' "${MSG[checkip.site]}" IP "${MSG[checkip.ssl_days]}" CMS PHP "$label"
+
+  for user_dir in /var/www/*; do
+    [[ -d "$user_dir/www" ]] || continue
+    case "${user_dir##*/}" in cgi-bin|html) continue ;; esac
+    printf '%s:\n' "$YELLOW${user_dir##*/}$WHITE"
+    for path in "$user_dir"/www/*; do
+      [[ -d "$path" ]] || continue
+      name="${path##*/}"
+      conf="/etc/httpd/conf.d/$name.conf"
+      size="$(checkip_size "$path")" || size="-"
+      if [[ -f "$conf" ]]; then
+        checkip_site "$site_number" "$path" "$conf" "$size"
+        site_number=$((site_number + 1))
+      else
+        printf -v label -- "${MSG[checkip.folder]}" "$name"
+        checkip_row '' "$label" - - - - "$size"
+      fi
+    done
+  done
+  printf '%s\n' "$line"
+  checkip_disk_usage
+  vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
+)
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  CheckIP
+fi

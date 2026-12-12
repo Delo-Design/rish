@@ -200,3 +200,10 @@ MSG[common.password_generate]='Сгенерировать сложный пар�
 MSG[common.password_manual]='Ввести пароль самостоятельно'
 MSG[common.password_generate_failed]='Не удалось сгенерировать пароль.'
 MSG[common.password_change]='Сменить пароль'
+
+MSG[common.red]='Красный'
+MSG[common.green]='Зелёный'
+MSG[common.white]='Белый'
+MSG[common.size_unit]='Размер, %s'
+MSG[common.disk_total]='Общий объём диска: %s'
+MSG[common.disk_stats_failed]='Не удалось получить сведения о диске для %s.'

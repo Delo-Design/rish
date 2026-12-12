@@ -30,9 +30,7 @@ k  {mc.restore_cron}
   bash /root/rish/update.sh
 
 8  {mc.stats}
-    source /root/rish/scripts/checkip.sh
-    source /root/rish/windows.sh
-    CheckIP
+  bash /root/rish/scripts/checkip.sh
 
 9  {mc.backups}
     bash /root/rish/backup2.sh --mc %f %d
