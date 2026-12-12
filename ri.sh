@@ -5,7 +5,7 @@
 SCRIPTVERSION='1.0.1'
 GREEN=$'\033[0;32m'
 RED=$'\033[0;31m'
-LRED='\033[1;31m'
+LRED=$'\033[1;31m'
 VIOLET=$'\033[0;35m'
 WHITE=$'\033[0m'
 YELLOW=$'\033[0;33m'
@@ -1495,10 +1495,9 @@ EOF
 
   STEP=4900
   if ! check_step "$STEP"; then
-    echo ""
-    echo ""
-    echo -e "Теперь ${GREEN}создаем${WHITE} пользователя для работы с сайтом. "
-    echo "Имя пользователя набирается латинскими буквами без спецсимволов, тире и точек."
+    rish_load_messages create_user || exit 1
+    rish_load_messages user_credentials || exit 1
+    printf '\n\n%s\n%s\n' "${MSG[create.install.intro]}" "${MSG[create.install.name_hint]}"
 
     if CreateUser "siteuser"; then
       mark_step_completed "$STEP"
@@ -1506,7 +1505,7 @@ EOF
         mark_step_completed 5000
       fi
     else
-      echo -e "${RED}Не удалось создать первого пользователя сайта.${WHITE}"
+      printf '%s\n' "${MSG[create.install.failed]}" >&2
       exit 1
     fi
   fi

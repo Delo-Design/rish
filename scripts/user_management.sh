@@ -682,7 +682,9 @@ UserManagementMenu() {
         ;;
       2)
         clear
-        CreateUser ""
+        if rish_load_messages create_user && rish_load_messages user_credentials; then
+          CreateUser ""
+        fi
         wait_for_user_menu
         ;;
       0)

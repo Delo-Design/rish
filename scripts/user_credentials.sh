@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2154
 
 RISH_CREDENTIALS_DIR="${RISH_HOME:-/root/rish}/credentials"
 RISH_CREDENTIALS_MIGRATION_ERROR=""
@@ -17,7 +18,7 @@ rish_credentials_file() {
 ensure_rish_credentials_dir() {
   if [[ -e "$RISH_CREDENTIALS_DIR" || -L "$RISH_CREDENTIALS_DIR" ]]; then
     if [[ ! -d "$RISH_CREDENTIALS_DIR" || -L "$RISH_CREDENTIALS_DIR" ]]; then
-      echo "Отказ: ${RISH_CREDENTIALS_DIR} не является обычным каталогом." >&2
+      printf -- "${MSG[credentials.invalid_dir]}\n" "$RISH_CREDENTIALS_DIR" >&2
       return 1
     fi
   elif ! install -d -m 700 -o root -g root "$RISH_CREDENTIALS_DIR"; then
@@ -318,25 +319,19 @@ write_user_credentials() {
 
   ensure_rish_credentials_dir || return 1
   if [[ -e "$credentials_file" || -L "$credentials_file" ]]; then
-    echo "Отказ: файл учетных данных ${credentials_file} уже существует." >&2
+    printf -- "${MSG[credentials.file_exists]}\n" "$credentials_file" >&2
     return 1
   fi
 
   temp_file="$(mktemp "${RISH_CREDENTIALS_DIR}/.${user}.rish-tmp.XXXXXX")" || return 1
   if ! {
-    printf '# Учетные данные пользователя RISH.\n'
-    printf '# Файл используется скриптами RISH при автоматической установке\n'
-    printf '# и настройке сайтов и баз данных.\n'
+    printf '# %s\n' "${MSG[credentials.note.title]}" "${MSG[credentials.note.usage]}"
     printf '#\n'
-    printf '# По умолчанию авторизация SFTP по паролю запрещена настройками RISH.\n'
-    printf '# Сохранённый пароль можно использовать, если администратор вручную\n'
-    printf '# разрешит парольную авторизацию для пользователей SFTP.\n'
-    printf '# Рекомендуемый способ подключения — SSH-ключ.\n'
-    printf '# Публичные ключи пользователя хранятся в:\n'
-    printf '# /etc/ssh/authorized_keys/%s\n' "$user"
+    printf '# %s\n' "${MSG[credentials.note.sftp]}" "${MSG[credentials.note.password]}" "${MSG[credentials.note.ssh_key]}"
+    printf -- "# ${MSG[credentials.note.public_keys]}\n" "/etc/ssh/authorized_keys/$user"
     printf '#\n'
-    printf '# Не переименовывайте секции и параметры.\n'
-    printf '# Права файла должны оставаться root:root 600.\n'
+    printf '# %s\n' "${MSG[credentials.note.sections]}"
+    printf -- "# ${MSG[credentials.note.permissions]}\n" 'root:root 600'
     printf '\n[SFTP]\n'
     printf 'Login = %s\n' "$user"
     printf 'Password = %s\n' "$sftp_password"
@@ -384,11 +379,11 @@ migrate_legacy_user_credentials() {
 
   RISH_CREDENTIALS_MIGRATION_ERROR=""
   credentials_file="$(rish_credentials_file "$user")" || {
-    RISH_CREDENTIALS_MIGRATION_ERROR="недопустимое имя пользователя"
+    RISH_CREDENTIALS_MIGRATION_ERROR="${MSG[credentials.migration.invalid_user]}"
     return 1
   }
   if [[ ! -f "$legacy_file" || -L "$legacy_file" ]]; then
-    RISH_CREDENTIALS_MIGRATION_ERROR="исходный файл имеет недопустимый тип"
+    RISH_CREDENTIALS_MIGRATION_ERROR="${MSG[credentials.migration.source_type]}"
     return 1
   fi
 
@@ -397,36 +392,36 @@ migrate_legacy_user_credentials() {
   site_login="$(awk '$1 == "defaultsiteaccount" { print $2; exit }' "$legacy_file")"
   site_password="$(awk '$1 == "defaultsiteaccount" { print $3; exit }' "$legacy_file")"
   if [[ -z "$sftp_password" || -z "$mariadb_password" || -z "$site_login" || -z "$site_password" ]]; then
-    RISH_CREDENTIALS_MIGRATION_ERROR="исходный файл поврежден или имеет неизвестный формат"
+    RISH_CREDENTIALS_MIGRATION_ERROR="${MSG[credentials.migration.source_format]}"
     return 1
   fi
 
   if [[ -e "$credentials_file" || -L "$credentials_file" ]]; then
     if [[ ! -f "$credentials_file" || -L "$credentials_file" ]]; then
-      RISH_CREDENTIALS_MIGRATION_ERROR="целевой путь имеет недопустимый тип: ${credentials_file}"
+      printf -v RISH_CREDENTIALS_MIGRATION_ERROR -- "${MSG[credentials.migration.target_type]}" "$credentials_file"
       return 1
     fi
     if ! validate_user_credentials "$user"; then
-      RISH_CREDENTIALS_MIGRATION_ERROR="целевой файл поврежден или имеет небезопасные права: ${credentials_file}"
+      printf -v RISH_CREDENTIALS_MIGRATION_ERROR -- "${MSG[credentials.migration.target_invalid]}" "$credentials_file"
       return 1
     fi
     if ! user_credentials_match "$user" "$sftp_password" "$mariadb_password" "$site_login" "$site_password"; then
-      RISH_CREDENTIALS_MIGRATION_ERROR="данные целевого файла не совпадают с исходным: ${credentials_file}"
+      printf -v RISH_CREDENTIALS_MIGRATION_ERROR -- "${MSG[credentials.migration.mismatch]}" "$credentials_file"
       return 1
     fi
   else
     if ! write_user_credentials "$user" "$sftp_password" "$mariadb_password" "$site_login" "$site_password"; then
-      RISH_CREDENTIALS_MIGRATION_ERROR="не удалось создать целевой файл: ${credentials_file}"
+      printf -v RISH_CREDENTIALS_MIGRATION_ERROR -- "${MSG[credentials.migration.create_failed]}" "$credentials_file"
       return 1
     fi
     if ! user_credentials_match "$user" "$sftp_password" "$mariadb_password" "$site_login" "$site_password"; then
-      RISH_CREDENTIALS_MIGRATION_ERROR="созданный целевой файл поврежден: ${credentials_file}"
+      printf -v RISH_CREDENTIALS_MIGRATION_ERROR -- "${MSG[credentials.migration.created_invalid]}" "$credentials_file"
       return 1
     fi
   fi
 
   if ! rm -f -- "$legacy_file"; then
-    RISH_CREDENTIALS_MIGRATION_ERROR="не удалось удалить исходный файл: ${legacy_file}"
+    printf -v RISH_CREDENTIALS_MIGRATION_ERROR -- "${MSG[credentials.migration.delete_failed]}" "$legacy_file"
     return 1
   fi
 }
@@ -450,8 +445,8 @@ migrate_all_legacy_user_credentials() {
   shopt -u nullglob
 
   if ((${#legacy_files[@]} == 0)); then
-    echo "Файлы учетных данных .pass.txt не найдены."
-    echo "Перенос не требуется."
+    printf -- "${MSG[credentials.migration.not_found]}\n" '.pass.txt'
+    printf '%s\n' "${MSG[credentials.migration.not_needed]}"
     return 0
   fi
 
@@ -460,21 +455,21 @@ migrate_all_legacy_user_credentials() {
     user="${user%%/*}"
     credentials_file="${RISH_CREDENTIALS_DIR}/${user}"
     if migrate_legacy_user_credentials "$user"; then
-      printf '  %b%s%b -> %b%s%b %b(ok)%b\n' \
+      printf '  %b%s%b -> %b%s%b %b(%s)%b\n' \
         "${YELLOW:-}" "$legacy_file" "${WHITE:-}" \
         "${YELLOW:-}" "$credentials_file" "${WHITE:-}" \
-        "${GREEN:-}" "${WHITE:-}"
+        "${GREEN:-}" "${MSG[credentials.migration.ok]}" "${WHITE:-}"
       migrated=$((migrated + 1))
     else
       printf '  %b%s%b -> %b%s%b\n' \
         "${YELLOW:-}" "$legacy_file" "${WHITE:-}" \
         "${YELLOW:-}" "$credentials_file" "${WHITE:-}"
-      printf '  Результат: %bошибка%b' "${RED:-}" "${WHITE:-}"
+      printf -- "  ${MSG[credentials.migration.failed]}" "${RED:-}" "${WHITE:-}"
       if [[ -n "$RISH_CREDENTIALS_MIGRATION_ERROR" ]]; then
         printf ' — %s' "$RISH_CREDENTIALS_MIGRATION_ERROR"
       fi
       echo
-      echo "  Исходный файл сохранен."
+      printf '  %s\n' "${MSG[credentials.migration.kept]}"
       failed=$((failed + 1))
     fi
   done
@@ -485,9 +480,8 @@ migrate_all_legacy_user_credentials() {
   else
     error_color="${YELLOW:-}"
   fi
-  printf 'Итог: перенесено — %b%d%b, ошибок — %b%d%b.\n' \
-    "${GREEN:-}" "$migrated" "${WHITE:-}" \
-    "$error_color" "$failed" "${WHITE:-}"
+  printf -- "${MSG[credentials.migration.summary]}\n" \
+    "${GREEN:-}${migrated}${WHITE:-}" "${error_color}${failed}${WHITE:-}"
 
   ((failed == 0))
 }

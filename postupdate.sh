@@ -356,13 +356,12 @@ if ! check_step "$STEP"; then
   if ! legacy_user_credentials_exist; then
     mark_step_completed "$STEP"
   else
-    echo
-    echo -e "${GREEN}Учетные данные пользователей${WHITE} — перенос в защищенное хранение"
-    echo
+    RISH_HOME=/root/rish rish_load_messages user_credentials || exit 1
+    printf '\n%s\n\n' "${MSG[credentials.migration.title]}"
     if migrate_all_legacy_user_credentials; then
       mark_step_completed "$STEP"
     else
-      echo -e "${YELLOW}Перенос выполнен не полностью. Исходные файлы сохранены; шаг будет повторен при следующем обновлении RISH.${WHITE}"
+      printf '%s\n' "${MSG[credentials.migration.retry]}"
     fi
   fi
 fi

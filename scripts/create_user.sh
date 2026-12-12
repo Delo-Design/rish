@@ -36,29 +36,29 @@ rollback_failed_user_creation() {
   local rollback_failed=0
 
   if [[ ! "$user" =~ ^[a-z0-9]+$ ]]; then
-    echo -e "${RED}Откат остановлен:${WHITE} недопустимое имя пользователя."
+    printf '%s\n' "${MSG[create.rollback.invalid]}"
     return 1
   fi
 
-  echo "Отменяем создание пользователя ${user}."
+  printf -- "${MSG[create.rollback.start]}\n" "$user"
 
   if ((credentials_created)); then
     if ! remove_user_credentials "$user"; then
-      echo -e "Не удалось удалить файл учетных данных пользователя ${RED}${user}${WHITE}."
+      printf -- "${MSG[create.rollback.credentials]}\n" "${RED}${user}${WHITE}"
       rollback_failed=1
     fi
   fi
 
   if ((mariadb_user_created)); then
     if ! mariadb -e "DROP USER IF EXISTS '${user}'@'localhost';"; then
-      echo -e "Не удалось удалить учётную запись MariaDB ${RED}'${user}'@'localhost'${WHITE}."
+      printf -- "${MSG[create.rollback.database]}\n" "${RED}'${user}'@'localhost'${WHITE}"
       rollback_failed=1
     fi
   fi
 
   if ((!authorized_keys_file_existed)); then
     if ! rm -f -- "$authorized_keys_file"; then
-      echo -e "Не удалось удалить файл ключей ${RED}${authorized_keys_file}${WHITE}."
+      printf -- "${MSG[create.rollback.keys]}\n" "${RED}${authorized_keys_file}${WHITE}"
       rollback_failed=1
     fi
   fi
@@ -66,7 +66,7 @@ rollback_failed_user_creation() {
   if id "$user" >/dev/null 2>&1; then
     if id -nG apache 2>/dev/null | tr ' ' '\n' | grep -Fxq "$user"; then
       if ! gpasswd -d apache "$user" >/dev/null 2>&1; then
-        echo -e "Не удалось удалить пользователя ${RED}apache${WHITE} из группы ${RED}${user}${WHITE}."
+        printf -- "${MSG[create.rollback.membership]}\n" "${RED}apache${WHITE}" "${RED}${user}${WHITE}"
         rollback_failed=1
       fi
     fi
@@ -77,7 +77,7 @@ rollback_failed_user_creation() {
       userdel --remove "$user" >/dev/null 2>&1 || true
     fi
     if id "$user" >/dev/null 2>&1; then
-      echo -e "Не удалось удалить учётную запись Linux ${RED}${user}${WHITE}."
+      printf -- "${MSG[create.rollback.linux]}\n" "${RED}${user}${WHITE}"
       rollback_failed=1
     fi
   fi
@@ -86,33 +86,33 @@ rollback_failed_user_creation() {
     group_members="$(getent group "$user" | awk -F: '{print $4}')"
     if [[ -z "$group_members" ]]; then
       if ! groupdel "$user" >/dev/null 2>&1; then
-        echo -e "Не удалось удалить группу ${RED}${user}${WHITE}."
+        printf -- "${MSG[create.rollback.group]}\n" "${RED}${user}${WHITE}"
         rollback_failed=1
       fi
     else
-      echo -e "Группа ${RED}${user}${WHITE} не удалена: в ней остались участники ${group_members}."
+      printf -- "${MSG[create.rollback.group_members]}\n" "${RED}${user}${WHITE}" "$group_members"
       rollback_failed=1
     fi
   fi
 
   if ((!user_root_existed)); then
     if ! rm -rf -- "/var/www/${user}"; then
-      echo -e "Не удалось удалить каталог ${RED}/var/www/${user}${WHITE}."
+      printf -- "${MSG[create.rollback.directory]}\n" "${RED}/var/www/${user}${WHITE}"
       rollback_failed=1
     fi
   fi
 
   if ! create_hotlist; then
-    echo -e "Не удалось обновить ${RED}hotlist${WHITE} после отката."
+    printf -- "${MSG[create.rollback.hotlist]}\n" "${RED}hotlist${WHITE}"
     rollback_failed=1
   fi
 
   if ((rollback_failed)); then
-    echo -e "Откат создания пользователя ${RED}${user}${WHITE} выполнен не полностью. Проверьте перечисленные ошибки."
+    printf -- "${MSG[create.rollback.incomplete]}\n" "${RED}${user}${WHITE}"
     return 1
   fi
 
-  echo -e "Создание пользователя ${GREEN}${user}${WHITE} полностью отменено."
+  printf -- "${MSG[create.rollback.done]}\n" "${GREEN}${user}${WHITE}"
   return 0
 }
 
@@ -120,7 +120,7 @@ fail_user_creation() {
   local stage="$1"
   shift
 
-  echo -e "Не удалось выполнить этап создания пользователя: ${RED}${stage}${WHITE}."
+  printf -- "${MSG[create.failed]}\n" "${RED}${stage}${WHITE}"
   rollback_failed_user_creation "$@" || true
   return 1
 }
@@ -162,26 +162,26 @@ print_created_user_credentials() {
   local terminal_columns="${COLUMNS:-80}"
   local content_width=48
   local framed=1
-  local i line label chunk offset label_length padding
+  local i line label chunk offset label_length padding label_width=0
   # Each row is a label/value pair. Add color only after measuring plain text.
   local -a rows=(
-    "Сохраните доступы" ""
+    "${MSG[create.save]}" ""
     "" ""
     "SFTP" ""
-    "  Логин:         " "$user"
-    "  Пароль:        " "$sftp_password"
+    "${MSG[common.login]}" "$user"
+    "${MSG[common.password]}" "$sftp_password"
     "" ""
     "MariaDB" ""
-    "  Сервер:        " "localhost"
-    "  Логин:         " "$user"
-    "  Пароль:        " "$database_password"
+    "${MSG[common.host]}" "localhost"
+    "${MSG[common.login]}" "$user"
+    "${MSG[common.password]}" "$database_password"
     "" ""
-    "Администратор новых сайтов" ""
-    "  Логин (E-mail): " "$site_login"
-    "  Пароль:         " "$site_password"
+    "${MSG[create.administrator]}" ""
+    "${MSG[create.email]}" "$site_login"
+    "${MSG[common.password]}" "$site_password"
     "" ""
-    "Файл доступов:" ""
-    "  " "$credentials_file"
+    "${MSG[create.file]}" ""
+    "" "$credentials_file"
   )
 
   if [[ -t 1 ]] && command -v tput >/dev/null 2>&1; then
@@ -190,6 +190,20 @@ print_created_user_credentials() {
   [[ "$terminal_columns" =~ ^[1-9][0-9]{0,3}$ ]] || terminal_columns=80
 
   for ((i = 0; i < ${#rows[@]}; i += 2)); do
+    if [[ -n "${rows[i + 1]}" ]] && ((${#rows[i]} > label_width)); then
+      label_width=${#rows[i]}
+    fi
+  done
+  for ((i = 0; i < ${#rows[@]}; i += 2)); do
+    if [[ -n "${rows[i + 1]}" ]]; then
+      label="${rows[i]}"
+      if [[ -n "$label" ]]; then
+        printf -v padding '%*s' "$((label_width - ${#label} + 1))" ''
+        rows[i]="  $label:$padding"
+      else
+        rows[i]="  "
+      fi
+    fi
     line="${rows[i]}${rows[i + 1]}"
     if ((${#line} > content_width)); then
       content_width=${#line}
@@ -247,15 +261,15 @@ print_created_user_credentials() {
     repl '─' "$((content_width + 2))"
     printf '┘\n'
   fi
-  printf '\nSFTP: по умолчанию вход по SSH-ключу.\n'
-  printf 'Публичные ключи: %b%s%b\n' "$GREEN" "/etc/ssh/authorized_keys/${user}" "$WHITE"
+  printf '\n%s\n' "${MSG[create.sftp]}"
+  printf -- "${MSG[create.public_keys]}\n" "${GREEN}/etc/ssh/authorized_keys/${user}${WHITE}"
   return 0
 }
 
 CreateUser() {
   local NAME
   local default_username="$1"  # Получаем первый параметр, переданный в функцию
-  local credentials_file
+  local credentials_file stage
   local home_existed=0
   local user_root_existed=0
   local authorized_keys_file_existed=0
@@ -265,10 +279,10 @@ CreateUser() {
   local -a rollback_args=()
   # try to create user
 
-  printf '%bСоздание пользователя\n\n' "$WHITE"
+  printf '%s%s\n\n' "$WHITE" "${MSG[create.title]}"
   while true; do
-    echo "Имя: латинские буквы и цифры, первый символ буква. Пример: okna40."
-    echo -e -n "${WHITE}Имя пользователя (Enter для выхода):${GREEN}"
+    printf -- "${MSG[create.name_hint]}\n" okna40
+    printf '%s%s%s' "$WHITE" "${MSG[create.name_prompt]}" "$GREEN"
     if [[ -z "$default_username" ]]; then
       read -r -e -p " " NAME  # Не задаем значение по умолчанию, если параметр пустой
     else
@@ -278,8 +292,7 @@ CreateUser() {
     if [[ -z "$NAME" || "$NAME" == "EXIT" || "$NAME" == "exit" ]]; then
       echo -e "${WHITE}"
       if ! check_user_dirs_exist; then
-        echo -e "${RED}Нельзя выйти${WHITE}, пока не создан ни один пользователь."
-        echo -e "Создайте хотя бы одного пользователя."
+        printf '%s\n' "${MSG[create.first_required]}"
         continue
       fi
       echo -e "${WHITE}"
@@ -288,21 +301,21 @@ CreateUser() {
 
     NAME="${NAME,,}"
     if [[ ! "$NAME" =~ ^[a-z][a-z0-9]*$ ]]; then
-      echo -e "${WHITE}Некорректное имя."
+      printf '%s%s\n' "$WHITE" "${MSG[create.invalid_name]}"
       continue
     fi
 
     if [[ "$NAME" == "html" ]]; then
-      echo -e "${WHITE}Имя ${RED}html${WHITE} запрещено. Выберите другое."
+      printf -- "${WHITE}${MSG[create.reserved]}\n" "${RED}html${WHITE}"
       continue
     fi
 
-    echo -e "${WHITE}Создать пользователя ${VIOLET}${NAME}${WHITE}?"
-    if vertical_menu "current" 2 0 5 "Создать" "Изменить имя"
+    printf -- "${WHITE}${MSG[create.confirm]}\n" "${VIOLET}${NAME}${WHITE}"
+    if vertical_menu "current" 2 0 5 "${MSG[common.create]}" "${MSG[create.rename]}"
     then
       if id -u "${NAME}" >/dev/null 2>&1
       then
-        echo -e "${WHITE}Такой пользователь уже есть ${LRED}${NAME}${WHITE}"
+        printf -- "${WHITE}${MSG[create.exists]}\n" "${LRED}${NAME}${WHITE}"
       else
         break
       fi
@@ -314,24 +327,24 @@ CreateUser() {
     echo -e "${WHITE}"
     return 0
   else
-    printf '\n%bАдминистратор новых сайтов\n' "$WHITE"
+    printf '\n%s%s\n' "$WHITE" "${MSG[create.administrator]}"
   fi
   while true; do
     printf '%b' "$GREEN"
     read -r -e -i "info@${NAME}.com" \
-      -p $'\001\033[0m\002Логин (E-mail): \001\033[0;32m\002' DEFAULTSITEACCOUNT
+      -p $'\001\033[0m\002'"${MSG[create.email]}: "$'\001\033[0;32m\002' DEFAULTSITEACCOUNT
     printf '%b' "$WHITE"
     if [[ -z "$DEFAULTSITEACCOUNT" ]] || is_valid_site_email "$DEFAULTSITEACCOUNT"; then
       break
     fi
 
-    echo -e "${WHITE}Некорректный E-mail: ${RED}${DEFAULTSITEACCOUNT}${WHITE}"
-    echo "Введите адрес в формате name@example.com или оставьте поле пустым."
+    printf -- "${WHITE}${MSG[create.invalid_email]}\n" "${RED}${DEFAULTSITEACCOUNT}${WHITE}"
+    printf -- "${MSG[create.email_hint]}\n" name@example.com
   done
 
   if id -u "${NAME}" >/dev/null 2>&1
   then
-    echo -e "${WHITE}Такой пользователь уже есть ${LRED}${NAME}${WHITE}"
+    printf -- "${WHITE}${MSG[create.exists]}\n" "${LRED}${NAME}${WHITE}"
     return 1
   fi
 
@@ -341,36 +354,36 @@ CreateUser() {
   getent group "$NAME" >/dev/null 2>&1 && private_group_existed=1
   credentials_file="$(rish_credentials_file "$NAME")" || return 1
   if [[ -e "$credentials_file" || -L "$credentials_file" ]]; then
-    echo -e "Файл учетных данных ${RED}${credentials_file}${WHITE} уже существует."
+    printf -- "${MSG[credentials.file_exists]}\n" "${RED}${credentials_file}${WHITE}"
     return 1
   fi
   rollback_args=("$NAME" "$home_existed" "$user_root_existed" \
     "$authorized_keys_file_existed" "$private_group_existed" "$mariadb_user_created" "$credentials_created")
 
-  printf '\nСоздаём пользователя %b%s%b...\n' "$GREEN" "$NAME" "$WHITE"
+  printf -- "\n${MSG[create.creating]}\n" "${GREEN}${NAME}${WHITE}"
   if ! useradd -s /sbin/nologin "$NAME"; then
-    fail_user_creation "создание учётной записи Linux" "${rollback_args[@]}"
+    fail_user_creation "${MSG[create.stage.linux]}" "${rollback_args[@]}"
     return 1
   fi
 
   pass=$(tr -dc A-Za-z0-9 < /dev/urandom | head -c 16 | xargs)
   if ((${#pass} != 16)); then
-    fail_user_creation "генерация пароля SFTP-пользователя" "${rollback_args[@]}"
+    fail_user_creation "${MSG[create.stage.sftp_password]}" "${rollback_args[@]}"
     return 1
   fi
   if ! printf '%s:%s\n' "$NAME" "$pass" | chpasswd; then
-    fail_user_creation "установка пароля SFTP-пользователя" "${rollback_args[@]}"
+    fail_user_creation "${MSG[create.stage.set_password]}" "${rollback_args[@]}"
     return 1
   fi
 
   pass2=$(tr -dc A-Za-z0-9 < /dev/urandom | head -c 16 | xargs)
   if ((${#pass2} != 16)); then
-    fail_user_creation "генерация пароля MariaDB" "${rollback_args[@]}"
+    fail_user_creation "${MSG[create.stage.database_password]}" "${rollback_args[@]}"
     return 1
   fi
   pass3=$(tr -dc A-Za-z0-9 < /dev/urandom | head -c 16 | xargs)
   if ((${#pass3} != 16)); then
-    fail_user_creation "генерация пароля учётной записи сайта" "${rollback_args[@]}"
+    fail_user_creation "${MSG[create.stage.site_password]}" "${rollback_args[@]}"
     return 1
   fi
 
@@ -380,7 +393,8 @@ CreateUser() {
   fi
 
   if ! write_user_credentials "$NAME" "$pass" "$pass2" "$DEFAULTSITEACCOUNT" "$pass3"; then
-    fail_user_creation "запись файла ${credentials_file}" "${rollback_args[@]}"
+    printf -v stage -- "${MSG[create.stage.credentials]}" "$credentials_file"
+    fail_user_creation "$stage" "${rollback_args[@]}"
     return 1
   fi
   credentials_created=1
@@ -388,11 +402,12 @@ CreateUser() {
     "$authorized_keys_file_existed" "$private_group_existed" "$mariadb_user_created" "$credentials_created")
 
   if ! usermod -aG sftp "$NAME"; then
-    fail_user_creation "добавление пользователя в группу sftp" "${rollback_args[@]}"
+    fail_user_creation "${MSG[create.stage.sftp_group]}" "${rollback_args[@]}"
     return 1
   fi
   if ! usermod -aG "$NAME" apache; then
-    fail_user_creation "добавление apache в группу ${NAME}" "${rollback_args[@]}"
+    printf -v stage -- "${MSG[create.stage.apache_group]}" "$NAME"
+    fail_user_creation "$stage" "${rollback_args[@]}"
     return 1
   fi
 
@@ -402,19 +417,19 @@ CreateUser() {
     ! install -d -m 755 -o "$NAME" -g "$NAME" "/var/www/${NAME}/session" ||
     ! install -d -m 755 -o "$NAME" -g "$NAME" "/var/www/${NAME}/wsdlcache" ||
     ! install -d -m 755 -o "$NAME" -g "$NAME" "/var/www/${NAME}/tmp"; then
-    fail_user_creation "создание каталогов пользователя" "${rollback_args[@]}"
+    fail_user_creation "${MSG[create.stage.directories]}" "${rollback_args[@]}"
     return 1
   fi
 
   if ! ensure_sftp_authorized_keys_file "${NAME}"; then
-    fail_user_creation "создание защищённого файла ключей SFTP" "${rollback_args[@]}"
+    fail_user_creation "${MSG[create.stage.keys]}" "${rollback_args[@]}"
     return 1
   fi
   # Удаляем конфигурацию php по умолчанию (это файлы типа php74-php.conf)
   find /etc/httpd/conf.d -type f -name 'php[0-9][0-9]-php.conf' -exec rm -f {} +
 
   if ! create_hotlist; then
-    fail_user_creation "обновление hotlist" "${rollback_args[@]}"
+    fail_user_creation "${MSG[create.stage.hotlist]}" "${rollback_args[@]}"
     return 1
   fi
 
@@ -422,12 +437,12 @@ CreateUser() {
   then
     mariadb_user_created=1
   else
-    echo -e "во время создания пользователя ${RED}${NAME}${WHITE} MySQL произошла ошибка"
-    fail_user_creation "создание учётной записи MariaDB" "${rollback_args[@]}"
+    printf -- "${MSG[create.database_error]}\n" "${RED}${NAME}${WHITE}"
+    fail_user_creation "${MSG[create.stage.database]}" "${rollback_args[@]}"
     return 1
   fi
 
-  printf '\nПользователь %b%s%b создан.\n\n' "$GREEN" "$NAME" "$WHITE"
+  printf -- "\n${MSG[create.created]}\n\n" "${GREEN}${NAME}${WHITE}"
   print_created_user_credentials "$NAME" "$pass" "$pass2" "$DEFAULTSITEACCOUNT" "$pass3" "$credentials_file"
 
   return 0
