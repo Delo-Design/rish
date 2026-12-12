@@ -985,10 +985,11 @@ rish_fw_ssh_guard() {
     if [[ "${RISH_FIREWALL_TEST_MODE:-0}" == 1 ]]; then
       return 0
     fi
-    rish_fw_error "Адрес текущего SSH-клиента неизвестен. Блокировка недоступна в этой сессии."
+    rish_fw_error "${MSG[firewall.block.forbidden]}" "${MSG[firewall.block.ssh_unknown]}"
     return 1
   }
-  python3 - "$1" "${SSH_CONNECTION:-${SSH_CLIENT:-}}" <<'PY'
+  python3 - "$1" "${SSH_CONNECTION:-${SSH_CLIENT:-}}" \
+    "${MSG[firewall.block.ssh_unknown]}" "${MSG[firewall.block.ssh_included]}" "${MSG[firewall.block.forbidden]}" <<'PY'
 import ipaddress, sys
 try:
     net = ipaddress.ip_network(sys.argv[1], strict=False)
@@ -997,11 +998,10 @@ try:
         peer = peer.ipv4_mapped
     if peer.version == 4 and net.version == 6:
         peer = ipaddress.IPv6Address((0xffff << 32) | int(peer))
-    if peer.version == net.version and peer in net:
-        raise ValueError()
 except (ValueError, IndexError):
-    print('Блокировка запрещена: CIDR включает текущий SSH-клиент либо SSH-контекст неверен.', file=sys.stderr)
-    sys.exit(1)
+    sys.exit(sys.argv[5] % sys.argv[3])
+if peer.version == net.version and peer in net:
+    sys.exit(sys.argv[5] % sys.argv[4])
 PY
 }
 
@@ -2747,7 +2747,7 @@ rish_fw_temporary_whitelist_guard() (
   printf '%s\n' "$1" >"$work/input" || return 1
   rish_fw_whitelist_filter "$work/input" "$work/output" || return 1
   cmp -s "$work/input" "$work/output" || {
-    rish_fw_error "Блокировка пересекается с белым списком. Выберите один из оставшихся незашищённых диапазонов."
+    rish_fw_error "${MSG[firewall.temporary.whitelist]}"
     return 1
   }
 )
@@ -2870,15 +2870,15 @@ rish_fw_temporary_extend() (
     fi
   done <<<"$records"
   [[ -n "$rule" ]] && ((expiry > now)) && rish_fw_cmd --zone="$RISH_FW_ZONE" --query-rich-rule="$rule" >/dev/null 2>&1 || {
-    rish_fw_error "Действующее учтённое временное правило не найдено. Продление недоступно."; return 1;
+    rish_fw_error "${MSG[firewall.temporary.extend_unavailable]}"; return 1;
   }
   if ((now + seconds <= expiry)); then
-    rish_fw_error "Выбранный срок не продлевает текущую блокировку. Укажите более позднее окончание."; return 1
+    rish_fw_error "${MSG[firewall.temporary.too_short]}"; return 1
   fi
   work=$(mktemp) || return 1
   trap 'rm -f -- "$work"' EXIT
   if ! rish_fw_remove_rule_checked "$rule"; then
-    rish_fw_error "Снятие прежней блокировки и отмена её срока не подтверждены. Срок не продлён."
+    rish_fw_error "${MSG[firewall.temporary.remove_failed]}"
     return 1
   fi
   result=$(rish_fw_cmd --zone="$RISH_FW_ZONE" --add-rich-rule="$rule" --timeout="${seconds}s" 2>&1)
@@ -2886,9 +2886,9 @@ rish_fw_temporary_extend() (
     printf '%s\n' "$result" >&2
     remaining=$((expiry - $(rish_fw_now)))
     if ((remaining > 0)); then
-      rish_fw_quiet --zone="$RISH_FW_ZONE" --add-rich-rule="$rule" --timeout="${remaining}s" || rish_fw_error "Прежняя временная блокировка не восстановлена."
+      rish_fw_quiet --zone="$RISH_FW_ZONE" --add-rich-rule="$rule" --timeout="${remaining}s" || rish_fw_error "${MSG[firewall.temporary.not_restored]}"
     fi
-    rish_fw_error "Продление не выполнено."; return 1
+    rish_fw_error "${MSG[firewall.temporary.extend_failed]}"; return 1
   fi
   now=$(rish_fw_now)
   while IFS=$'\t' read -r old_net old_zone old_expiry old_rule; do
@@ -2898,15 +2898,15 @@ rish_fw_temporary_extend() (
   done <<<"$records"
   if ! rish_fw_atomic_file "$work" "$RISH_FW_LEDGER"; then
     if ! rish_fw_remove_rule_checked "$rule"; then
-      rish_fw_error "Новое правило не снято после ошибки записи; прежний срок не восстановлен."
+      rish_fw_error "${MSG[firewall.temporary.new_rule_left]}"
       return 1
     fi
     remaining=$((expiry - $(rish_fw_now)))
-    if ((remaining > 0)); then rish_fw_quiet --zone="$RISH_FW_ZONE" --add-rich-rule="$rule" --timeout="${remaining}s" || rish_fw_error "Прежняя блокировка не восстановлена."; fi
-    rish_fw_error "Учёт срока не сохранён; продление отменено."; return 1
+    if ((remaining > 0)); then rish_fw_quiet --zone="$RISH_FW_ZONE" --add-rich-rule="$rule" --timeout="${remaining}s" || rish_fw_error "${MSG[firewall.temporary.not_restored]}"; fi
+    rish_fw_error "${MSG[firewall.temporary.not_saved]}"; return 1
   fi
-  printf 'Блокировка %s%s%s %sпродлена%s до %s%s%s.\n' \
-    "$RISH_FW_GREEN" "$net" "$RISH_FW_RESET" "$RISH_FW_GREEN" "$RISH_FW_RESET" "$RISH_FW_YELLOW" "$(rish_fw_date "$((now + seconds))")" "$RISH_FW_RESET"
+  printf -- "${MSG[firewall.temporary.extended]}\n" \
+    "$RISH_FW_GREEN$net$RISH_FW_RESET" "$RISH_FW_YELLOW$(rish_fw_date "$((now + seconds))")$RISH_FW_RESET"
 )
 
 rish_fw_temporary_remove() (
@@ -2922,7 +2922,7 @@ rish_fw_temporary_remove() (
       found=1
       rish_fw_cmd --zone="$old_zone" --query-rich-rule="$rule" >/dev/null 2>&1
       query_rc=$?
-      if [[ "$query_rc" != 0 && "$query_rc" != 1 ]]; then rish_fw_error "Не удалось сверить временное правило."; return 1; fi
+      if [[ "$query_rc" != 0 && "$query_rc" != 1 ]]; then rish_fw_error "${MSG[firewall.temporary.check_failed]}" "$old_zone"; return 1; fi
       if [[ "$query_rc" == 0 ]]; then
         result=$(rish_fw_cmd --zone="$old_zone" --remove-rich-rule="$rule" 2>&1)
         if [[ $? != 0 || "$result" == *NOT_ENABLED* ]]; then printf '%s\n' "$result" >&2; return 1; fi
@@ -2936,12 +2936,11 @@ rish_fw_temporary_remove() (
       printf '%s\t%s\t%s\t%s\n' "$old_net" "$old_zone" "$expiry" "$rule" >>"$work"
     fi
   done <<<"$records"
-  [[ "$found" == 1 ]] || { rish_fw_error "Точное временное правило RISH для ${net} не найдено."; return 1; }
+  [[ "$found" == 1 ]] || { rish_fw_error "${MSG[firewall.temporary.missing]}" "$net"; return 1; }
   rish_fw_atomic_file "$work" "$RISH_FW_LEDGER" || {
-    rish_fw_error "Правило снято, но журнал не обновлён. Статус будет сверяться с firewalld."; return 1;
+    rish_fw_error "${MSG[firewall.temporary.ledger_failed]}"; return 1;
   }
-  printf 'Временная блокировка %s%s%s %sснята или уже не действует%s.\n' \
-    "$RISH_FW_GREEN" "$net" "$RISH_FW_RESET" "$RISH_FW_GREEN" "$RISH_FW_RESET"
+  printf -- "${MSG[firewall.temporary.removed]}\n" "$RISH_FW_GREEN$net$RISH_FW_RESET"
 )
 
 rish_fw_ssh_port() {
@@ -3179,7 +3178,7 @@ rish_fw_show_blocks() (
   rish_fw_collect_blocks "$work" || return 1
   rish_fw_table_page "$work" all "" all 0 145 || return 1
   printf '%s\n' "$RISH_FW_TABLE_HEADER" "${RISH_FW_TABLE_LABELS[@]}"
-  printf 'Записей: %s; страниц: %s.\n' "$RISH_FW_TABLE_TOTAL" "$RISH_FW_TABLE_PAGES"
+  printf '%s: %s · %s: %s\n' "${MSG[common.entries]}" "$RISH_FW_TABLE_TOTAL" "${MSG[common.pages]}" "$RISH_FW_TABLE_PAGES"
 )
 
 rish_fw_duration() {
@@ -3189,7 +3188,7 @@ rish_fw_duration() {
     "${MSG[firewall.duration.hours24]}" "${MSG[firewall.duration.custom]}"
   )
   if [[ "$mode" != monitor ]]; then
-    options+=("${MSG[firewall.duration.permanent]}")
+    [[ "$mode" == extend ]] || options+=("${MSG[firewall.duration.permanent]}")
     default=${#options[@]}
   fi
   options+=("${MSG[common.cancel]}")
@@ -3218,7 +3217,7 @@ rish_fw_duration() {
       done
       ;;
     4)
-      [[ "$mode" != monitor ]] || return 1
+      [[ "$mode" != monitor && "$mode" != extend ]] || return 1
       RISH_FW_DURATION=permanent
       ;;
     *) return 1 ;;
@@ -3239,7 +3238,7 @@ rish_fw_promote() (
       rish_fw_temporary_remove "$net" || return 1
     fi
   else
-    rish_fw_error "Постоянная блокировка не применена."
+    rish_fw_error "${MSG[firewall.row.promote_failed]}"
     return 1
   fi
 )
@@ -3354,7 +3353,7 @@ rish_fw_list_rename() (
   directory="$RISH_FW_LIST_DIR/$id"
   work=$(mktemp) || return 1
   trap 'rm -f -- "$work"' EXIT
-  rish_fw_list_meta_json "$id" "$name" "$description" >"$work" || { rish_fw_error "Недопустимое название или описание списка."; return 1; }
+  rish_fw_list_meta_json "$id" "$name" "$description" >"$work" || { rish_fw_error "${MSG[firewall.set.invalid_meta]}"; return 1; }
   rish_fw_secure_path "$directory" && install -d -m 700 -- "$directory" || return 1
   rish_fw_atomic_file "$work" "$directory/metadata.json"
 )
@@ -3749,7 +3748,7 @@ rish_fw_list_remove_entry() (
     if grep -Fxq -- "$net" "$work/current"; then found=1; fi
     grep -Fxv -- "$net" "$work/current" >>"$work/desired" || true
   done
-  [[ "$found" == 1 ]] || { rish_fw_error "Точный адрес или подсеть не найдены в выбранном списке."; return 1; }
+  [[ "$found" == 1 ]] || { rish_fw_error "${MSG[firewall.manage.entry_missing]}"; return 1; }
   rish_fw_list_apply_internal "$id" "$work/desired" replace "${RISH_FW_ZONE:-}" preserve
 )
 
@@ -3769,9 +3768,9 @@ rish_fw_list_delete_references() {
     rish_fw_cmd "${flag[@]}" --direct --get-all-rules >>"$work/refs-$mode-other" || return 1
     rish_fw_cmd "${flag[@]}" --direct --get-all-passthroughs >>"$work/refs-$mode-other" || return 1
   done
-  python3 - "$work" "$name4" "$name6" <<'PY'
+  python3 - "$work" "$name4" "$name6" "${MSG[firewall.manage.in_use]}" "${MSG[firewall.manage.delete_cancelled]}" <<'PY'
 import os, re, shlex, sys
-directory, name4, name6 = sys.argv[1:]
+directory, name4, name6, in_use, delete_cancelled = sys.argv[1:]
 names = (name4, name6)
 pattern = re.compile(r'(?<![A-Za-z0-9_-])(?:' + '|'.join(re.escape(n) for n in names) + r')(?![A-Za-z0-9_-])')
 owned = [sorted(shlex.split('rule priority="-100" family="ipv%d" source ipset="%s" drop' % (family, name))) for family, name in ((4, name4), (6, name6))]
@@ -3784,9 +3783,9 @@ try:
                         continue
                     if kind == 'zones' and sorted(shlex.split(line.strip())) in owned:
                         continue
-                    raise ValueError('список используется другим правилом: ' + line.strip())
+                    raise ValueError(in_use % line.strip())
 except (ValueError, OSError, UnicodeError) as error:
-    print('Удаление отменено: %s.' % error, file=sys.stderr)
+    print(delete_cancelled % error, file=sys.stderr)
     sys.exit(1)
 PY
 }
@@ -3845,16 +3844,16 @@ rish_fw_list_delete_restore() {
 }
 
 rish_fw_list_delete() (
-  local id="$1" work directory family mode state set_name xml_path zone row_family rule query_rc result path archive info failed=0 reload_attempted=0 had_sets=0
+  local id="$1" work directory family mode state set_name xml_path zone row_family rule query_rc result path archive="" info failed=0 reload_attempted=0 had_sets=0
   local RISH_FW_LIST_ID="$id"
-  [[ "$id" != manual ]] || { rish_fw_error "Ручной список нельзя удалить. Можно удалить его адреса."; return 1; }
+  [[ "$id" != manual ]] || { rish_fw_error "${MSG[firewall.manage.manual_protected]}"; return 1; }
   rish_fw_list_meta "$id" >/dev/null && rish_fw_active && rish_fw_lock || return 1
   rish_fw_list_meta "$id" >/dev/null || return 1
   directory="$RISH_FW_LIST_DIR/$id"
   # Refuse unexpected/symlinked registry contents instead of deleting recursively.
   for path in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
     [[ -e "$path" || -L "$path" ]] || continue
-    case "${path##*/}" in metadata.json|ipv4.txt|ipv6.txt) ;; *) rish_fw_error "В каталоге списка есть посторонние файлы. Удаление отменено."; return 1;; esac
+    case "${path##*/}" in metadata.json|ipv4.txt|ipv6.txt) ;; *) rish_fw_error "${MSG[firewall.manage.unexpected_files]}"; return 1;; esac
     [[ -f "$path" && ! -L "$path" ]] && rish_fw_secure_path "$path" || return 1
   done
   work=$(mktemp -d) || return 1
@@ -3893,7 +3892,7 @@ rish_fw_list_delete() (
   # Recheck immediately before writes; other administrators do not share our lock.
   rish_fw_list_delete_references "$work" && rish_fw_reload_preview || return 1
   rish_fw_zone_snapshot "$work/zones-rechecked" "$work/refs-runtime-zones" "$work/refs-permanent-zones" &&
-    cmp -s "$work/zones-before" "$work/zones-rechecked" || { rish_fw_error "Подключения списков изменились. Повторите удаление."; return 1; }
+    cmp -s "$work/zones-before" "$work/zones-rechecked" || { rish_fw_error "${MSG[firewall.manage.zones_changed]}"; return 1; }
   while IFS=$'\t' read -r zone mode family query_rc rule; do
     [[ "$query_rc" == 0 ]] || continue
     local -a flag=(); [[ "$mode" != permanent ]] || flag=(--permanent)
@@ -3924,13 +3923,13 @@ rish_fw_list_delete() (
     if [[ "$failed" == 0 ]] && ! mv -- "$directory" "$archive/registry"; then failed=1; fi
   fi
   if [[ "$failed" != 0 ]]; then
-    rish_fw_list_delete_restore "$work" "$reload_attempted" || rish_fw_error "Откат удаления выполнен не полностью. Проверьте списки и правила firewalld вручную."
+    rish_fw_list_delete_restore "$work" "$reload_attempted" || rish_fw_error "${MSG[firewall.manage.rollback_failed]}"
     [[ -z "$archive" ]] || rmdir -- "$archive" 2>/dev/null || true
     return 1
   fi
   # The active registry disappears atomically, only after native deletion verified.
   rm -f -- "$archive/registry/metadata.json" "$archive/registry/ipv4.txt" "$archive/registry/ipv6.txt" &&
-    rmdir -- "$archive/registry" "$archive" || rish_fw_error "Список удалён, но резервный каталог ${archive} не удалось очистить."
+    rmdir -- "$archive/registry" "$archive" || rish_fw_error "${MSG[firewall.manage.cleanup_failed]}" "$archive"
   return 0
 )
 
@@ -3971,9 +3970,13 @@ rish_fw_collect_blocks() (
   done
   rish_fw_read_ledger >"$work/ledger" || return 1
   now=$(rish_fw_now)
-  python3 - "$work" "$now" "$summary" "$coverage" "$RISH_FW_ZONE" >"$target" <<'PY'
+  python3 - "$work" "$now" "$summary" "$coverage" "$RISH_FW_ZONE" \
+    "${MSG[firewall.snapshot.invalid_zones]}" "${MSG[firewall.snapshot.rule_without_zone]}" "${MSG[firewall.snapshot.no_zones]}" \
+    "${MSG[firewall.table.incompatible]}" "${MSG[firewall.table.invalid_entry]}" "${MSG[firewall.table.no_zone]}" \
+    "${MSG[firewall.table.no_rule_zone]}" "${MSG[firewall.table.read_failed]}" >"$target" <<'PY'
 import ipaddress, json, os, re, sys
-directory, now, summary, coverage, selected_zone = sys.argv[1:]
+(directory, now, summary, coverage, selected_zone, invalid_zones, rule_without_zone, no_zones,
+ incompatible, invalid_entry, no_zone, no_rule_zone, read_failed) = sys.argv[1:]
 now = int(now)
 def read(name):
     with open(os.path.join(directory,name),encoding='utf-8') as handle:
@@ -3986,15 +3989,15 @@ def zones(mode):
         if not line[0].isspace():
             match = re.fullmatch(r'([A-Za-z0-9_.-]+)(?: \(([^)]+)\))?',line)
             if not match or match[2] and any(marker.strip() not in ('default','active') for marker in match[2].split(',')):
-                raise ValueError('неизвестный формат списка зон')
+                raise ValueError(invalid_zones)
             zone = match[1]
             result[zone] = set()
         elif zone is None:
-            raise ValueError('правило без зоны')
+            raise ValueError(rule_without_zone)
         elif line.strip().startswith('rule '):
             result[zone].add(line.strip())
     if not result:
-        raise ValueError('список зон пуст')
+        raise ValueError(no_zones)
     return result
 def entries(ident,family,mode):
     name = 'info-%s-%s-%s' % (ident,family,mode)
@@ -4008,13 +4011,16 @@ def entries(ident,family,mode):
     options = dict(token.split('=',1) for token in fields.get('options','').split() if '=' in token)
     expected = 'inet' if family == 4 else 'inet6'
     if fields.get('type') != 'hash:net' or options.get('family','inet') != expected or options.get('timeout','0') != '0' or 'entries' not in fields:
-        raise ValueError('несовместимый набор %s IPv%s' % (ident,family))
+        raise ValueError(incompatible % (ident,family))
     result = set()
     loopback = ipaddress.ip_network('127.0.0.0/8' if family == 4 else '::1/128')
     for value in fields['entries'].split():
-        net = ipaddress.ip_network(value,strict=False)
+        try:
+            net = ipaddress.ip_network(value,strict=False)
+        except ValueError:
+            raise ValueError(invalid_entry) from None
         if net.version != family or net.prefixlen == 0 or net.network_address.is_unspecified or net.overlaps(loopback) or '%' in value:
-            raise ValueError('недопустимый адрес в наборе')
+            raise ValueError(invalid_entry)
         result.add(str(net))
     return result
 def sort_key(value):
@@ -4023,7 +4029,7 @@ def sort_key(value):
 try:
     configurations = {mode: zones(mode) for mode in ('runtime','permanent')}
     if coverage and selected_zone not in configurations['runtime']:
-        raise ValueError('выбранная зона отсутствует')
+        raise ValueError(no_zone)
     coverage_networks = {'runtime': set(), 'permanent': set(), 'temporary': set()}
     records, summaries = [], []
     for metadata in read('metadata').split('\n'):
@@ -4058,14 +4064,14 @@ try:
                 else:
                     state = 'saved'
                 records.append(('P',ident,title,net,zone_text,'-',state,writable))
-        summaries.append((ident,title,','.join(sorted(all_runtime_zones | all_permanent_zones)) or '-', 'Требует сверки' if drift else 'Включён' if all_runtime_zones else 'Отключён'))
+        summaries.append((ident,title,','.join(sorted(all_runtime_zones | all_permanent_zones)) or '-', 'drift' if drift else 'enabled' if all_runtime_zones else 'disabled'))
     for line in read('ledger').splitlines():
         net,zone,expiry,rule = line.split('\t')
         if zone not in configurations['runtime']:
-            raise ValueError('зона временного правила отсутствует')
+            raise ValueError(no_rule_zone)
         present = rule in configurations['runtime'][zone]
         state = 'expired' if not present else 'temporary' if int(expiry) > now else 'uncertain'
-        records.append(('T','temporary','Временные',net,zone,expiry,state,'yes' if present else 'no'))
+        records.append(('T','temporary','temporary',net,zone,expiry,state,'yes' if present else 'no'))
         if coverage and present and zone == selected_zone:
             coverage_networks['temporary'].add(net)
     if summary:
@@ -4085,7 +4091,7 @@ try:
     for record in records:
         print('\t'.join(record))
 except (ValueError,OSError,UnicodeError) as error:
-    print('Не удалось прочитать таблицу блокировок: %s.' % error,file=sys.stderr)
+    print(read_failed % error,file=sys.stderr)
     sys.exit(1)
 PY
 )
@@ -4095,12 +4101,23 @@ PY
 rish_fw_table_page() {
   local source_file="$1" scope="$2" search="$3" filter="$4" page="$5" columns="$6" page_size="${7:-200}" cache="${8:-}" result line label row
   RISH_FW_TABLE_LABELS=(); RISH_FW_TABLE_ROWS=()
-  result=$(python3 - "$source_file" "$scope" "$search" "$filter" "$page" "$columns" "$page_size" "$cache" <<'PY'
+  local -a messages=(
+    "address=${MSG[firewall.block.address]}" "list=${MSG[common.list]}" "type=${MSG[common.type]}"
+    "zones_header=${MSG[firewall.table.zones]}" "duration=${MSG[common.duration]}" "status=${MSG[common.status]}"
+    "P=${MSG[firewall.table.permanent]}" "T=${MSG[firewall.table.temporary]}" "temporary_name=${MSG[firewall.table.filter_temporary]}"
+    "saved=${MSG[firewall.state.saved]}" "runtime=${MSG[firewall.state.runtime]}" "permanent=${MSG[firewall.state.permanent]}"
+    "zones=${MSG[firewall.state.zones]}" "off=${MSG[firewall.state.off]}" "temporary=${MSG[firewall.state.temporary]}"
+    "expired=${MSG[firewall.state.expired]}" "uncertain=${MSG[firewall.state.uncertain]}"
+    "short_runtime=${MSG[firewall.state.short_runtime]}" "short_permanent=${MSG[firewall.state.short_permanent]}"
+    "short_zones=${MSG[firewall.state.short_zones]}" "short_uncertain=${MSG[firewall.state.short_uncertain]}"
+    "unknown=${MSG[common.unknown]}" "invalid_row=${MSG[firewall.table.invalid_row]}"
+  )
+  result=$(python3 - "$source_file" "$scope" "$search" "$filter" "$page" "$columns" "$page_size" "$cache" "${messages[@]}" <<'PY'
 import datetime, ipaddress, json, os, sys
-path, scope, search, kind, page, columns, page_size, cache = sys.argv[1:]
+path, scope, search, kind, page, columns, page_size, cache, *strings = sys.argv[1:]
+msg = dict(item.split('=', 1) for item in strings)
 page, columns = int(page), max(30, int(columns))
 page_size = min(200,max(1,int(page_size)))
-states = {'saved':'Заблокирован', 'runtime':'Только действующая', 'permanent':'Только сохранённая', 'zones':'Различаются зоны', 'off':'Отключена', 'temporary':'Действует', 'expired':'Не действует', 'uncertain':'Срок не подтверждён'}
 query = None
 try:
     query = ipaddress.ip_network(search, strict=False) if search else None
@@ -4109,7 +4126,7 @@ except ValueError:
 rows, metadata = [], None
 if cache:
     source_stat = os.stat(path)
-    key = [path, scope, search, kind, page_size, source_stat.st_mtime_ns, source_stat.st_size]
+    key = [path, scope, search, kind, page_size, source_stat.st_mtime_ns, source_stat.st_size, msg['temporary_name'], msg['address']]
     try:
         with open(cache+'.json', encoding='utf-8') as handle:
             metadata = json.load(handle)
@@ -4123,7 +4140,7 @@ def selected():
         for line in handle:
             values = line.rstrip('\n').split('\t')
             if len(values) != 8:
-                raise ValueError('Некорректная строка таблицы')
+                sys.exit(msg['invalid_row'])
             typ, ident, title, net, zones, expiry, state, writable = values
             if scope.startswith('temporary:') and (typ != 'T' or zones != scope.split(':',1)[1]):
                 continue
@@ -4132,7 +4149,9 @@ def selected():
             if kind in ('P', 'T') and typ != kind:
                 continue
             if search:
-                match = folded in ' '.join(values[:5]).casefold()
+                if typ == 'T':
+                    title = msg['temporary_name']
+                match = folded in ' '.join((typ, ident, title, net, zones)).casefold()
                 if query and not match:
                     network = ipaddress.ip_network(net)
                     match = network.version == query.version and network.overlaps(query)
@@ -4140,7 +4159,7 @@ def selected():
                     continue
             yield values
 if metadata is None:
-    total, address_width, offsets = 0, len('Адрес / подсеть'), []
+    total, address_width, offsets = 0, len(msg['address']), []
     if cache:
         try:
             os.unlink(cache+'.json')
@@ -4181,13 +4200,15 @@ def clip(text, width):
 def label(values, header=False):
     typ, ident, title, net, zones, expiry, state, writable = values
     state_code = state
-    typ = 'Тип' if header else 'Постоянная' if typ == 'P' else 'Временная'
-    state = 'Состояние' if header else states[state]
+    if typ == 'T':
+        title = msg['temporary_name']
+    typ = msg['type'] if header else msg[typ]
+    state = msg['status'] if header else msg[state]
     until = '—'
     if header:
-        until = 'Срок'
+        until = msg['duration']
     elif expiry != '-':
-        until = datetime.datetime.fromtimestamp(int(expiry)).strftime('%d.%m %H:%M') if expiry != '0' else 'неизвестен'
+        until = datetime.datetime.fromtimestamp(int(expiry)).strftime('%d.%m %H:%M') if expiry != '0' else msg['unknown']
     if columns >= 145:
         return '%-*s │ %-18s │ %-10s │ %-14s │ %-11s │ %s' % (address_width, net, clip(title,18), typ, clip(zones,14), until, state)
     if scope == 'all' and columns >= 120:
@@ -4197,11 +4218,11 @@ def label(values, header=False):
     if columns < 55:
         return clip(net, max(12, columns-8))
     if not header:
-        state = {'saved':'Заблокирован', 'runtime':'Не сохранена', 'permanent':'Не применена', 'zones':'Разные зоны', 'off':'Отключена', 'temporary':'Действует', 'expired':'Не действует', 'uncertain':'Срок неясен'}[state_code]
+        state = msg.get('short_' + state_code, state)
     width = min(address_width, max(12, columns - 30))
     state_width = max(6, columns-width-24)
     return ('%-'+str(width)+'s │ %-10s │ %s') % (clip(net,width), typ, clip(state,state_width))
-headers = ['P','Список','Список','Адрес / подсеть','Зоны','-','saved','no']
+headers = ['P','',msg['list'],msg['address'],msg['zones_header'],'-','saved','no']
 print(label(headers, True))
 for values in rows:
     print(label(values) + '\t' + '\t'.join(values))
@@ -4247,26 +4268,31 @@ rish_fw_row_info() {
   local kind id name net zones expiry state writable
   IFS=$'\t' read -r kind id name net zones expiry state writable <<<"$1"
   printf '\n'
-  rish_fw_field "Адрес / подсеть" "$net"
-  rish_fw_field "Список" "$name"
-  rish_fw_field "Зоны" "$zones"
+  [[ "$kind" != T ]] || name="${MSG[firewall.table.filter_temporary]}"
+  rish_fw_field "${MSG[firewall.block.address]}" "$net"
+  rish_fw_field "${MSG[common.list]}" "$name"
+  rish_fw_field "${MSG[firewall.table.zones]}" "$zones"
   if [[ "$kind" == T ]]; then
-    if [[ "$expiry" == 0 ]]; then rish_fw_field "Срок" "не подтверждён" "$RISH_FW_YELLOW";
-    else rish_fw_field "Записанный срок" "$(rish_fw_date "$expiry")" "$RISH_FW_YELLOW"; fi
+    if [[ "$expiry" == 0 ]]; then rish_fw_field "${MSG[common.duration]}" "${MSG[firewall.row.unconfirmed]}" "$RISH_FW_YELLOW";
+    else rish_fw_field "${MSG[firewall.row.deadline]}" "$(rish_fw_date "$expiry")" "$RISH_FW_YELLOW"; fi
   fi
   case "$state" in
-    saved) state="Заблокирован";; runtime) state="Есть только в действующих настройках";;
-    permanent) state="Есть только в сохранённых настройках";; zones) state="Зоны применения различаются";;
-    off) state="Список отключён";; temporary) state="Действует";; expired) state="Не действует";;
-    uncertain) state="Действует; срок не подтверждён";;
+    saved) state="${MSG[firewall.state.saved]}" ;;
+    runtime) state="${MSG[firewall.row.runtime]}" ;;
+    permanent) state="${MSG[firewall.row.permanent]}" ;;
+    zones) state="${MSG[firewall.row.zones]}" ;;
+    off) state="${MSG[firewall.row.off]}" ;;
+    temporary) state="${MSG[firewall.state.temporary]}" ;;
+    expired) state="${MSG[firewall.state.expired]}" ;;
+    uncertain) state="${MSG[firewall.row.uncertain]}" ;;
   esac
-  rish_fw_field "Состояние" "$state" "$RISH_FW_YELLOW"
-  [[ "$writable" != no ]] || printf 'Изменение этой записи недоступно; проверьте состояние списка.\n'
+  rish_fw_field "${MSG[common.status]}" "$state" "$RISH_FW_YELLOW"
+  [[ "$writable" != no ]] || printf '%s\n' "${MSG[firewall.row.readonly]}"
 }
 
 # Revalidate the stable raw identity under the same lock as the backend action.
 rish_fw_row_action() (
-  local original="$1" action="$2" kind id name net zones expiry state writable work found line newkind newid newname newnet newzones rest
+  local original="$1" action="$2" kind id name net zones expiry state writable work found line newkind newid newname newnet newzones rest prompt rc
   IFS=$'\t' read -r kind id name net zones expiry state writable <<<"$original"
   rish_fw_lock || return 1
   work=$(mktemp) || return 1
@@ -4277,31 +4303,34 @@ rish_fw_row_action() (
     IFS=$'\t' read -r newkind newid newname newnet newzones rest <<<"$line"
     if [[ "$newkind" == "$kind" && "$newid" == "$id" && "$newnet" == "$net" && ( "$kind" == P || "$newzones" == "$zones" ) ]]; then found="$line"; break; fi
   done <"$work"
-  [[ -n "$found" ]] || { rish_fw_error "Запись уже изменилась. Обновите таблицу."; return 1; }
+  [[ -n "$found" ]] || { rish_fw_error "${MSG[firewall.row.changed]}"; return 1; }
   IFS=$'\t' read -r kind id name net zones expiry state writable <<<"$found"
-  [[ "$writable" == yes ]] || { rish_fw_error "Изменение записи недоступно. Обновите таблицу."; return 1; }
+  [[ "$writable" == yes ]] || { rish_fw_error "${MSG[firewall.row.unavailable]}"; return 1; }
   if [[ "$kind" == P ]]; then
     [[ "$action" == remove ]] || return 2
-    rish_fw_confirm "Удалить ${RISH_FW_GREEN}${net}${RISH_FW_RESET} из списка ${RISH_FW_GREEN}${name}${RISH_FW_RESET}?" || return 0
+    printf -v prompt -- "${MSG[firewall.row.remove_confirm]}" "$RISH_FW_GREEN$net$RISH_FW_RESET" "$RISH_FW_GREEN$name$RISH_FW_RESET"
+    rish_fw_confirm "$prompt" || return 0
     rish_fw_ui_changed || return 1
     rish_fw_list_remove_entry "$id" "$net"
   else
     local RISH_FW_ZONE="$zones"
     case "$action" in
       remove)
-        rish_fw_confirm "Снять блокировку ${RISH_FW_GREEN}${net}${RISH_FW_RESET} в зоне ${RISH_FW_GREEN}${zones}${RISH_FW_RESET}?" || return 0
+        printf -v prompt -- "${MSG[firewall.row.unblock_confirm]}" "$RISH_FW_GREEN$net$RISH_FW_RESET" "$RISH_FW_GREEN$zones$RISH_FW_RESET"
+        rish_fw_confirm "$prompt" || return 0
         rish_fw_ui_changed || return 1
         rish_fw_temporary_remove "$net" ;;
       extend)
-        [[ "$state" == temporary && "$expiry" -gt "$(rish_fw_now)" ]] || return 1
-        rish_fw_duration || return 0
-        [[ "$RISH_FW_DURATION" != permanent ]] || { rish_fw_error "Выберите временный срок."; return 1; }
-        rish_fw_confirm "Продлить блокировку от текущего момента?" || return 0
+        [[ "$state" == temporary && "$expiry" -gt "$(rish_fw_now)" ]] || { rish_fw_error "${MSG[firewall.temporary.extend_unavailable]}"; return 1; }
+        rish_fw_duration extend || return 0
+        rish_fw_confirm "${MSG[firewall.row.extend_confirm]}" || return 0
         rish_fw_ui_changed || return 1
         rish_fw_temporary_extend "$net" "$RISH_FW_DURATION" ;;
       promote)
-        rish_fw_choose_list || return 0
-        rish_fw_confirm "Сделать блокировку ${RISH_FW_GREEN}${net}${RISH_FW_RESET} постоянной в зоне ${RISH_FW_GREEN}${zones}${RISH_FW_RESET}, список ${RISH_FW_GREEN}${RISH_FW_SELECTED_NAME}${RISH_FW_RESET}?" || return 0
+        rish_fw_choose_list || { rc=$?; [[ "$rc" == 2 ]] && return 0; return "$rc"; }
+        printf -v prompt -- "${MSG[firewall.row.promote_confirm]}" "$RISH_FW_GREEN$net$RISH_FW_RESET" \
+          "$RISH_FW_GREEN$zones$RISH_FW_RESET" "$RISH_FW_GREEN$RISH_FW_SELECTED_NAME$RISH_FW_RESET"
+        rish_fw_confirm "$prompt" || return 0
         rish_fw_ui_changed || return 1
         rish_fw_add_to_selected "$net" ensure || return 1
         rish_fw_temporary_remove "$net" ;;
@@ -4563,9 +4592,9 @@ rish_fw_update_files_menu() (
 )
 
 rish_fw_list_zone_menu() (
-  local id="$1" zone="$RISH_FW_ZONE" current saved family rule active_families="" saved_families="" action=add
+  local id="$1" zone="$RISH_FW_ZONE" current saved family rule active_families="" saved_families="" action=add prompt
   local RISH_FW_LIST_ID="$id"
-  [[ "$zone" =~ ^[A-Za-z0-9_.-]+$ ]] || { rish_fw_error "Зона не выбрана."; return 1; }
+  [[ "$zone" =~ ^[A-Za-z0-9_.-]+$ ]] || { rish_fw_error "${MSG[firewall.zone_required]}"; return 1; }
   current=$(rish_fw_cmd --zone="$zone" --list-rich-rules) || return 1
   saved=$(rish_fw_cmd --permanent --zone="$zone" --list-rich-rules) || return 1
   for family in 4 6; do
@@ -4574,12 +4603,15 @@ rish_fw_list_zone_menu() (
     if grep -Fxq -- "$rule" <<<"$saved"; then saved_families+="$family"; fi
   done
   [[ "$active_families" == "$saved_families" ]] || {
-    rish_fw_error "Состояние списка в зоне ${zone} различается в действующих и постоянных правилах. Сначала требуется сверка."; return 1;
+    rish_fw_error "${MSG[firewall.manage.zone_mismatch]}" "$zone"; return 1;
   }
   [[ -z "$active_families" ]] || action=remove
   if [[ "$action" == add ]]; then
-    rish_fw_confirm "Включить список в зоне ${RISH_FW_GREEN}${zone}${RISH_FW_RESET}?" || return 0
-  else rish_fw_confirm "Отключить список в зоне ${RISH_FW_GREEN}${zone}${RISH_FW_RESET}, сохранив его адреса?" || return 0; fi
+    printf -v prompt -- "${MSG[firewall.manage.confirm_enable]}" "$RISH_FW_GREEN$zone$RISH_FW_RESET"
+  else
+    printf -v prompt -- "${MSG[firewall.manage.confirm_disable]}" "$RISH_FW_GREEN$zone$RISH_FW_RESET"
+  fi
+  rish_fw_confirm "$prompt" || return 0
   rish_fw_ui_changed || return 1
   rish_fw_list_toggle "$id" "$zone" "$action"
 )
@@ -4587,108 +4619,134 @@ rish_fw_list_zone_menu() (
 rish_fw_list_info() (
   local id="$1" summary="${2:-}" meta name _description mode zones family label cached_id _cached_name cached_zones cached_status found=0
   local RISH_FW_LIST_ID="$id"
-  meta=$(rish_fw_list_meta "$id") || return 1
+  meta=$(rish_fw_list_meta "$id") || { rish_fw_error "${MSG[firewall.list.damaged]}" "$id"; return 1; }
   IFS=$'\t' read -r id name _description <<<"$meta"
   printf '\n'
-  rish_fw_field "Список" "$name"
+  rish_fw_field "${MSG[common.list]}" "$name"
   rish_fw_field "ID" "$id"
   if [[ -n "$summary" ]]; then
-    [[ -f "$summary" && -r "$summary" ]] || { rish_fw_error "Сведения списка устарели. Откройте список снова."; return 1; }
+    [[ -f "$summary" && -r "$summary" ]] || { rish_fw_error "${MSG[firewall.manage.stale]}"; return 1; }
     while IFS=$'\t' read -r cached_id _cached_name cached_zones cached_status; do
       [[ "$cached_id" == "$id" ]] || continue
       found=1
       break
     done <"$summary"
-    [[ "$found" == 1 && -n "$cached_zones" && -n "$cached_status" ]] || { rish_fw_error "Сведения списка устарели. Откройте список снова."; return 1; }
-    [[ "$cached_zones" != - ]] || cached_zones=нет
-    rish_fw_field "Зоны применения" "$cached_zones"
-    rish_fw_field "Состояние" "$cached_status"
+    [[ "$found" == 1 && -n "$cached_zones" ]] || { rish_fw_error "${MSG[firewall.manage.stale]}"; return 1; }
+    case "$cached_status" in
+      enabled) label="${MSG[firewall.lists.enabled]}" ;;
+      disabled) label="${MSG[firewall.lists.disabled]}" ;;
+      drift) label="${MSG[firewall.lists.drift]}" ;;
+      *) rish_fw_error "${MSG[firewall.manage.stale]}"; return 1 ;;
+    esac
+    [[ "$cached_zones" != - ]] || cached_zones="${MSG[common.none]}"
+    rish_fw_field "${MSG[firewall.block.zones]}" "$cached_zones"
+    rish_fw_field "${MSG[common.status]}" "$label"
   else
     for mode in runtime permanent; do
       zones=$(rish_fw_list_zones "$id" "$mode") || return 1
-      zones=$(tr '\n' ' ' <<<"$zones")
-      label="Зоны активных правил"; [[ "$mode" != permanent ]] || label="Зоны постоянных правил"
-      rish_fw_field "$label" "${zones:-нет}"
+      zones=${zones//$'\n'/ }
+      label="${MSG[firewall.manage.runtime_zones]}"; [[ "$mode" != permanent ]] || label="${MSG[firewall.manage.permanent_zones]}"
+      rish_fw_field "$label" "${zones:-${MSG[common.none]}}"
     done
   fi
-  for family in 4 6; do rish_fw_field "Файл IPv${family}" "$(rish_fw_list_path "$family")"; done
+  for family in 4 6; do
+    printf -v label -- "${MSG[firewall.manage.file]}" "$family"
+    rish_fw_field "$label" "$(rish_fw_list_path "$family")"
+  done
 )
 
 rish_fw_list_menu() {
   local id="$1" name="$2" records="${3:-}" summary="${4:-}" choice=0 newname description meta entry_id _entry_name zones _state
-  local offer_enable=0 zone_label="Включить / отключить в зоне ${RISH_FW_ZONE}"
+  local offer_enable=0 zone_label prompt result=0
+  printf -v zone_label -- "${MSG[firewall.manage.toggle]}" "$RISH_FW_ZONE"
   if [[ -r "$summary" ]]; then
     while IFS=$'\t' read -r entry_id _entry_name zones _state; do
       [[ "$entry_id" == "$id" ]] || continue
       if [[ ",$zones," == *",$RISH_FW_ZONE,"* ]]; then
-        zone_label="Отключить в зоне ${RISH_FW_ZONE}"
+        printf -v zone_label -- "${MSG[firewall.manage.disable]}" "$RISH_FW_ZONE"
       else
         offer_enable=1
-        zone_label="Включить в зоне ${RISH_FW_ZONE}"
+        printf -v zone_label -- "${MSG[firewall.manage.enable]}" "$RISH_FW_ZONE"
       fi
       break
     done <"$summary"
   fi
-  rish_fw_context_menu "Адреса" "Добавить адрес / подсеть" "Импорт из файла" "$zone_label" "Переименовать" "Удалить список" "Сведения" "Назад" || choice=$?
+  rish_fw_context_menu "${MSG[firewall.manage.addresses]}" "${MSG[firewall.manage.add]}" "${MSG[common.import_file]}" "$zone_label" \
+    "${MSG[common.rename]}" "${MSG[firewall.manage.delete]}" "${MSG[common.info]}" "${MSG[common.back]}" || choice=$?
   ((choice < 7)) || return 0
   clear
   if [[ "$choice" != 0 && "$choice" != 6 ]]; then
-    rish_fw_field "Список" "$name"
-    rish_fw_field "Зона" "$RISH_FW_ZONE"
+    rish_fw_field "${MSG[common.list]}" "$name"
+    rish_fw_field "${MSG[firewall.zone]}" "$RISH_FW_ZONE"
     printf '\n'
   fi
   case "$choice" in
-    0) rish_fw_blocks_table "$id" "$name" "$records" ;;
+    0) rish_fw_blocks_table "$id" "$name" "$records"; return $? ;;
     1)
       local input net
-      read -r -p "IP-адрес или подсеть: " input || return 1
-      net=$(rish_fw_network "$input") || return 1
+      read -r -p "${MSG[firewall.block.prompt]}" input || return 0
+      [[ -n "$input" && "$input" != $'\e' ]] || return 0
+      net=$(rish_fw_network "$input") || { rish_fw_pause; return 1; }
       RISH_FW_SELECTED_ID="$id"; RISH_FW_SELECTED_NAME="$name"; RISH_FW_SELECTED_NEW=0
-      rish_fw_confirm "Добавить ${RISH_FW_GREEN}${net}${RISH_FW_RESET} и применить блокировку?" || return 0
-      rish_fw_ui_changed || return 1
-      rish_fw_add_to_selected "$net"; rish_fw_pause ;;
-    2) rish_fw_import_menu "$id"; rish_fw_pause ;;
+      rish_fw_shared_notice "$name"
+      printf '%s\n' "${MSG[firewall.block.exceptions]}"
+      printf -v prompt -- "${MSG[firewall.manage.confirm_add]}" "$RISH_FW_GREEN$net$RISH_FW_RESET"
+      rish_fw_confirm "$prompt" || return 0
+      rish_fw_ui_changed || { rish_fw_pause; return 1; }
+      rish_fw_add_to_selected "$net" || result=$? ;;
+    2) rish_fw_import_menu "$id" || result=$? ;;
     3)
       if ((offer_enable)) && [[ -r "$records" ]] &&
           ! grep -q -- "^P"$'\t'"${id}"$'\t' "$records"; then
-        printf 'Список пуст. Добавьте адреса или импортируйте файл.\n'
-      else rish_fw_list_zone_menu "$id"; fi
-      rish_fw_pause ;;
+        printf '%s\n' "${MSG[firewall.set.empty]}"
+      else rish_fw_list_zone_menu "$id" || result=$?; fi ;;
     4)
-      meta=$(rish_fw_list_meta "$id") || return 1
+      meta=$(rish_fw_list_meta "$id") || { rish_fw_error "${MSG[firewall.list.damaged]}" "$id"; rish_fw_pause; return 1; }
       IFS=$'\t' read -r entry_id _entry_name description <<<"$meta"
-      read -r -p "Новое название: " newname || return 1
-      rish_fw_ui_changed || return 1
-      rish_fw_list_rename "$id" "$newname" "$description"; rish_fw_pause ;;
+      read -r -p "${MSG[common.new_name]}" newname || return 0
+      [[ -n "$newname" && "$newname" != $'\e' ]] || return 0
+      rish_fw_ui_changed || { rish_fw_pause; return 1; }
+      rish_fw_list_rename "$id" "$newname" "$description" || result=$? ;;
     5)
-      [[ "$id" != manual ]] || { rish_fw_error "Ручной список можно очистить или отключить; удалить его нельзя."; rish_fw_pause; return 1; }
-      rish_fw_confirm "Удалить список ${RISH_FW_GREEN}${name}${RISH_FW_RESET} и его правила во всех зонах?" || return 0
-      rish_fw_ui_changed || return 1
-      rish_fw_list_delete "$id"; rish_fw_pause ;;
-    6) rish_fw_list_info "$id" "$summary"; rish_fw_pause ;;
+      [[ "$id" != manual ]] || { rish_fw_error "${MSG[firewall.manage.manual_protected]}"; rish_fw_pause; return 1; }
+      printf -v prompt -- "${MSG[firewall.manage.confirm_delete]}" "$RISH_FW_GREEN$name$RISH_FW_RESET"
+      rish_fw_confirm "$prompt" || return 0
+      rish_fw_ui_changed || { rish_fw_pause; return 1; }
+      rish_fw_list_delete "$id" || result=$? ;;
+    6) rish_fw_list_info "$id" "$summary" || result=$? ;;
   esac
+  rish_fw_pause
+  return "$result"
 }
 
 rish_fw_lists_table() {
   local records="$1" names_file="$2" columns="$3" result line first=1 second=0
   RISH_FW_LIST_LABELS=(); RISH_FW_LIST_ROWS=()
-  result=$(python3 - "$records" "$names_file" "$columns" <<'PY'
+  local -a messages=(
+    "list=${MSG[common.list]}" "type=${MSG[common.type]}" "count=${MSG[firewall.lists.count]}"
+    "zones=${MSG[firewall.table.zones]}" "status=${MSG[common.status]}"
+    "permanent=${MSG[firewall.lists.permanent]}" "temporary=${MSG[firewall.lists.temporary]}"
+    "temporary_zone=${MSG[firewall.lists.temporary_zone]}" "by_expiry=${MSG[firewall.lists.by_expiry]}"
+    "enabled=${MSG[firewall.lists.enabled]}" "disabled=${MSG[firewall.lists.disabled]}" "drift=${MSG[firewall.lists.drift]}"
+  )
+  result=$(python3 - "$records" "$names_file" "$columns" "${messages[@]}" <<'PY'
 import collections, sys
-records, names, columns = sys.argv[1:]
+records, names, columns, *strings = sys.argv[1:]
+msg = dict(item.split('=', 1) for item in strings)
 columns = int(columns)
 groups = collections.OrderedDict()
 with open(names, encoding='utf-8') as handle:
     for line in handle:
         ident, title, zones, status = line.rstrip('\n').split('\t')
-        groups[ident] = [ident, title, 'Постоянный', 0, zones, status]
+        groups[ident] = [ident, title, msg['permanent'], 0, zones, status]
 with open(records, encoding='utf-8') as handle:
     for line in handle:
         typ, ident, title, net, zones, expiry, state, writable = line.rstrip('\n').split('\t')
         if typ == 'T':
             ident = 'temporary:' + zones
-            groups.setdefault(ident, [ident, 'Временные — '+zones, 'Временный', 0, zones, 'По сроку'])
+            groups.setdefault(ident, [ident, msg['temporary_zone'] % zones, msg['temporary'], 0, zones, 'by_expiry'])
         elif state not in ('saved', 'off'):
-            groups[ident][5] = 'Требует сверки'
+            groups[ident][5] = 'drift'
         groups[ident][3] += 1
 rows = list(groups.values())
 print(len(rows))
@@ -4702,9 +4760,9 @@ def format_row(title,typ,count,zones,state):
         return ('%-'+str(width)+'s │ %7s') % (clip(title,width),count)
     width = min(24,max(12,columns-44))
     return ('%-'+str(width)+'s │ %-10s │ %7s │ %s') % (clip(title,width),typ,count,clip(state,max(6,columns-width-41)))
-print(format_row('Список','Тип','Адресов','Зоны','Состояние'))
+print(format_row(msg['list'],msg['type'],msg['count'],msg['zones'],msg['status']))
 for ident,title,typ,count,zones,state in rows:
-    label = format_row(title,typ,count,zones,state)
+    label = format_row(title,typ,count,zones,msg[state])
     print(label+'\t'+ident+'\t'+title)
 PY
   ) || return 1
@@ -4717,7 +4775,7 @@ PY
 }
 
 rish_fw_lists_menu() (
-  local work id name choice count columns height selected="" default=0 i refresh=1 table_columns=""
+  local work id name choice count columns height selected="" default=0 i refresh=1 table_columns="" prompt
   local RISH_FW_UI_CHANGED_FILE
   local -a menu_labels=()
   work=$(mktemp -d) || return 1
@@ -4738,17 +4796,18 @@ rish_fw_lists_menu() (
       table_columns="$columns"
     fi
     count=${#RISH_FW_LIST_ROWS[@]}; default=0; menu_labels=()
-    ((count + 3 <= 255)) || { rish_fw_error "Слишком много списков для меню."; return 1; }
+    ((count + 3 <= 255)) || { rish_fw_error "${MSG[firewall.list.too_many]}"; return 1; }
     for ((i=0; i<count; i++)); do
       menu_labels+=("├─ ${RISH_FW_LIST_LABELS[$i]}")
       [[ "${RISH_FW_LIST_ROWS[$i]%%$'\t'*}" != "$selected" ]] || default="$i"
     done
     clear
-    rish_fw_field "Списки блокировок" "$RISH_FW_LIST_TOTAL"
-    printf 'Enter или щелчок — действия\n\n'
+    rish_fw_field "${MSG[firewall.menu.lists]}" "$RISH_FW_LIST_TOTAL"
+    printf '%s\n\n' "${MSG[common.actions_hint]}"
     printf '       %s\n' "$RISH_FW_LIST_HEADER"
     choice=0
-    vertical_menu current_noclear 2 "$height" 32 "default=$default" "${menu_labels[@]}" "Создать список" "Все блокировки" "Назад" || choice=$?
+    vertical_menu current_noclear 2 "$height" 32 "default=$default" "${menu_labels[@]}" \
+      "${MSG[firewall.lists.create]}" "${MSG[firewall.lists.all]}" "${MSG[common.back]}" || choice=$?
     if ((choice < count)); then
       IFS=$'\t' read -r id name <<<"${RISH_FW_LIST_ROWS[$choice]}"; selected="$id"
       if [[ "$id" == temporary:* ]]; then rish_fw_blocks_table "$id" "$name" "${work}/blocks";
@@ -4757,11 +4816,16 @@ rish_fw_lists_menu() (
     else
       case "$((choice-count))" in
         0)
-          if rish_fw_new_list_fields && rish_fw_confirm "Создать список ${RISH_FW_GREEN}${RISH_FW_SELECTED_NAME}${RISH_FW_RESET}?"; then
-            rish_fw_prepare_selected; selected="$RISH_FW_SELECTED_ID"; refresh=1; rish_fw_pause
+          if rish_fw_new_list_fields; then
+            printf -v prompt -- "${MSG[firewall.lists.create_confirm]}" "$RISH_FW_GREEN$RISH_FW_SELECTED_NAME$RISH_FW_RESET"
+            if rish_fw_confirm "$prompt"; then
+              rish_fw_prepare_selected; selected="$RISH_FW_SELECTED_ID"; refresh=1; rish_fw_pause
+            fi
+          elif [[ $? == 1 ]]; then
+            rish_fw_pause
           fi ;;
         1)
-          rish_fw_blocks_table all "Все блокировки" "${work}/blocks"
+          rish_fw_blocks_table all "${MSG[firewall.lists.all]}" "${work}/blocks"
           [[ ! -f "$RISH_FW_UI_CHANGED_FILE" ]] || refresh=1 ;;
         *) return 0 ;;
       esac
@@ -4771,17 +4835,17 @@ rish_fw_lists_menu() (
 
 rish_fw_row_menu() {
   local row="$1" kind id name net zones expiry state writable choice=0
-  local -a labels=("Сведения" "Проверить IP") actions=(info lookup)
+  local -a labels=("${MSG[common.info]}" "${MSG[firewall.menu.lookup]}") actions=(info lookup)
   IFS=$'\t' read -r kind id name net zones expiry state writable <<<"$row"
   if [[ "$writable" == yes ]]; then
-    if [[ "$kind" == P ]]; then labels+=("Удалить из списка"); else labels+=("Снять блокировку"); fi
+    if [[ "$kind" == P ]]; then labels+=("${MSG[firewall.row.remove]}"); else labels+=("${MSG[firewall.row.unblock]}"); fi
     actions+=(remove)
     if [[ "$kind" == T ]]; then
-      if [[ "$state" == temporary ]]; then labels+=("Продлить"); actions+=(extend); fi
-      labels+=("Сделать постоянной"); actions+=(promote)
+      if [[ "$state" == temporary ]]; then labels+=("${MSG[firewall.row.extend]}"); actions+=(extend); fi
+      labels+=("${MSG[firewall.row.promote]}"); actions+=(promote)
     fi
   fi
-  labels+=("Назад"); actions+=(back)
+  labels+=("${MSG[common.back]}"); actions+=(back)
   rish_fw_context_menu "${labels[@]}" || choice=$?
   ((choice < ${#actions[@]})) || return 0
   [[ "${actions[$choice]}" != back ]] || return 0
@@ -4795,7 +4859,7 @@ rish_fw_row_menu() {
 }
 
 rish_fw_blocks_table() (
-  local scope="${1:-all}" title="${2:-Все блокировки}" snapshot="${3:-}" work work_dir search="" filter=all page=0 choice count columns height selected="" default=0 i key kind id name net zones rest refresh=1
+  local scope="${1:-all}" title="${2:-${MSG[firewall.lists.all]}}" snapshot="${3:-}" work work_dir search="" query filter=all page=0 choice count columns height selected="" default=0 i key kind id name net zones rest refresh=1
   local parent_changed_file="${RISH_FW_UI_CHANGED_FILE:-}" RISH_FW_UI_CHANGED_FILE
   local render_page=-1 render_columns="" render_height="" render_search="" render_filter=""
   local -a labels=() actions=()
@@ -4809,7 +4873,7 @@ rish_fw_blocks_table() (
   fi
   while true; do
     if [[ "$refresh" == 1 ]]; then
-      rish_fw_collect_blocks "$work" || { rish_fw_error "Не удалось прочитать блокировки."; return 1; }
+      rish_fw_collect_blocks "$work" || { rish_fw_error "${MSG[firewall.list.read_failed]}"; return 1; }
       refresh=0
       render_page=-1
       rm -f -- "${work_dir}/page.json"
@@ -4830,19 +4894,19 @@ rish_fw_blocks_table() (
       [[ "$key" != "$selected" ]] || default="$i"
     done
     clear
-    rish_fw_field "Блокировки" "$title"
-    printf 'Записей: %s%s%s' "$RISH_FW_GREEN" "$RISH_FW_TABLE_TOTAL" "$RISH_FW_RESET"
+    rish_fw_field "${MSG[firewall.table.title]}" "$title"
+    printf '%s: %s%s%s' "${MSG[common.entries]}" "$RISH_FW_GREEN" "$RISH_FW_TABLE_TOTAL" "$RISH_FW_RESET"
     if ((RISH_FW_TABLE_PAGES > 1)); then
-      printf ' · страница %s%s/%s%s' "$RISH_FW_GREEN" "$((page+1))" "$RISH_FW_TABLE_PAGES" "$RISH_FW_RESET"
+      printf -- " · ${MSG[common.page_of]}" "$RISH_FW_GREEN$((page+1))" "$RISH_FW_TABLE_PAGES$RISH_FW_RESET"
     fi
     printf '\n'
-    [[ -z "$search" ]] || rish_fw_field "Поиск" "$search" "$RISH_FW_YELLOW"
-    printf 'Enter или щелчок — действия над записью.\n\n    %s\n' "$RISH_FW_TABLE_HEADER"
-    labels=("${RISH_FW_TABLE_LABELS[@]}" "Поиск"); actions=(search)
-    if [[ "$scope" == all ]]; then labels+=("Фильтр"); actions+=(filter); fi
-    if ((page > 0)); then labels+=("Предыдущая страница"); actions+=(prev); fi
-    if ((page+1 < RISH_FW_TABLE_PAGES)); then labels+=("Следующая страница"); actions+=(next); fi
-    labels+=("Назад"); actions+=(back)
+    [[ -z "$search" ]] || rish_fw_field "${MSG[common.search]}" "$search" "$RISH_FW_YELLOW"
+    printf '%s\n\n    %s\n' "${MSG[common.actions_hint]}" "$RISH_FW_TABLE_HEADER"
+    labels=("${RISH_FW_TABLE_LABELS[@]}" "${MSG[common.search]}"); actions=(search)
+    if [[ "$scope" == all ]]; then labels+=("${MSG[common.filter]}"); actions+=(filter); fi
+    if ((page > 0)); then labels+=("${MSG[common.previous_page]}"); actions+=(prev); fi
+    if ((page+1 < RISH_FW_TABLE_PAGES)); then labels+=("${MSG[common.next_page]}"); actions+=(next); fi
+    labels+=("${MSG[common.back]}"); actions+=(back)
     choice=0
     vertical_menu current_noclear 2 "$height" 30 "default=$default" "${labels[@]}" || choice=$?
     if ((choice < count)); then
@@ -4856,10 +4920,15 @@ rish_fw_blocks_table() (
       fi
     else
       case "${actions[$((choice-count))]:-back}" in
-        search) read -r -p "Поиск по IP, подсети или названию (пусто — все): " search; page=0; selected="" ;;
+        search)
+          read -r -p "${MSG[firewall.table.search]}" query || continue
+          [[ "$query" != $'\e' ]] || continue
+          search="$query"; page=0; selected="" ;;
         filter)
-          choice=0; vertical_menu current 2 0 25 "Все" "Постоянные" "Временные" "Отмена" || choice=$?
-          case "$choice" in 0) filter=all;; 1) filter=P;; 2) filter=T;; esac
+          choice=0
+          vertical_menu current 2 0 25 "${MSG[common.all]}" "${MSG[firewall.table.filter_permanent]}" \
+            "${MSG[firewall.table.filter_temporary]}" "${MSG[common.cancel]}" || choice=$?
+          case "$choice" in 0) filter=all;; 1) filter=P;; 2) filter=T;; *) continue;; esac
           page=0; selected="" ;;
         prev) page=$((page-1)); selected="" ;;
         next) page=$((page+1)); selected="" ;;
