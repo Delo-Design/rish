@@ -241,3 +241,6 @@ MSG[common.entries]='Записей'
 MSG[common.page_of]='страница %s/%s'
 MSG[common.pages]='Страниц'
 MSG[common.actions_hint]='Enter или щелчок — действия'
+
+MSG[common.before]='Сейчас'
+MSG[common.after]='После применения'

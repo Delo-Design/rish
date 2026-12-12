@@ -4484,20 +4484,21 @@ rish_fw_choose_import_file() {
   if [[ "${RISH_FIREWALL_TEST_MODE:-0}" == 1 ]]; then
     directory="${RISH_FIREWALL_IMPORT_DIR:-/root}"
   fi
-  printf '\nИмпорт адресов из файла\n'
-  rish_fw_field "Файлы для импорта" "${directory}/ipset*" "$RISH_FW_YELLOW"
+  printf '\n%s\n' "${MSG[firewall.import.title]}"
+  rish_fw_field "${MSG[firewall.import.files]}" "${directory}/ipset*" "$RISH_FW_YELLOW"
   [[ -d "$directory" && -r "$directory" && -x "$directory" ]] || {
-    rish_fw_error "Не удалось прочитать каталог ${directory}."; return 1;
+    rish_fw_error "${MSG[common.directory_unavailable]}" "$directory"; return 1;
   }
   for candidate in "$directory"/ipset*; do
     [[ -f "$candidate" && -r "$candidate" && ! -L "$candidate" ]] || continue
     files+=("$candidate")
   done
   if ((${#files[@]} == 0)); then
-    printf 'Файлы %s/ipset* не найдены.\nПоместите файл, например %s/ipset-scanners.txt, и откройте импорт снова.\n' "$directory" "$directory"
+    printf -- "${MSG[firewall.import.not_found]}\n" "$directory/ipset*"
+    printf -- "${MSG[firewall.import.hint]}\n" "$directory/ipset-scanners.txt"
     return 1
   fi
-  ((${#files[@]} < 255)) || { rish_fw_error "Слишком много файлов для меню импорта."; return 1; }
+  ((${#files[@]} < 255)) || { rish_fw_error "${MSG[firewall.import.too_many]}"; return 1; }
   columns=$(tput cols 2>/dev/null) || columns=80
   width=$((columns-10)); ((width >= 20)) || width=20
   for candidate in "${files[@]}"; do
@@ -4507,86 +4508,111 @@ rish_fw_choose_import_file() {
   done
   height=$(tput lines 2>/dev/null) || height=24
   height=$((height-8)); ((height > 3)) || height=3
-  printf '\nВыберите файл со списком адресов:\n'
-  vertical_menu current 2 "$height" 52 "${labels[@]}" "Отмена" || choice=$?
-  ((choice < ${#files[@]})) || return 1
+  printf '\n%s\n' "${MSG[firewall.import.choose]}"
+  vertical_menu current 2 "$height" 52 "${labels[@]}" "${MSG[common.cancel]}" || choice=$?
+  ((choice < ${#files[@]})) || return 2
   candidate=${files[$choice]}
   [[ -f "$candidate" && -r "$candidate" && ! -L "$candidate" ]] || {
-    rish_fw_error "Выбранный файл недоступен."; return 1;
+    rish_fw_error "${MSG[common.file_unavailable]}" "$candidate"; return 1;
   }
   RISH_FW_IMPORT_FILE="$candidate"
 }
 
 rish_fw_import_menu() (
-  local selected="${1:-}" source_file work mode=0
-  rish_fw_choose_import_file || return 0
+  local selected="${1:-}" source_file work mode=0 rc
+  rish_fw_choose_import_file || { rc=$?; [[ "$rc" == 2 ]] && return 0; return "$rc"; }
   source_file="$RISH_FW_IMPORT_FILE"
-  work=$(mktemp) || return 1
+  work=$(mktemp) || { rish_fw_error "${MSG[common.temp_file_failed]}"; return 1; }
   trap 'rm -f -- "$work"' EXIT
   rish_fw_normalize "$source_file" "$work" || return 1
   if [[ -n "$selected" ]]; then
     local meta
-    meta=$(rish_fw_list_meta "$selected") || return 1
+    meta=$(rish_fw_list_meta "$selected") || { rish_fw_error "${MSG[firewall.list.damaged]}" "$selected"; return 1; }
     IFS=$'\t' read -r RISH_FW_SELECTED_ID RISH_FW_SELECTED_NAME RISH_FW_SELECTED_DESCRIPTION <<<"$meta"
     RISH_FW_SELECTED_NEW=0
-  else rish_fw_choose_list || return 0; fi
-  vertical_menu current 2 0 32 default=2 "Добавить из файла" "Заменить содержимое" "Отмена" || mode=$?
+  else
+    rish_fw_choose_list || { rc=$?; [[ "$rc" == 2 ]] && return 0; return "$rc"; }
+  fi
+  vertical_menu current 2 0 32 default=2 "${MSG[firewall.import.add]}" "${MSG[firewall.import.replace]}" "${MSG[common.cancel]}" || mode=$?
   [[ "$mode" == 0 || "$mode" == 1 ]] || return 0
-  rish_fw_field "Список" "$RISH_FW_SELECTED_NAME"
-  rish_fw_field "Файл импорта" "$source_file" "$RISH_FW_YELLOW"
+  rish_fw_field "${MSG[common.list]}" "$RISH_FW_SELECTED_NAME"
+  rish_fw_field "${MSG[firewall.import.file]}" "$source_file" "$RISH_FW_YELLOW"
+  printf '%s\n' "${MSG[firewall.block.exceptions]}"
   if [[ "$mode" == 0 ]]; then mode=add; else mode=replace; fi
+  if [[ "$mode" == replace && "$RISH_FW_SELECTED_NEW" == 0 ]]; then
+    printf '%s\n' "${MSG[firewall.import.replace_hint]}"
+  fi
   rish_fw_lock || return 1
-  rish_fw_list_preview "$RISH_FW_SELECTED_ID" "$work" "$mode" || return 1
+  rish_fw_list_preview "$RISH_FW_SELECTED_ID" "$work" "$mode" "$RISH_FW_SELECTED_NEW" || return 1
   if [[ "$RISH_FW_SELECTED_NEW" == 1 ]]; then
-    rish_fw_field "Зона применения нового списка" "$RISH_FW_ZONE"
-  else printf 'Зоны и включение существующего списка сохраняются.\n'; fi
-  rish_fw_confirm "Применить показанные изменения списка?" || return 0
+    rish_fw_field "${MSG[firewall.import.zone]}" "$RISH_FW_ZONE"
+  else
+    printf '%s\n' "${MSG[firewall.import.preserve]}"
+  fi
+  rish_fw_confirm "${MSG[firewall.import.confirm]}" || return 0
   local new_list_created="$RISH_FW_SELECTED_NEW"
   rish_fw_ui_changed || return 1
   rish_fw_prepare_selected || return 1
   rish_fw_list_apply_file "$RISH_FW_SELECTED_ID" "$work" "$mode" "$RISH_FW_ZONE" || return 1
   if [[ "$new_list_created" == 1 ]]; then
     rish_fw_list_toggle "$RISH_FW_SELECTED_ID" "$RISH_FW_ZONE" add || {
-      rish_fw_error "Список импортирован, но его включение не завершено. Проверьте зоны применения."; return 1;
+      rish_fw_error "${MSG[firewall.import.enable_failed]}" "$RISH_FW_ZONE"; return 1;
     }
   fi
 )
 
 rish_fw_list_preview() (
-  local RISH_FW_LIST_ID="$1" file="$2" operation="$3" work family
-  work=$(mktemp -d) || return 1
+  local RISH_FW_LIST_ID="$1" file="$2" operation="$3" new_list="${4:-0}" work family
+  work=$(mktemp -d) || { rish_fw_error "${MSG[common.temp_dir_failed]}"; return 1; }
   trap 'rm -rf -- "$work"' EXIT
   rish_fw_normalize "$file" "$work/unfiltered" &&
     rish_fw_whitelist_filter "$work/unfiltered" "$work/input" || return 1
+  if [[ "$new_list" == 1 && ! -s "$work/input" ]]; then
+    rish_fw_error "${MSG[firewall.import.empty]}"
+    return 1
+  fi
   for family in 4 6; do
-    rish_fw_current_entries "$family" permanent >"$work/raw" &&
-      rish_fw_normalize "$work/raw" "$work/old" preserve || return 1
-    if [[ "$family" == 4 ]]; then grep -v ':' "$work/input" >"$work/all" || true;
-    else grep ':' "$work/input" >"$work/all" || true; fi
-    [[ "$operation" != add ]] || cat "$work/old" >>"$work/all"
+    rish_fw_current_entries "$family" permanent >"$work/raw" || { rish_fw_error "${MSG[firewall.import.preview_failed]}"; return 1; }
+    rish_fw_normalize "$work/raw" "$work/old" preserve || return 1
+    if [[ "$family" == 4 ]]; then
+      grep -v ':' "$work/input" >"$work/all"
+    else
+      grep ':' "$work/input" >"$work/all"
+    fi || [[ $? == 1 ]] || { rish_fw_error "${MSG[firewall.import.preview_failed]}"; return 1; }
+    if [[ "$operation" == add ]]; then
+      cat "$work/old" >>"$work/all" || { rish_fw_error "${MSG[firewall.import.preview_failed]}"; return 1; }
+    fi
     rish_fw_normalize "$work/all" "$work/unfiltered" &&
       rish_fw_whitelist_filter "$work/unfiltered" "$work/new" || return 1
-    printf '\nIPv%s: изменения (- удалить, + добавить):\n' "$family"
-    diff -u --label 'Сейчас' --label 'После применения' -- "$work/old" "$work/new" || true
+    printf -- "\n${MSG[firewall.import.changes]}\n" "$family"
+    if diff -u --label "${MSG[common.before]}" --label "${MSG[common.after]}" -- "$work/old" "$work/new"; then
+      printf '%s\n' "${MSG[common.no_changes]}"
+    elif [[ $? != 1 ]]; then
+      rish_fw_error "${MSG[firewall.import.preview_failed]}"
+      return 1
+    fi
   done
 )
 
 rish_fw_update_files_menu() (
   local id="$1" work family path
   local RISH_FW_LIST_ID="$id"
-  rish_fw_list_meta "$id" >/dev/null && rish_fw_lock || return 1
-  work=$(mktemp) || return 1
+  rish_fw_list_meta "$id" >/dev/null || { rish_fw_error "${MSG[firewall.list.damaged]}" "$id"; return 1; }
+  rish_fw_lock || return 1
+  work=$(mktemp) || { rish_fw_error "${MSG[common.temp_file_failed]}"; return 1; }
   trap 'rm -f -- "$work"' EXIT
   for family in 4 6; do
     path=$(rish_fw_list_path "$family") || return 1
     rish_fw_secure_path "$path" || return 1
     if [[ -e "$path" ]]; then
-      [[ -f "$path" && ! -L "$path" ]] && cat -- "$path" >>"$work" || return 1
+      [[ -f "$path" && ! -L "$path" ]] && cat -- "$path" >>"$work" || {
+        rish_fw_error "${MSG[common.file_unavailable]}" "$path"; return 1;
+      }
       printf '\n' >>"$work"
     fi
   done
   rish_fw_list_preview "$id" "$work" replace || return 1
-  rish_fw_confirm "Применить состав списка из его сохранённых файлов?" || return 0
+  rish_fw_confirm "${MSG[firewall.import.apply_saved]}" || return 0
   rish_fw_ui_changed || return 1
   rish_fw_list_apply_file "$id" "$work" replace
 )

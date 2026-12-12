@@ -241,3 +241,6 @@ MSG[common.entries]='Entries'
 MSG[common.page_of]='page %s/%s'
 MSG[common.pages]='Pages'
 MSG[common.actions_hint]='Press Enter or click for actions'
+
+MSG[common.before]='Current'
+MSG[common.after]='After applying changes'
