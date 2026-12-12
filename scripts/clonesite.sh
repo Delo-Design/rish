@@ -193,19 +193,23 @@ function build_clone_box_lines() {
   # shellcheck disable=SC2034
   local -n result_ref="$result_var"
 
-  local -a lines=()
+  local -a lines=() line_widths=()
   local content_width=40
   local title_text=" ${title} "
   local title_len=${#title_text}
   local border_width
   local top_fill_len
-  local line pad_len
+  local line visible_line line_width pad_len line_index=0
   local top_fill
   local bottom_fill
 
   for line in "$@"; do
-    if (( ${#line} > content_width )); then
-      content_width=${#line}
+    visible_line="${line//"$GREEN"/}"
+    visible_line="${visible_line//"$WHITE"/}"
+    line_width=${#visible_line}
+    line_widths+=("$line_width")
+    if (( line_width > content_width )); then
+      content_width=$line_width
     fi
   done
   if (( title_len > content_width + 2 )); then
@@ -220,31 +224,15 @@ function build_clone_box_lines() {
   lines+=("┌${title_text}${top_fill// /─}┐")
 
   for line in "$@"; do
-    pad_len=$((content_width - ${#line}))
-    (( pad_len < 0 )) && pad_len=0
+    pad_len=$((content_width - line_widths[line_index]))
     printf -v line '│ %s%*s │' "$line" "$pad_len" ''
     lines+=("$line")
+    line_index=$((line_index + 1))
   done
 
   lines+=("└${bottom_fill// /─}┘")
   # shellcheck disable=SC2034
   result_ref=("${lines[@]}")
-}
-
-function color_clone_box_site_line() {
-  local lines_var="$1"
-  local site_name="$2"
-  # shellcheck disable=SC2034
-  local -n lines_ref="$lines_var"
-  local i
-  local line
-
-  for i in "${!lines_ref[@]}"; do
-    line="${lines_ref[$i]}"
-    if [[ "$line" == *"Сайт: ${site_name} ("* ]]; then
-      lines_ref[$i]="${line/Сайт: ${site_name} (/Сайт: ${GREEN}${site_name}${WHITE} (}"
-    fi
-  done
 }
 
 function print_clone_boxes_side_by_side() {
@@ -282,7 +270,6 @@ function print_source_summary_box() {
   local -a source_lines=()
 
   build_source_summary_box_lines source_lines
-  color_clone_box_site_line source_lines "$CLONE_REMOTE_SITE"
   printf '%b\n' "${source_lines[@]}"
 }
 
@@ -295,7 +282,7 @@ function build_source_summary_box_lines() {
   fi
 
   build_clone_box_lines "$result_var" "Источник" \
-    "Сайт: ${CLONE_REMOTE_SITE} (${CLONE_REMOTE_USER})" \
+    "Сайт: ${GREEN}${CLONE_REMOTE_SITE}${WHITE} (${CLONE_REMOTE_USER})" \
     "DocumentRoot: $(format_document_root_label "$CLONE_REMOTE_DOCUMENT_ROOT_REL")" \
     "PHP: $(format_php_label "$CLONE_REMOTE_PHP_VERSION" "$CLONE_REMOTE_PHP_FULL_VERSION")" \
     "База данных: ${db_label}"
@@ -307,7 +294,6 @@ function print_target_summary_box() {
   local -a target_lines=()
 
   build_target_summary_box_lines target_lines "$php_label" "$php_full_version"
-  color_clone_box_site_line target_lines "$CLONE_LOCAL_SITE"
   printf '%b\n' "${target_lines[@]}"
 }
 
@@ -317,7 +303,7 @@ function build_target_summary_box_lines() {
   local php_full_version="$3"
 
   build_clone_box_lines "$result_var" "Цель" \
-    "Сайт: ${CLONE_LOCAL_SITE} (${CLONE_LOCAL_USER})" \
+    "Сайт: ${GREEN}${CLONE_LOCAL_SITE}${WHITE} (${CLONE_LOCAL_USER})" \
     "DocumentRoot: $(format_document_root_label "$CLONE_REMOTE_DOCUMENT_ROOT_REL")" \
     "PHP: $(format_php_label "$php_label" "$php_full_version")" \
     "База данных: ${CLONE_LOCAL_SITE}"
@@ -327,7 +313,6 @@ function print_target_database_summary_box() {
   local -a target_lines=()
 
   build_target_database_summary_box_lines target_lines
-  color_clone_box_site_line target_lines "$CLONE_LOCAL_SITE"
   printf '%b\n' "${target_lines[@]}"
 }
 
@@ -335,7 +320,7 @@ function build_target_database_summary_box_lines() {
   local result_var="$1"
 
   build_clone_box_lines "$result_var" "Цель" \
-    "Сайт: ${CLONE_LOCAL_SITE} (${CLONE_LOCAL_USER})" \
+    "Сайт: ${GREEN}${CLONE_LOCAL_SITE}${WHITE} (${CLONE_LOCAL_USER})" \
     "DocumentRoot: -" \
     "PHP: -" \
     "База данных: ${CLONE_LOCAL_SITE}"
@@ -356,8 +341,6 @@ function print_clone_summary_pair() {
   else
     build_target_summary_box_lines target_lines "$php_label" "$php_full_version"
   fi
-  color_clone_box_site_line source_lines "$CLONE_REMOTE_SITE"
-  color_clone_box_site_line target_lines "$CLONE_LOCAL_SITE"
   print_clone_boxes_side_by_side source_lines target_lines
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2155
 
-function describe_site_apache() {
+function describe_site_apache_records() {
   python3 - "$1" <<'PY'
 from pathlib import Path
 import re
@@ -60,13 +60,13 @@ def read_site_vhosts(config):
         yield aliases, certificates if https else []
 
 
-def certificate_label(path):
+def certificate_description(path):
     if not path.is_file():
-        return "файл сертификата не найден"
+        return "missing", ""
     if path.parent.parent == Path("/etc/letsencrypt/live") and path.name in ("fullchain.pem", "cert.pem"):
-        return "Let’s Encrypt"
+        return "letsencrypt", ""
     if Path("/etc/pki/tls/rish/selectel") in path.parents:
-        return "Selectel"
+        return "selectel", ""
     try:
         identity = subprocess.run(
             [
@@ -76,15 +76,16 @@ def certificate_label(path):
             capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=2,
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        return "не удалось прочитать сертификат"
+        return "unreadable", ""
     names = dict(re.findall(r"^(subject|issuer)=([^\n]*(?:\n[ \t]+[^\n]*)*)", identity, re.M))
     issuer = names.get("issuer")
     if not issuer:
-        return "издатель не указан"
+        return "unknown_issuer", ""
     if issuer == names.get("subject"):
-        return "самоподписанный"
+        return "self_signed", ""
     fields = dict(re.findall(r"^[ \t]*(O|CN)[ \t]*=[ \t]*(.+)$", issuer, re.M))
-    return fields.get("O") or fields.get("CN") or "издатель не указан"
+    issuer_name = fields.get("O") or fields.get("CN")
+    return ("issuer", issuer_name) if issuer_name else ("unknown_issuer", "")
 
 
 aliases = {}
@@ -102,9 +103,38 @@ for config in sorted(configs, key=lambda path: (path.name != f"{site}.conf", pat
 
 for alias in aliases.values():
     print(f"alias\t{alias}")
-for label in dict.fromkeys(certificate_label(path) for path in certificates):
-    print(f"certificate\t{label}")
+for status, issuer_name in dict.fromkeys(certificate_description(path) for path in certificates):
+    print(f"certificate\t{status}\t{issuer_name}")
 PY
+}
+
+function describe_site_apache() {
+  local records row detail label
+  local -A seen_labels=()
+
+  # Keep the existing two-column CLI output with one row per displayed label.
+  records=$(describe_site_apache_records "$1") || return
+  while IFS= read -r row; do
+    case "$row" in
+      alias$'\t'*) printf '%s\n' "$row" ;;
+      certificate$'\t'*)
+        detail="${row#*$'\t'}"
+        case "${detail%%$'\t'*}" in
+          missing) label="файл сертификата не найден" ;;
+          letsencrypt) label="Let’s Encrypt" ;;
+          selectel) label="Selectel" ;;
+          unreadable) label="не удалось прочитать сертификат" ;;
+          unknown_issuer) label="издатель не указан" ;;
+          self_signed) label="самоподписанный" ;;
+          issuer) label="${detail#*$'\t'}" ;;
+          *) continue ;;
+        esac
+        [[ -z "${seen_labels[$label]+seen}" ]] || continue
+        seen_labels["$label"]=1
+        printf 'certificate\t%s\n' "$label"
+        ;;
+    esac
+  done <<< "$records"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" && "${1:-}" == "--describe-site" ]]; then

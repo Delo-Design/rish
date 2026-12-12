@@ -78,8 +78,13 @@ function create_swapfile() {
         fi
 
         echo "Swap файл не найден."
-        local TOTAL_MEM
-        TOTAL_MEM=$(free -m | awk '/^Mem:/{print $2}')
+        local total_mem_kib TOTAL_MEM
+        if ! total_mem_kib=$(awk '$1 == "MemTotal:" && $3 == "kB" { print $2; exit }' /proc/meminfo) ||
+           [[ ! "$total_mem_kib" =~ ^[1-9][0-9]*$ ]]; then
+            echo -e "${RED}Ошибка${WHITE}: не удалось определить объём памяти по MemTotal в /proc/meminfo." >&2
+            return 1
+        fi
+        TOTAL_MEM=$((total_mem_kib / 1024))
         local SWAP_FILE="/swapfile"
         local SWAP_SIZE
         local RECOMMENDED_SWAP_GB

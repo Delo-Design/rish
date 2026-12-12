@@ -294,9 +294,9 @@ rish_tcp_read_port() {
 }
 
 rish_tcp_main() {
-  local mode=monitor port sample type value label previous='' delay notice='' choice read_status address new_port rish_home
+  local mode=monitor port sample type value label previous='' delay notice='' choice action read_status address new_port rish_home
   local color=0 width=80 height=24 dimensions peer_header incomplete green='' yellow='' bold='' reset=''
-  local -a report=() peer_labels=() peer_addresses=() actions
+  local -a report=() peer_labels=() peer_addresses=() labels actions
 
   case "${1:-}" in
     --once) mode=once; shift ;;
@@ -370,16 +370,21 @@ rish_tcp_main() {
     while true; do
       clear
       printf '\n  TCP-соединения  %s%s/tcp%s   %sПауза%s\n\n' "$green" "$port" "$reset" "$yellow" "$reset"
-      actions=("Продолжить наблюдение" "Порт 443" "Порт 80" "Другой порт")
-      if ((${#peer_addresses[@]})); then actions+=("Выбрать IP для блокировки"); fi
-      actions+=("Выход")
+      labels=("Продолжить наблюдение" "Порт 443" "Порт 80" "Другой порт")
+      actions=(continue 443 80 custom_port)
+      if ((${#peer_addresses[@]})); then
+        labels+=("Выбрать IP для блокировки")
+        actions+=(block)
+      fi
+      labels+=("Выход")
+      actions+=(exit)
       choice=0
-      vertical_menu current 2 0 26 default=0 "${actions[@]}" || choice=$?
-      case "${actions[choice]:-Выход}" in
-        "Продолжить наблюдение") break ;;
-        "Порт 443") port=443; break ;;
-        "Порт 80") port=80; break ;;
-        "Другой порт")
+      vertical_menu current 2 0 26 default=0 "${labels[@]}" || choice=$?
+      action="${actions[choice]:-exit}"
+      case "$action" in
+        continue) break ;;
+        443|80) port="$action"; break ;;
+        custom_port)
           read_status=0
           rish_tcp_read_port || read_status=$?
           if ((read_status == 2)); then return 0; fi
@@ -389,7 +394,7 @@ rish_tcp_main() {
           vertical_menu current 2 0 20 "Нажмите Enter" || choice=$?
           if ((choice == 255)); then return 0; fi
           ;;
-        "Выбрать IP для блокировки")
+        block)
           clear
           printf '\n  Временная блокировка\n  Выберите IP, затем укажите срок и подтвердите блокировку.\n\n'
           printf '    %s\n' "$peer_header"

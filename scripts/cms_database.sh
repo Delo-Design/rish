@@ -434,7 +434,7 @@ cms_database_show_sites() {
 }
 
 cms_database_offer_updates() {
-  local password="$1" adapter i choice label update_error db_name count_color
+  local password="$1" adapter i choice label update_error db_name count_color status_label status_color
   local updated=0 skipped=0 failed=0
   local -a indices=()
   local -a updated_indices=() not_updated_indices=() not_updated_reasons=() not_updated_statuses=() missing_databases=()
@@ -458,7 +458,7 @@ cms_database_offer_updates() {
       if ((choice != 0)); then
         not_updated_indices+=("$i")
         not_updated_reasons+=('Настройка пропущена пользователем; в конфигурации остался старый пароль.')
-        not_updated_statuses+=('Пропущено')
+        not_updated_statuses+=(skipped)
         skipped=$((skipped + 1))
       elif update_error="$(printf '%s' "$password" | "cms_database_${adapter}_update" \
         "${CMS_DATABASE_PATHS[$i]}" "${CMS_DATABASE_PHP_BINS[$i]}" "${CMS_DATABASE_HASHES[$i]}" \
@@ -469,7 +469,7 @@ cms_database_offer_updates() {
       else
         not_updated_indices+=("$i")
         not_updated_reasons+=("${update_error:-Не удалось записать конфигурацию.}")
-        not_updated_statuses+=('Ошибка')
+        not_updated_statuses+=(failed)
         failed=$((failed + 1))
       fi
     done
@@ -491,11 +491,14 @@ cms_database_offer_updates() {
     for i in "${!not_updated_indices[@]}"; do
       cms_database_print_site "${CMS_DATABASE_SITE_NAMES[${not_updated_indices[$i]}]}" \
         "${CMS_DATABASE_PATHS[${not_updated_indices[$i]}]}"
-      if [[ "${not_updated_statuses[$i]}" == 'Ошибка' ]]; then
-        printf '    Статус: %b%s%b\n' "${RED:-}" "${not_updated_statuses[$i]}" "${WHITE:-}"
+      if [[ "${not_updated_statuses[$i]}" == failed ]]; then
+        status_label='Ошибка'
+        status_color="${RED:-}"
       else
-        printf '    Статус: %b%s%b\n' "${YELLOW:-}" "${not_updated_statuses[$i]}" "${WHITE:-}"
+        status_label='Пропущено'
+        status_color="${YELLOW:-}"
       fi
+      printf '    Статус: %b%s%b\n' "$status_color" "$status_label" "${WHITE:-}"
       printf '    Причина: %s\n' "${not_updated_reasons[$i]}"
     done
   fi

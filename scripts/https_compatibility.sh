@@ -91,7 +91,7 @@ rish_https_parse() {
         eligible = ssl && name != "" && tolower(name) == tolower(site_name)
         if (eligible && action == "inventory") {
           names = key (aliases == "" ? "" : ", " aliases)
-          state = host_managed ? "совместимость RISH" : (custom ? "свой SSLProtocol" : "штатные настройки")
+          state = host_managed ? "compatibility" : (custom ? "custom" : "standard")
           printf "%s\t%s\t%s\n", key, names, state
         }
         if (eligible && action == "render" && (scope == "all" || tolower(scope) == tolower(key))) {
@@ -442,9 +442,9 @@ rish_https_menu() {
       label="$key"
       [[ "$key" != @* ]] || label="${key##*/}"
       case "$state" in
-        "совместимость RISH") state="TLS 1.2" ;;
-        "штатные настройки") state="Штатный" ;;
-        "свой SSLProtocol") state="Свой SSLProtocol" ;;
+        compatibility) state="TLS 1.2" ;;
+        standard) state="Штатный" ;;
+        custom) state="Свой SSLProtocol" ;;
       esac
       site_keys+=("$key")
       site_names+=("$names")

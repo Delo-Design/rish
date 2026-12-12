@@ -170,7 +170,11 @@ edns_read_backup() {
 edns_backup_date() {
   # Display only: a missing/invalid date must not prevent restoring old copies.
   jq -er '.created | fromdateiso8601 | strflocaltime("%d.%m.%Y %H:%M %Z")' \
-    "$EDNS_BACKUP" 2>/dev/null || printf 'дата неизвестна'
+    "$EDNS_BACKUP" 2>/dev/null
+}
+
+edns_backup_date_label() {
+  edns_backup_date || printf 'дата неизвестна'
 }
 
 edns_save_backup() {
@@ -228,7 +232,7 @@ edns_show() {
     printf '  %s%-15s%s — %s\n' "$EDNS_GREEN" "$address" "$EDNS_RESET" "$(edns_known_name "$address")"
   done
   if edns_read_backup; then
-    printf '\nИсходные настройки сохранены: %s%s%s\n' "$EDNS_YELLOW" "$(edns_backup_date)" "$EDNS_RESET"
+    printf '\nИсходные настройки сохранены: %s%s%s\n' "$EDNS_YELLOW" "$(edns_backup_date_label)" "$EDNS_RESET"
   fi
 }
 
@@ -240,8 +244,9 @@ edns_probe() {
       "$EDNS_GREEN" "$server" "$EDNS_RESET" "$EDNS_RED" "$EDNS_RESET"; return 1;
   }
   status=$(sed -n 's/.*status: \([A-Z0-9]*\),.*/\1/p' <<< "$output" | head -n 1)
-  elapsed=$(awk '/Query time:/ {print $4 " мс"; exit}' <<< "$output")
+  elapsed=$(awk '/Query time:/ {print $4; exit}' <<< "$output")
   if [[ "$status" == NOERROR ]] && awk '$4=="A" {found=1} END {exit !found}' <<< "$output"; then
+    [[ -z "$elapsed" ]] || elapsed+=" мс"
     printf '%s%s%s: разрешение имени %sработает%s, %s%s%s\n' \
       "$EDNS_GREEN" "$server" "$EDNS_RESET" "$EDNS_GREEN" "$EDNS_RESET" \
       "$EDNS_YELLOW" "${elapsed:-время неизвестно}" "$EDNS_RESET"
@@ -358,7 +363,7 @@ edns_restore() {
   edns_read_backup || {
     edns_error "Нет корректной исходной копии для профиля $EDNS_UUID: $EDNS_BACKUP"; return 1;
   }
-  printf 'Дата исходной копии: %s%s%s\n' "$EDNS_YELLOW" "$(edns_backup_date)" "$EDNS_RESET"
+  printf 'Дата исходной копии: %s%s%s\n' "$EDNS_YELLOW" "$(edns_backup_date_label)" "$EDNS_RESET"
   printf 'Возвращаем исходные DNS: %s%s%s\n' \
     "$EDNS_GREEN" "${EDNS_ORIGINAL:-автоматическое получение без ручных адресов}" "$EDNS_RESET"
   edns_transaction "$EDNS_ORIGINAL" || return 1
@@ -378,7 +383,7 @@ edns_apply() {
   if [[ -e "$EDNS_BACKUP" || -L "$EDNS_BACKUP" ]]; then
     edns_read_backup || { edns_error "Исходная копия повреждена: $EDNS_BACKUP"; return 1; }
     baseline=$EDNS_ORIGINAL
-    backup_date=$(edns_backup_date)
+    backup_date=$(edns_backup_date_label)
   fi
   target=$(edns_target "$preset" "$baseline" "$EDNS_DNS")
   printf '\nБудет записано в профиль: %s%s%s\n' "$EDNS_GREEN" "$target" "$EDNS_RESET"
@@ -488,11 +493,10 @@ edns_menu() {
     items=("Quad9 + MSK-IX (${EDNS_MSK// /, })" "Quad9 + Яндекс DNS (${EDNS_YANDEX// /, })")
     actions=(msk yandex)
     if edns_read_backup; then
-      backup_date=$(edns_backup_date)
-      if [[ "$backup_date" == 'дата неизвестна' ]]; then
-        restore_label="Вернуть исходные DNS ($backup_date)"
-      else
+      if backup_date=$(edns_backup_date); then
         restore_label="Вернуть исходные DNS от $backup_date"
+      else
+        restore_label="Вернуть исходные DNS (дата неизвестна)"
       fi
       items+=("$restore_label")
       actions+=(restore)
@@ -506,7 +510,7 @@ edns_menu() {
       yandex) edns_apply "$EDNS_YANDEX" ;;
       restore)
         if edns_read_backup; then
-          printf '\nДата исходной копии: %s%s%s\n' "$EDNS_YELLOW" "$(edns_backup_date)" "$EDNS_RESET"
+          printf '\nДата исходной копии: %s%s%s\n' "$EDNS_YELLOW" "$(edns_backup_date_label)" "$EDNS_RESET"
           printf 'Исходные DNS: %s%s%s\n' "$EDNS_GREEN" "${EDNS_ORIGINAL:-без ручных адресов}" "$EDNS_RESET"
           if vertical_menu current 2 0 40 default=1 "Восстановить" "Отмена"; then
             edns_restore

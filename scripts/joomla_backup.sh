@@ -330,28 +330,33 @@ disable_site() {
 
 write_status() {
     local action="$1" state="$2" message="$3" archive="${4:-}" snapshot_id="${5:-}" next_at="${6:-}"
-    local now temporary size fields=""
+    local now temporary size=""
     now="$(date +%s)" || return 1
     if [[ -n "$archive" ]]; then
         size="$(stat -c '%s' -- "$DOWNLOADS/$archive")" || return 1
-        printf -v fields ',"archive":"%s","size":%s' "$archive" "$size"
     fi
-    if [[ -n "$snapshot_id" ]]; then
-        [[ "$snapshot_id" =~ ^[a-f0-9]{64}$ ]] || return 1
-        printf -v fields '%s,"snapshot_id":"%s"' "$fields" "$snapshot_id"
-    fi
-    if [[ -n "$next_at" ]]; then
-        [[ "$next_at" =~ ^[1-9][0-9]*$ ]] || return 1
-        printf -v fields '%s,"next_at":%s' "$fields" "$next_at"
-    fi
+    [[ -z "$snapshot_id" || "$snapshot_id" =~ ^[a-f0-9]{64}$ ]] || return 1
+    [[ -z "$next_at" || "$next_at" =~ ^[1-9][0-9]*$ ]] || return 1
     temporary="$(mktemp -- "$STATUS_DIR/.$action.XXXXXXXX")" || return 1
-    if ! printf '{"state":"%s","updated_at":%s,"message":"%s"%s}\n' \
-            "$state" "$now" "$message" "$fields" > "$temporary" ||
+    if ! jq -cn --arg state "$state" --argjson updated_at "$now" --arg message "$message" \
+            --arg archive "$archive" --arg size "$size" --arg snapshot_id "$snapshot_id" --arg next_at "$next_at" '
+                {state: $state, updated_at: $updated_at, message: $message}
+                + (if $archive != "" then {archive: $archive, size: ($size | tonumber)} else {} end)
+                + (if $snapshot_id != "" then {snapshot_id: $snapshot_id} else {} end)
+                + (if $next_at != "" then {next_at: ($next_at | tonumber)} else {} end)
+            ' > "$temporary" ||
        ! chgrp -- "$SITE_GID" "$temporary" || ! chmod 0640 -- "$temporary" ||
        ! mv -fT -- "$temporary" "$STATUS_DIR/$action.json"; then
         rm -f -- "$temporary"
         return 1
     fi
+}
+
+status_is_running() {
+    local action="$1" snapshot_id="${2:-}"
+    jq -e --arg snapshot_id "$snapshot_id" \
+        '.state == "running" and ($snapshot_id == "" or .snapshot_id == $snapshot_id)' \
+        "$STATUS_DIR/$action.json" >/dev/null 2>&1
 }
 
 discard_claim() {
@@ -377,7 +382,7 @@ cancel_pending_requests() (
     if [[ -e "$STATUS_DIR" || -L "$STATUS_DIR" ]]; then
         trusted_directory "$STATUS_DIR" "$SITE_GID" 750 || return 1
         for action in backup export cloud-list cloud-fetch delete; do
-            if grep -Fq '"state":"running"' "$STATUS_DIR/$action.json" 2>/dev/null; then
+            if status_is_running "$action"; then
                 write_status "$action" failed 'Задание прервано при отключении бэкапов.' || return 1
             fi
         done
@@ -477,7 +482,7 @@ process_request() {
     local action="$1" archive="" result=0 now last=0 next_at message DATABASE
     local marker="$INBOX/$1.request" claim="$WORK_DIR/$1.request" stamp="$WORK_DIR/$1.stamp"
     if [[ -e "$claim" || -L "$claim" ]]; then
-        if grep -Fq '"state":"running"' "$STATUS_DIR/$action.json" 2>/dev/null; then
+        if status_is_running "$action"; then
             write_status "$action" failed 'Задание прервано. Запустите его заново.' || return 1
         fi
         discard_claim "$claim" || return 1
@@ -667,14 +672,13 @@ process_cloud_requests() (
         [[ -e "$claim" || -L "$claim" ]] || continue
         name="${claim##*/}"
         if [[ "$name" == cloud-list.request ]]; then
-            if grep -Fq '"state":"running"' "$STATUS_DIR/cloud-list.json" 2>/dev/null; then
+            if status_is_running cloud-list; then
                 write_status cloud-list failed 'Обновление списка было прервано. Повторите запрос.' || return 1
             fi
         else
             id="${name#cloud-fetch.}"
             id="${id%.request}"
-            if [[ "$id" =~ ^[a-f0-9]{64}$ ]] &&
-               grep -Eq '"state":"running".*"snapshot_id":"'"$id"'"' "$STATUS_DIR/cloud-fetch.json" 2>/dev/null; then
+            if [[ "$id" =~ ^[a-f0-9]{64}$ ]] && status_is_running cloud-fetch "$id"; then
                 write_status cloud-fetch failed 'Скачивание было прервано. Повторите запрос.' "" "$id" || return 1
             fi
         fi

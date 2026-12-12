@@ -187,12 +187,10 @@ get_current_dns_nameservers() {
 
 print_dns_zone_summary() {
   local -a nameservers=()
-  local -a left_content=(
-    "Сайт: ${DNS_DOMAIN}"
-    "DNS-зона: ${DNS_ZONE_NAME}"
-    "Provider: ${DNS_PROVIDER}"
-    "Записей: ${DNS_RECORD_MENU_TOTAL_ROWS}"
-  )
+  local -a left_labels=("Сайт" "DNS-зона" "Provider" "Записей")
+  local -a left_values=("$DNS_DOMAIN" "$DNS_ZONE_NAME" "$DNS_PROVIDER" "$DNS_RECORD_MENU_TOTAL_ROWS")
+  local -a left_colors=("$GREEN" "$GREEN" "$YELLOW" "$YELLOW")
+  local -a left_content=()
   local -a right_content=()
   local -a left_lines=()
   local -a right_lines=()
@@ -232,6 +230,9 @@ print_dns_zone_summary() {
     right_content+=("$nameserver_status")
   fi
 
+  for i in "${!left_labels[@]}"; do
+    left_content+=("${left_labels[i]}: ${left_values[i]}")
+  done
   rows=${#left_content[@]}
   ((${#right_content[@]} > rows)) && rows=${#right_content[@]}
   while ((${#left_content[@]} < rows)); do left_content+=(""); done
@@ -240,6 +241,10 @@ print_dns_zone_summary() {
   build_dns_info_box_lines left_lines "Выбранная DNS-зона" "${left_content[@]}"
   build_dns_info_box_lines right_lines "Текущие публичные NS домена" "${right_content[@]}"
 
+  for i in "${!left_labels[@]}"; do
+    color_dns_box_content_line left_lines "$i" "${left_content[i]}" \
+      "${left_labels[i]}: ${left_colors[i]}${left_values[i]}${WHITE}"
+  done
   for i in "${!right_lines[@]}"; do
     for line in "${nameservers[@]}"; do
       right_lines[$i]="${right_lines[$i]/$line/${GREEN}${line}${WHITE}}"
@@ -248,25 +253,12 @@ print_dns_zone_summary() {
 
   needed_columns=$((1 + ${#left_lines[0]} + 2 + ${#right_lines[0]}))
   if [[ "$terminal_columns" =~ ^[0-9]+$ ]] && ((terminal_columns > 0 && needed_columns > terminal_columns)); then
-    for line in "${left_lines[@]}"; do
-      line="${line/Сайт: ${DNS_DOMAIN}/Сайт: ${GREEN}${DNS_DOMAIN}${WHITE}}"
-      line="${line/DNS-зона: ${DNS_ZONE_NAME}/DNS-зона: ${GREEN}${DNS_ZONE_NAME}${WHITE}}"
-      line="${line/Provider: ${DNS_PROVIDER}/Provider: ${YELLOW}${DNS_PROVIDER}${WHITE}}"
-      line="${line/Записей: ${DNS_RECORD_MENU_TOTAL_ROWS}/Записей: ${YELLOW}${DNS_RECORD_MENU_TOTAL_ROWS}${WHITE}}"
-      printf ' %b\n' "$line"
-    done
+    printf ' %b\n' "${left_lines[@]}"
     echo
-    for line in "${right_lines[@]}"; do
-      printf ' %b\n' "$line"
-    done
+    printf ' %b\n' "${right_lines[@]}"
   else
     for i in "${!left_lines[@]}"; do
-      line="${left_lines[$i]}"
-      line="${line/Сайт: ${DNS_DOMAIN}/Сайт: ${GREEN}${DNS_DOMAIN}${WHITE}}"
-      line="${line/DNS-зона: ${DNS_ZONE_NAME}/DNS-зона: ${GREEN}${DNS_ZONE_NAME}${WHITE}}"
-      line="${line/Provider: ${DNS_PROVIDER}/Provider: ${YELLOW}${DNS_PROVIDER}${WHITE}}"
-      line="${line/Записей: ${DNS_RECORD_MENU_TOTAL_ROWS}/Записей: ${YELLOW}${DNS_RECORD_MENU_TOTAL_ROWS}${WHITE}}"
-      printf ' %b  %b\n' "$line" "${right_lines[$i]}"
+      printf ' %b  %b\n' "${left_lines[$i]}" "${right_lines[$i]}"
     done
   fi
 
@@ -1676,51 +1668,41 @@ query_public_dns_resolver_to_file() {
 }
 
 wrap_dns_info_content() {
-  local content_var="$1"
-  local width="$2"
-  local -n content_ref="$content_var"
-  local -a wrapped=()
-  local line
-  local label
-  local value
-  local available
-  local continuation_width
-  local chunk
+  local width="$2" compact="${5:-0}"
+  local -n fields_ref="$1" plain_ref="$3" colored_ref="$4"
+  local index label value color priority available chunk
 
-  for line in "${content_ref[@]}"; do
-    if ((${#line} <= width)); then
-      wrapped+=("$line")
+  plain_ref=()
+  colored_ref=()
+  # Each row carries its caption, value, color and optional priority.
+  for ((index = 0; index < ${#fields_ref[@]}; index += 4)); do
+    label="${fields_ref[index]}"
+    value="${fields_ref[index+1]}"
+    color="${fields_ref[index+2]}"
+    priority="${fields_ref[index+3]}"
+    if ((compact > 0)) && [[ -z "$label" ]]; then
+      continue
+    fi
+    if ((compact > 1)) && [[ "$priority" == extra ]]; then
       continue
     fi
 
-    if [[ "$line" == *": "* ]]; then
-      label="${line%%:*}: "
-      value="${line#*: }"
+    [[ -z "$label" ]] || label+=": "
+    while true; do
       available=$((width - ${#label}))
       ((available < 1)) && available=1
-      if ((${#value} > available)); then
-        chunk="${value:0:available}"
-        wrapped+=("${label}${chunk}")
-        value="${value:available}"
-        continuation_width=$((width - 2))
-        ((continuation_width < 1)) && continuation_width=1
-        while ((${#value} > continuation_width)); do
-          wrapped+=("↳ ${value:0:continuation_width}")
-          value="${value:continuation_width}"
-        done
-        wrapped+=("↳ ${value}")
+      chunk="${value:0:available}"
+      plain_ref+=("$label$chunk")
+      if [[ -n "$color" ]]; then
+        colored_ref+=("$label$color$chunk$WHITE")
       else
-        wrapped+=("${label}${value}")
+        colored_ref+=("$label$chunk")
       fi
-    else
-      while ((${#line} > width)); do
-        wrapped+=("${line:0:width}")
-        line="${line:width}"
-      done
-      wrapped+=("$line")
-    fi
+      ((${#value} > available)) || break
+      value="${value:available}"
+      label="↳ "
+    done
   done
-  content_ref=("${wrapped[@]}")
 }
 
 truncate_dns_info_value() {
@@ -1745,7 +1727,6 @@ build_multi_resolver_public_content() {
   local -n states_ref="$states_var"
   local -a labels=("Системный DNS" "Google" "Quad9 Secure")
   local -a details=()
-  local -a separated_details=()
   local -a data=()
   local -a display_indices=()
   local normalized_selected
@@ -1760,6 +1741,7 @@ build_multi_resolver_public_content() {
   local display_value_found
   local value_label
   local value_max_length
+  local priority
   local max_display_values=4
   local available=0
   local checked=0
@@ -1773,131 +1755,134 @@ build_multi_resolver_public_content() {
   local data_index
   local ttl
   local value
-  local detail
   local resolver_status
+  local resolver_color
   local summary
+  local summary_color="$YELLOW"
 
   normalized_selected="$(normalize_dns_value_for_comparison "$type" "$selected_value")"
   for i in "${!labels[@]}"; do
+    answer_count=0
+    resolver_color="$YELLOW"
     case "${states_ref[$i]}" in
       pending)
         pending=$((pending + 1))
-        details+=("${labels[$i]}: проверяем...")
+        resolver_status="проверяем..."
         ;;
       timeout)
         unavailable=$((unavailable + 1))
-        details+=("${labels[$i]}: нет ответа")
+        resolver_status="нет ответа"
+        resolver_color="$RED"
         ;;
       unsupported)
         unsupported=$((unsupported + 1))
+        continue
         ;;
       done)
         data=()
         mapfile -d '' -t data < "${result_dir}/${i}.done"
         result="${data[0]:-2}"
-        if [[ "$result" == "2" ]]; then
-          unavailable=$((unavailable + 1))
-          details+=("${labels[$i]}: нет ответа")
-          continue
-        fi
-        if [[ "$result" == "4" ]]; then
-          available=$((available + 1))
-          dns_errors=$((dns_errors + 1))
-          details+=("${labels[$i]}: ошибка ${data[1]:-UNKNOWN}")
-          continue
-        fi
-        if [[ "$result" == "5" ]]; then
-          unsupported=$((unsupported + 1))
-          continue
-        fi
-
-        available=$((available + 1))
-        checked=$((checked + 1))
-        if [[ "$result" == "1" ]]; then
-          details+=("${labels[$i]}: ответов нет")
-          continue
-        fi
-        if [[ "$result" == "3" ]]; then
-          nxdomain=$((nxdomain + 1))
-          details+=("${labels[$i]}: имя не существует")
-          continue
-        fi
-
-        value_found=0
-        display_index=2
-        display_indices=()
-        answer_count=$(((${#data[@]} - 2) / 2))
-        for ((data_index = 2; data_index + 1 < ${#data[@]}; data_index += 2)); do
-          value="${data[$((data_index + 1))]}"
-          normalized_public="$(normalize_dns_value_for_comparison "$type" "$value")"
-          if [[ "$normalized_public" == "$normalized_selected" ]]; then
-            value_found=1
-            display_index="$data_index"
-          fi
-          if ((${#display_indices[@]} < max_display_values)); then
-            display_indices+=("$data_index")
-          fi
-        done
-        if ((value_found && answer_count > max_display_values)); then
-          display_value_found=0
-          for data_index in "${display_indices[@]}"; do
-            if ((data_index == display_index)); then
-              display_value_found=1
-              break
-            fi
-          done
-          if ((!display_value_found)); then
-            display_indices[$((max_display_values - 1))]="$display_index"
-          fi
-        fi
-        if ((value_found)); then
-          matched=$((matched + 1))
-          resolver_status="${labels[$i]}: видна"
-        else
-          resolver_status="${labels[$i]}: не совпадает"
-        fi
-        if ((answer_count > 1)); then
-          resolver_status+=", записей: ${answer_count}"
-        fi
-        details+=("$resolver_status")
-        if ((answer_count > 0)); then
-          ttl="${data[2]}"
-          details+=("TTL: ${ttl}")
-          if ((answer_count == 1)); then
-            value_label="Значение"
-            value_max_length=$((DNS_RECORD_INFO_RIGHT_WIDTH - ${#value_label} - 2))
-            value="$(truncate_dns_info_value "${data[3]}" "$value_max_length")"
-            details+=("${value_label}: ${value}")
-          else
-            display_number=1
-            for data_index in "${display_indices[@]}"; do
-              value_label="Значение ${display_number}"
-              value_max_length=$((DNS_RECORD_INFO_RIGHT_WIDTH - ${#value_label} - 2))
-              display_value="$(truncate_dns_info_value "${data[$((data_index + 1))]}" "$value_max_length")"
-              details+=("${value_label}: ${display_value}")
-              display_number=$((display_number + 1))
+        case "$result" in
+          2)
+            unavailable=$((unavailable + 1))
+            resolver_status="нет ответа"
+            resolver_color="$RED"
+            ;;
+          4)
+            available=$((available + 1))
+            dns_errors=$((dns_errors + 1))
+            resolver_status="ошибка ${data[1]:-UNKNOWN}"
+            resolver_color="$RED"
+            ;;
+          5)
+            unsupported=$((unsupported + 1))
+            continue
+            ;;
+          1)
+            available=$((available + 1))
+            checked=$((checked + 1))
+            resolver_status="ответов нет"
+            ;;
+          3)
+            available=$((available + 1))
+            checked=$((checked + 1))
+            nxdomain=$((nxdomain + 1))
+            resolver_status="имя не существует"
+            resolver_color="$RED"
+            ;;
+          *)
+            available=$((available + 1))
+            checked=$((checked + 1))
+            value_found=0
+            display_index=2
+            display_indices=()
+            answer_count=$(((${#data[@]} - 2) / 2))
+            for ((data_index = 2; data_index + 1 < ${#data[@]}; data_index += 2)); do
+              value="${data[$((data_index + 1))]}"
+              normalized_public="$(normalize_dns_value_for_comparison "$type" "$value")"
+              if [[ "$normalized_public" == "$normalized_selected" ]]; then
+                value_found=1
+                display_index="$data_index"
+              fi
+              if ((${#display_indices[@]} < max_display_values)); then
+                display_indices+=("$data_index")
+              fi
             done
-            displayed_count=${#display_indices[@]}
-            if ((answer_count > displayed_count)); then
-              details+=("Ещё записей: $((answer_count - displayed_count))")
+            if ((value_found && answer_count > max_display_values)); then
+              display_value_found=0
+              for data_index in "${display_indices[@]}"; do
+                if ((data_index == display_index)); then
+                  display_value_found=1
+                  break
+                fi
+              done
+              if ((!display_value_found)); then
+                display_indices[$((max_display_values - 1))]="$display_index"
+              fi
             fi
-          fi
-        fi
+            if ((value_found)); then
+              matched=$((matched + 1))
+              resolver_status="видна"
+              resolver_color="$GREEN"
+            else
+              resolver_status="не совпадает"
+            fi
+            if ((answer_count > 1)); then
+              resolver_status+=", записей: ${answer_count}"
+            fi
+            ;;
+        esac
         ;;
+      *) continue ;;
     esac
-  done
+    ((${#details[@]} == 0)) || details+=("" "" "" "")
+    details+=("${labels[$i]}" "$resolver_status" "$resolver_color" "")
+    ((answer_count > 0)) || continue
 
-  for detail in "${details[@]}"; do
-    case "$detail" in
-      "Системный DNS: "* | "Google: "* | "Quad9 Secure: "*)
-        if ((${#separated_details[@]} > 0)); then
-          separated_details+=("")
-        fi
-        ;;
-    esac
-    separated_details+=("$detail")
+    ttl="${data[2]}"
+    details+=("TTL" "$ttl" "$YELLOW" "")
+    if ((answer_count == 1)); then
+      value_label="Значение"
+      value_max_length=$((DNS_RECORD_INFO_RIGHT_WIDTH - ${#value_label} - 2))
+      value="$(truncate_dns_info_value "${data[3]}" "$value_max_length")"
+      details+=("$value_label" "$value" "$GREEN" "")
+    else
+      display_number=1
+      priority=""
+      for data_index in "${display_indices[@]}"; do
+        value_label="Значение ${display_number}"
+        value_max_length=$((DNS_RECORD_INFO_RIGHT_WIDTH - ${#value_label} - 2))
+        display_value="$(truncate_dns_info_value "${data[$((data_index + 1))]}" "$value_max_length")"
+        details+=("$value_label" "$display_value" "$GREEN" "$priority")
+        priority=extra
+        display_number=$((display_number + 1))
+      done
+      displayed_count=${#display_indices[@]}
+      if ((answer_count > displayed_count)); then
+        details+=("Ещё записей" "$((answer_count - displayed_count))" "$YELLOW" extra)
+      fi
+    fi
   done
-  details=("${separated_details[@]}")
 
   if ((unsupported == ${#labels[@]})); then
     summary="проверка типа ${type} не поддерживается"
@@ -1905,26 +1890,31 @@ build_multi_resolver_public_content() {
     summary="проверяем..."
   elif ((available == 0)); then
     summary="нет доступных резолверов"
+    summary_color="$RED"
   elif ((nxdomain == available)); then
     summary="имя отсутствует в публичном DNS"
+    summary_color="$RED"
   elif ((matched == 0 && dns_errors == 0)); then
     summary="выбранное значение не найдено"
+    summary_color="$RED"
   elif ((matched == 0)); then
     summary="значение не подтверждено доступными DNS"
+    summary_color="$RED"
   elif ((matched == checked && dns_errors == 0)); then
     summary="значение подтверждено всеми доступными DNS"
+    summary_color="$GREEN"
   else
     summary="значение совпадает у ${matched} из ${checked} проверенных"
   fi
 
-  public_content_ref=("Тип: ${type}" "Имя: ${name}" "Итог: ${summary}")
+  public_content_ref=("Тип" "$type" "$GREEN" "" "Имя" "$name" "$GREEN" "" "Итог" "$summary" "$summary_color" "")
   if ((unavailable > 0)); then
-    public_content_ref+=("Без ответа: ${unavailable}")
+    public_content_ref+=("Без ответа" "$unavailable" "$YELLOW" "")
   fi
   if ((dns_errors > 0)); then
-    public_content_ref+=("DNS-ошибок: ${dns_errors}")
+    public_content_ref+=("DNS-ошибок" "$dns_errors" "$RED" "")
   fi
-  public_content_ref+=("" "${details[@]}")
+  public_content_ref+=("" "" "" "" "${details[@]}")
 }
 
 clear_dns_record_info_area() {
@@ -2034,35 +2024,28 @@ install_dns_record_info_traps() {
 print_record_info_boxes() {
   local left_var="$1"
   local right_var="$2"
-  local -n left_content_ref="$left_var"
-  local -n right_content_ref="$right_var"
+  local -a left_content=() right_content=() left_colored=() right_colored=()
   local -a left_lines=()
   local -a right_lines=()
   local rows
   local projected_rows
   local i
-  local line
   local terminal_columns="${COLUMNS:-0}"
   local terminal_lines="${LINES:-0}"
   local terminal_size
   local needed_columns
-  local raw_content
-  local label
-  local content_value
-  local content_color
-  local -a compact_right_content=()
   local DNS_INFO_BOX_MIN_WIDTH
   local left_box_min_width="$DNS_RECORD_INFO_LEFT_WIDTH"
   local right_box_min_width="$DNS_RECORD_INFO_RIGHT_WIDTH"
   local stacked=0
 
-  wrap_dns_info_content "$left_var" "$left_box_min_width"
-  wrap_dns_info_content "$right_var" "$right_box_min_width"
+  wrap_dns_info_content "$left_var" "$left_box_min_width" left_content left_colored
+  wrap_dns_info_content "$right_var" "$right_box_min_width" right_content right_colored
 
   DNS_INFO_BOX_MIN_WIDTH="$left_box_min_width"
-  build_dns_info_box_lines left_lines "Запись у провайдера" "${left_content_ref[@]}"
+  build_dns_info_box_lines left_lines "Запись у провайдера" "${left_content[@]}"
   DNS_INFO_BOX_MIN_WIDTH="$right_box_min_width"
-  build_dns_info_box_lines right_lines "Запись в публичном DNS" "${right_content_ref[@]}"
+  build_dns_info_box_lines right_lines "Запись в публичном DNS" "${right_content[@]}"
 
   if terminal_size="$(stty size 2>/dev/null)"; then
     terminal_lines="${terminal_size% *}"
@@ -2078,103 +2061,40 @@ print_record_info_boxes() {
   fi
 
   if [[ "$terminal_lines" =~ ^[0-9]+$ ]] && ((terminal_lines > 0 && projected_rows >= terminal_lines)); then
-    for line in "${right_content_ref[@]}"; do
-      [[ -n "$line" ]] && compact_right_content+=("$line")
-    done
-    right_content_ref=("${compact_right_content[@]}")
-    DNS_INFO_BOX_MIN_WIDTH="$right_box_min_width"
-    build_dns_info_box_lines right_lines "Запись в публичном DNS" "${right_content_ref[@]}"
+    wrap_dns_info_content "$right_var" "$right_box_min_width" right_content right_colored 1
+    projected_rows=$((${#right_content[@]} + 2))
 
     if ((stacked)); then
-      projected_rows=$((${#left_lines[@]} + 1 + ${#right_lines[@]}))
+      projected_rows=$((projected_rows + ${#left_lines[@]} + 1))
     else
-      projected_rows=${#left_lines[@]}
-      ((${#right_lines[@]} > projected_rows)) && projected_rows=${#right_lines[@]}
+      ((${#left_lines[@]} <= projected_rows)) || projected_rows=${#left_lines[@]}
     fi
     if ((projected_rows >= terminal_lines)); then
-      compact_right_content=()
-      for line in "${right_content_ref[@]}"; do
-        case "$line" in
-          Значение\ [2-4]:\ * | "Ещё записей: "*) continue ;;
-        esac
-        compact_right_content+=("$line")
-      done
-      right_content_ref=("${compact_right_content[@]}")
-      DNS_INFO_BOX_MIN_WIDTH="$right_box_min_width"
-      build_dns_info_box_lines right_lines "Запись в публичном DNS" "${right_content_ref[@]}"
+      wrap_dns_info_content "$right_var" "$right_box_min_width" right_content right_colored 2
     fi
+    DNS_INFO_BOX_MIN_WIDTH="$right_box_min_width"
+    build_dns_info_box_lines right_lines "Запись в публичном DNS" "${right_content[@]}"
   fi
 
   if ((!stacked)); then
-    rows=${#left_content_ref[@]}
-    ((${#right_content_ref[@]} > rows)) && rows=${#right_content_ref[@]}
-    while ((${#left_content_ref[@]} < rows)); do left_content_ref+=(""); done
-    while ((${#right_content_ref[@]} < rows)); do right_content_ref+=(""); done
+    rows=${#left_content[@]}
+    ((${#right_content[@]} > rows)) && rows=${#right_content[@]}
+    while ((${#left_content[@]} < rows)); do left_content+=(""); done
+    while ((${#right_content[@]} < rows)); do right_content+=(""); done
     DNS_INFO_BOX_MIN_WIDTH="$left_box_min_width"
-    build_dns_info_box_lines left_lines "Запись у провайдера" "${left_content_ref[@]}"
+    build_dns_info_box_lines left_lines "Запись у провайдера" "${left_content[@]}"
     DNS_INFO_BOX_MIN_WIDTH="$right_box_min_width"
-    build_dns_info_box_lines right_lines "Запись в публичном DNS" "${right_content_ref[@]}"
+    build_dns_info_box_lines right_lines "Запись в публичном DNS" "${right_content[@]}"
   fi
 
-  content_color=""
-  for i in "${!left_content_ref[@]}"; do
-    raw_content="${left_content_ref[$i]}"
-    if [[ "$raw_content" == "↳ "* ]]; then
-      if [[ -n "$content_color" ]]; then
-        color_dns_box_content_line left_lines "$i" "$raw_content" "↳ ${content_color}${raw_content#↳ }${WHITE}"
-      fi
-      continue
-    fi
-    [[ "$raw_content" == *": "* ]] || {
-      content_color=""
-      continue
-    }
-    label="${raw_content%%:*}: "
-    content_value="${raw_content#*: }"
-    case "$raw_content" in
-      "Тип: "* | "Имя: "*) content_color="$GREEN" ;;
-      "TTL: "* | "Значение: "*) content_color="$YELLOW" ;;
-      *) content_color=""; continue ;;
-    esac
-    color_dns_box_content_line left_lines "$i" "$raw_content" "${label}${content_color}${content_value}${WHITE}"
+  for i in "${!left_colored[@]}"; do
+    [[ "${left_content[i]}" != "${left_colored[i]}" ]] || continue
+    color_dns_box_content_line left_lines "$i" "${left_content[i]}" "${left_colored[i]}"
   done
 
-  content_color=""
-  for i in "${!right_content_ref[@]}"; do
-    raw_content="${right_content_ref[$i]}"
-    if [[ "$raw_content" == "↳ "* ]]; then
-      if [[ -n "$content_color" ]]; then
-        color_dns_box_content_line right_lines "$i" "$raw_content" "↳ ${content_color}${raw_content#↳ }${WHITE}"
-      fi
-      continue
-    fi
-    [[ "$raw_content" == *": "* ]] || {
-      content_color=""
-      continue
-    }
-    label="${raw_content%%:*}: "
-    content_value="${raw_content#*: }"
-    case "$raw_content" in
-      "Тип: "* | "Имя: "*) content_color="$GREEN" ;;
-      "Итог: значение подтверждено всеми доступными DNS") content_color="$GREEN" ;;
-      "Итог: нет доступных резолверов") content_color="$RED" ;;
-      "Итог: имя отсутствует в публичном DNS") content_color="$RED" ;;
-      "Итог: выбранное значение не найдено") content_color="$RED" ;;
-      "Итог: значение не подтверждено доступными DNS") content_color="$RED" ;;
-      "Итог: "* | "Без ответа: "*) content_color="$YELLOW" ;;
-      "DNS-ошибок: "*) content_color="$RED" ;;
-      *": видна"*) content_color="$GREEN" ;;
-      *": нет ответа") content_color="$RED" ;;
-      *": ошибка "*) content_color="$RED" ;;
-      *": имя не существует") content_color="$RED" ;;
-      "Системный DNS: "* | "Google: "* | "Quad9 Secure: "*) content_color="$YELLOW" ;;
-      "TTL: "*) content_color="$YELLOW" ;;
-      "Значение: "*) content_color="$GREEN" ;;
-      Значение\ [0-9]*:\ *) content_color="$GREEN" ;;
-      "Ещё записей: "*) content_color="$YELLOW" ;;
-      *) content_color=""; continue ;;
-    esac
-    color_dns_box_content_line right_lines "$i" "$raw_content" "${label}${content_color}${content_value}${WHITE}"
+  for i in "${!right_colored[@]}"; do
+    [[ "${right_content[i]}" != "${right_colored[i]}" ]] || continue
+    color_dns_box_content_line right_lines "$i" "${right_content[i]}" "${right_colored[i]}"
   done
 
   if ((stacked)); then
@@ -2233,10 +2153,10 @@ show_record_info() {
   value="$(jq -r --argjson index "$value_index" '.[$index]' <<< "${DNS_RECORD_VALUES[$index]}")"
   display_name="$(truncate_dns_info_value "$name" 44)"
   provider_content=(
-    "Тип: ${type}"
-    "Имя: ${name}"
-    "TTL: ${DNS_RECORD_TTLS[$index]}"
-    "Значение: ${value}"
+    "Тип" "$type" "$GREEN" ""
+    "Имя" "$name" "$GREEN" ""
+    "TTL" "${DNS_RECORD_TTLS[$index]}" "$YELLOW" ""
+    "Значение" "$value" "$YELLOW" ""
   )
 
   install_dns_record_info_traps

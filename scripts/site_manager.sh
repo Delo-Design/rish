@@ -625,6 +625,8 @@ site_manager_change_document_root() {
   local site_path="$SM_SITE_PATH" selected="" active="$SM_DOCUMENT_ROOT" site_real active_real
   local name path label mark focus choice action mode status rows width menu_height default_index
   local page=0 page_size=245 first last index restore=0
+  local previous_label="Предыдущая страница" next_label="Следующая страница" cancel_label="Отмена"
+  local root_prefix="Корень сайта " root_label
   local -a folders=("$site_path") labels actions
 
   if [[ -d "$SM_SELECTED_PATH" ]] && site_manager_check_document_root "$site_path" "$SM_SELECTED_PATH"; then
@@ -667,6 +669,7 @@ site_manager_change_document_root() {
     width=$((width - 10))
     labels=("Создать и назначить новую папку…")
     actions=(create)
+    site_manager_document_root_label "$root_prefix" "$SM_SITE_NAME" "" "$width" root_label
     default_index=1
     [[ "$focus" != create ]] || default_index=0
     # Оставляем место для служебных пунктов: индекс 255 означает Esc.
@@ -679,7 +682,7 @@ site_manager_change_document_root() {
         mark=" — используется сейчас"
       fi
       if [[ "$path" == "$site_path" ]]; then
-        site_manager_document_root_label "Корень сайта " "$SM_SITE_NAME" "$mark" "$width" label
+        site_manager_document_root_label "$root_prefix" "$SM_SITE_NAME" "$mark" "$width" label
       elif [[ "$path" == "$active" && "$restore" == 1 ]]; then
         site_manager_document_root_label "Восстановить " "${path#"$site_path/"}" " — каталог отсутствует" "$width" label
       else
@@ -688,7 +691,7 @@ site_manager_change_document_root() {
           # vertical_menu разбирает эти аргументы как параметры даже среди пунктов.
           default=*|nomouse) label=" $label" ;;
           # Одноимённый каталог должен отличаться от команды меню.
-          Отмена|"Предыдущая страница"|"Следующая страница"|"${labels[0]}"|"Корень сайта $SM_SITE_NAME") label+="/" ;;
+          "$cancel_label"|"$previous_label"|"$next_label"|"${labels[0]}"|"$root_label"|"$root_prefix$SM_SITE_NAME") label+="/" ;;
         esac
       fi
       [[ "$path" != "$focus" ]] || default_index=${#labels[@]}
@@ -696,14 +699,14 @@ site_manager_change_document_root() {
       actions+=("$path")
     done
     if ((page > 0)); then
-      labels+=("Предыдущая страница")
+      labels+=("$previous_label")
       actions+=(previous)
     fi
     if ((last < ${#folders[@]})); then
-      labels+=("Следующая страница")
+      labels+=("$next_label")
       actions+=(next)
     fi
-    labels+=("Отмена")
+    labels+=("$cancel_label")
     actions+=(cancel)
     vertical_menu current 2 "$menu_height" 32 "default=$default_index" "${labels[@]}"
     choice=$?

@@ -4588,12 +4588,17 @@ rish_fw_list_info() (
 )
 
 rish_fw_list_menu() {
-  local id="$1" name="$2" records="${3:-}" summary="${4:-}" choice=0 newname description meta entry_id _entry_name zones _state zone_label="Включить / отключить в зоне ${RISH_FW_ZONE}"
+  local id="$1" name="$2" records="${3:-}" summary="${4:-}" choice=0 newname description meta entry_id _entry_name zones _state
+  local offer_enable=0 zone_label="Включить / отключить в зоне ${RISH_FW_ZONE}"
   if [[ -r "$summary" ]]; then
     while IFS=$'\t' read -r entry_id _entry_name zones _state; do
       [[ "$entry_id" == "$id" ]] || continue
-      zone_label="Включить в зоне ${RISH_FW_ZONE}"
-      [[ ",$zones," != *",$RISH_FW_ZONE,"* ]] || zone_label="Отключить в зоне ${RISH_FW_ZONE}"
+      if [[ ",$zones," == *",$RISH_FW_ZONE,"* ]]; then
+        zone_label="Отключить в зоне ${RISH_FW_ZONE}"
+      else
+        offer_enable=1
+        zone_label="Включить в зоне ${RISH_FW_ZONE}"
+      fi
       break
     done <"$summary"
   fi
@@ -4617,7 +4622,7 @@ rish_fw_list_menu() {
       rish_fw_add_to_selected "$net"; rish_fw_pause ;;
     2) rish_fw_import_menu "$id"; rish_fw_pause ;;
     3)
-      if [[ "$zone_label" == "Включить в зоне ${RISH_FW_ZONE}" && -r "$records" ]] &&
+      if ((offer_enable)) && [[ -r "$records" ]] &&
           ! grep -q -- "^P"$'\t'"${id}"$'\t' "$records"; then
         printf 'Список пуст. Добавьте адреса или импортируйте файл.\n'
       else rish_fw_list_zone_menu "$id"; fi

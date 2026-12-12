@@ -144,7 +144,7 @@ ServerManagementMenu() {
 
       if [[ "$password_authentication" == "yes" || "$kbd_interactive_authentication" == "yes" ]]; then
         target_value="no"
-        question_text="Запретить способы авторизации с вводом пароля для SSH?"
+        question_text="Запретить способы авторизации с вводом ${YELLOW}пароля${WHITE} для SSH?"
         result_text="запрещена"
         result_color="$GREEN"
       else
@@ -154,7 +154,7 @@ ServerManagementMenu() {
         result_color="$YELLOW"
       fi
 
-      echo -e "${question_text/пароля/${YELLOW}пароля${WHITE}}"
+      echo -e "$question_text"
       if vertical_menu "current" 2 0 5 "Да" "Нет"; then
         echo -e -n "${CURSORUP}"
         if configure_ssh_password_authentication "$target_value"; then

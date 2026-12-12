@@ -455,6 +455,11 @@ function archive_site() (
   # Параметры для checkpoint
   local checkpoint=50000  # Проверять каждые 10 000 блоков
   local recordsize=1024   # Размер блока в байтах (для расчета в МБ)
+  local -x RISH_ARCHIVE_PROGRESS_LABEL='Обработано:'
+  local -a tar_options=(--transform="$transform" "${extra_args[@]}"
+    --record-size="$recordsize" --checkpoint="$checkpoint"
+    --checkpoint-action=exec='printf "\033[1A%s %s MB\033[K\r" "$RISH_ARCHIVE_PROGRESS_LABEL" "$((TAR_CHECKPOINT / 1000))" >&3'
+    -- .)
 
   echo -e "Создаем архив ${GREEN}${folder}${WHITE}..."
   echo -e "Размер папки: ${YELLOW}${folder_size_mb} MB${WHITE}"
@@ -486,14 +491,16 @@ function archive_site() (
   archive_tmp=""
   trap 'rm -f -- "$tar_err_file"; [[ -z "$archive_tmp" ]] || rm -f -- "$archive_tmp"' EXIT
   archive_tmp="$(mktemp -- "${archive_path}.rish-tmp.XXXXXXXX")" || return 2
+  archive_tar() {
+    # fd 3 ведёт прогресс в терминал, а fd 4 сохраняет stdout tar для потока age.
+    # В tee поступает только диагностика, и bash дожидается её записи.
+    "${tar_command[@]}" -czf "$1" "${tar_options[@]}" 3>&2 2>&1 1>&4 4>&- |
+      tee "$tar_err_file" >&2 4>&-
+    return "${PIPESTATUS[0]}"
+  }
 
   if [[ "$ARCHIVE_USE_CRYPTO" -eq 1 ]]; then
-    "${tar_command[@]}" -czf - --transform="$transform" "${extra_args[@]}" \
-      --record-size=$recordsize --checkpoint=$checkpoint \
-      --checkpoint-action=exec="echo -e \"${CURSORUP}Обработано: \$((TAR_CHECKPOINT / 1000)) MB${ERASEUNTILLENDOFLINE}\r\" >&2" \
-      -- . \
-      2> >(tee "$tar_err_file" >&2) \
-      | age "${ARCHIVE_CRYPTO_ARGS[@]}" > "$archive_tmp"
+    archive_tar - 4>&1 | age "${ARCHIVE_CRYPTO_ARGS[@]}" > "$archive_tmp"
     pipeline_status=("${PIPESTATUS[@]}")
     tar_rc="${pipeline_status[0]}"
     age_rc="${pipeline_status[1]}"
@@ -502,11 +509,7 @@ function archive_site() (
       tar_rc=2
     fi
   else
-    "${tar_command[@]}" -czf "$archive_tmp" --transform="$transform" "${extra_args[@]}" \
-      --record-size=$recordsize --checkpoint=$checkpoint \
-      --checkpoint-action=exec="echo -e \"${CURSORUP}Обработано: \$((TAR_CHECKPOINT / 1000)) MB${ERASEUNTILLENDOFLINE}\r\" >&2" \
-      -- . \
-      2> >(tee "$tar_err_file" >&2)
+    archive_tar "$archive_tmp" 4>&1
     tar_rc=$?
   fi
   if ((tar_rc < 2)); then
@@ -521,7 +524,7 @@ function archive_site() (
   if [[ -z "$tar_reason" && -s "$tar_err_file" ]]; then
     tar_reason="$(grep '^tar:' "$tar_err_file" | sed 's/\r$//' | awk 'NR==1{out=$0;next}{out=out "; " $0} END{print out}')"
     if [[ -z "$tar_reason" ]]; then
-      tar_reason="$(grep -v 'Обработано:' "$tar_err_file" | sed '/^[[:space:]]*$/d' | tail -n 1)"
+      tar_reason="$(sed '/^[[:space:]]*$/d' "$tar_err_file" | tail -n 1)"
     fi
   fi
   case "$tar_rc" in

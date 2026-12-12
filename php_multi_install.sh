@@ -313,18 +313,12 @@ php_finalize_fpm_setup() {
 }
 
 function php_multi_install() {
-  local options
-  local available_versions
-  declare -a versions_arr
+  local -a options option_versions option_actions
+  local -a repository_versions repository_labels repository_releases installed_versions
+  local -A installed_packages
   local max_verlen=0
-  local pkg
-  local ver
-  local item
-  local line
-  local phpver
-  local shortver
-  local ver_str
-  local installed_versions
+  local pkg ver item line phpver shortver ver_str status index
+  local max_installed_width first_stable_index
   local www_template
   local www_conf
   local repository_packages
@@ -332,41 +326,28 @@ function php_multi_install() {
   local optional_status
 
   while true; do
-    available_versions=()
-    versions_arr=()
+    repository_versions=()
+    repository_labels=()
+    repository_releases=()
     installed_versions=()
-    # 1. Получаем список версий и статус
+    installed_packages=()
     if ! repository_packages="$(dnf --repo=remi-safe repository-packages remi-safe list)"; then
       echo "Не удалось получить список доступных версий PHP. Установка остановлена."
       return 1
     fi
-    while read pkg ver; do
-        phpver=$(echo "$pkg" | grep -oE 'php[0-9]{2}')
-        shortver=$(echo "$ver" | cut -d'-' -f1)
-        if [[ "$shortver" == *~* ]]; then
-          status="[${shortver#*~}]"
-        else
-          status="[stable]"
-        fi
-        ver_str="$phpver ($shortver)"
-        versions_arr+=("$ver_str|$status")
-        (( ${#ver_str} > max_verlen )) && max_verlen=${#ver_str}
+    while read -r pkg ver; do
+      phpver="${pkg%%-*}"
+      shortver="${ver%%-*}"
+      ver_str="$phpver ($shortver)"
+      repository_versions+=("$phpver")
+      repository_labels+=("$ver_str")
+      repository_releases+=("$shortver")
+      (( ${#ver_str} > max_verlen )) && max_verlen=${#ver_str}
     done < <(
       printf '%s\n' "$repository_packages" | awk '/^php[0-9]{2}-php-fpm\./ {print $1, $2}' | sort -ru
     )
 
-    # 2. Собираем красивый массив для меню
-    available_versions=()
-    for item in "${versions_arr[@]}"; do
-        ver_str="${item%%|*}"
-        status="${item##*|}"
-        printf -v line "%-${max_verlen}s %s" "$ver_str" "$status"
-        available_versions+=("$line")
-    done
-
-    local available
-    local max_installed_width=0
-
+    max_installed_width=0
     installed_fpm_versions="$(php_get_installed_fpm_versions)" || return 1
     while IFS= read -r phpver; do
       [[ -n "$phpver" ]] || continue
@@ -374,6 +355,7 @@ function php_multi_install() {
         echo -e "Не удалось определить версию установленного ${RED}${phpver}${WHITE}."
         return 1
       fi
+      installed_packages["$phpver"]=1
       item="$phpver ($ver)"
       installed_versions+=("$item")
       (( ${#item} > max_installed_width )) && max_installed_width=${#item}
@@ -381,24 +363,34 @@ function php_multi_install() {
     max_installed_width=$((max_installed_width + 2))
 
     options=()
-    for available in "${available_versions[@]}"; do
-      phpver="${available%% *}"  # до первого пробела — всегда phpXX
-      skip=
-      for installed in "${installed_versions[@]}"; do
-        installed_phpver="${installed%% *}" # тоже только phpXX
-        if [[ "$phpver" == "$installed_phpver" ]]; then
-          skip=1
-          break
+    option_versions=()
+    option_actions=()
+    first_stable_index=-1
+    for index in "${!repository_versions[@]}"; do
+      phpver="${repository_versions[index]}"
+      [[ -z "${installed_packages[$phpver]:-}" ]] || continue
+      shortver="${repository_releases[index]}"
+      if [[ "$shortver" == *~* ]]; then
+        status="[${shortver#*~}]"
+      else
+        status="[stable]"
+        if ((first_stable_index < 0)); then
+          first_stable_index=${#options[@]}
         fi
-      done
-      [[ ! $skip ]] && options+=("$available")
+      fi
+      printf -v line "%-${max_verlen}s %s" "${repository_labels[index]}" "$status"
+      options+=("$line")
+      option_versions+=("$phpver")
+      option_actions+=(install)
     done
-    for item in "${installed_versions[@]}"; do
-      phpver="${item%% *}"
+    while IFS= read -r phpver; do
+      [[ -n "$phpver" ]] || continue
       if php_fpm_needs_setup "$phpver"; then
         options+=("$phpver (настроить и запустить PHP-FPM)")
+        option_versions+=("$phpver")
+        option_actions+=(setup)
       fi
-    done
+    done <<< "$installed_fpm_versions"
 
     if [ ${#options[@]} -eq 0 ]; then
       echo "Пакеты всех доступных версий PHP уже установлены."
@@ -413,7 +405,6 @@ function php_multi_install() {
     echo -e "Выберите нужную версию ${GREEN}PHP${WHITE} из доступных."
     local max_width=0
     local len
-    local item
     for item in "${options[@]}"; do
       len=${#item}
       (( len > max_width )) && max_width=$len
@@ -448,14 +439,8 @@ function php_multi_install() {
     # Добавляем опцию для завершения процесса
     options+=("Завершить выбор")
     local default_index=$((${#options[@]} - 1))
-    local option_index
-    if (( ${#installed_versions[@]} == 0 )); then
-      for option_index in "${!options[@]}"; do
-        if [[ "${options[$option_index]}" == *" [stable]" ]]; then
-          default_index=$option_index
-          break
-        fi
-      done
+    if (( ${#installed_versions[@]} == 0 && first_stable_index >= 0 )); then
+      default_index=$first_stable_index
     fi
     cursor_to $(($current_y)) 0
     echo "Доступно:"
@@ -465,11 +450,9 @@ function php_multi_install() {
     if (( ret == 255 )) || (( ret == ${#options[@]}-1 )); then
       return 0
     fi
-    local selected_line=${options[${ret}]}
-    local selected_version
-    selected_version=$(echo "$selected_line" | grep -oP '^php[0-9]{2}')
+    local selected_version="${option_versions[ret]}"
 
-    if [[ "$selected_line" == *" (настроить и запустить PHP-FPM)" ]]; then
+    if [[ "${option_actions[ret]}" == setup ]]; then
       echo -e "Настраиваем и запускаем ${GREEN}${selected_version}-php-fpm${WHITE} с существующими конфигурациями PHP и пулов."
       php_finalize_fpm_setup "$selected_version" || return 1
       echo -e "Настройка ${GREEN}${selected_version}${WHITE} завершена. PHP-FPM работает."

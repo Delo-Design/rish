@@ -743,15 +743,12 @@ print_backup_objects_border() {
 }
 
 print_backup_objects_cell() {
-    local cell="$1" width="$2" color="${3:-}" status="${4:-}"
+    local cell="$1" width="$2" color="${3:-}" status="${4:-}" short_status="${5:-}"
     local suffix="" cell_width
     if [[ -n "$status" ]]; then
         suffix=" ($status)"
-        if ((${#cell} + ${#suffix} > width)); then
-            case "$status" in
-                "не найдена") suffix=" (нет)" ;;
-                "проверка недоступна") suffix=" (сбой)" ;;
-            esac
+        if ((${#cell} + ${#suffix} > width)) && [[ -n "$short_status" ]]; then
+            suffix=" ($short_status)"
         fi
         if ((${#suffix} >= width)); then
             cell="$status"
@@ -767,10 +764,10 @@ print_backup_objects_cell() {
 
 show_enabled_backup_objects() (
     local object_user object_name object_type object_db _remote archive_flag excludes encryption object_color
-    local database_label database_color database_status database_state=unchecked database_names database
+    local database_label database_color database_status database_short_status database_state=unchecked database_names database
     local terminal_columns column_count row_size row_offset cell_index column table_width=1 excess pass minimum reduction
     local -a titles=("Объект" "Пользователь" "Тип" "База данных" "Шифр" "Исключения")
-    local -a widths=() row=() values=() colors=() database_statuses=() shrink_order=(5 3 0 1 4 2)
+    local -a widths=() row=() values=() colors=() database_statuses=() database_short_statuses=() shrink_order=(5 3 0 1 4 2)
     local -A databases=()
     [[ -f "$backupall2" && -r "$backupall2" ]] || return 0
 
@@ -802,6 +799,7 @@ show_enabled_backup_objects() (
         database_label="—"
         database_color=""
         database_status=""
+        database_short_status=""
         if [[ "$object_type" != cron && -n "$object_db" ]]; then
             database_label="$object_db"
             if [[ "$database_state" == unchecked ]]; then
@@ -817,11 +815,13 @@ show_enabled_backup_objects() (
             fi
             if [[ "$database_state" == unavailable ]]; then
                 database_status="проверка недоступна"
+                database_short_status="сбой"
                 database_color="$YELLOW"
             elif [[ -n "${databases[$object_db]+x}" ]]; then
                 database_color="$GREEN"
             else
                 database_status="не найдена"
+                database_short_status="нет"
                 database_color="$YELLOW"
             fi
         fi
@@ -835,6 +835,7 @@ show_enabled_backup_objects() (
         values+=("${row[@]}")
         colors+=("$object_color" "" "" "$database_color" "" "")
         database_statuses+=("$database_status")
+        database_short_statuses+=("$database_short_status")
         row[3]+="${database_status:+ ($database_status)}"
         for column in "${!row[@]}"; do
             if ((${#row[column]} > widths[column])); then
@@ -880,10 +881,13 @@ show_enabled_backup_objects() (
         for ((column = 0; column < column_count; column++)); do
             cell_index=$((row_offset + column))
             database_status=""
+            database_short_status=""
             if ((column == 3)); then
                 database_status="${database_statuses[row_offset / row_size]}"
+                database_short_status="${database_short_statuses[row_offset / row_size]}"
             fi
-            print_backup_objects_cell "${values[cell_index]}" "${widths[column]}" "${colors[cell_index]}" "$database_status"
+            print_backup_objects_cell "${values[cell_index]}" "${widths[column]}" "${colors[cell_index]}" \
+                "$database_status" "$database_short_status"
         done
         printf '\n'
     done
@@ -3836,12 +3840,12 @@ ensure_remote_index() {
     local remote_name="$1"
     local status_row="${2:-}"
     local status_col="${3:-1}"
-    local rel_path user_name rest_path date_dir file_name archive_base site_name site_cache_key site_prefix
-    local ts_part date_part time_part label pair_key archive_kind encrypted has_sql snapshot_key
+    local rel_path user_name rest_path date_dir file_name archive_base site_name cache_key
+    local ts_part date_part archive_kind encrypted has_sql snapshot_key
     local is_completion_part part_number archive_key part_key part_count
     local processed_files=0 progress_step=50
-    local -a sorted_sites labels_for_site
-    local -A seen_users seen_user_dates seen_sites seen_site_labels snapshot_meta
+    local -a sorted_sites
+    local -A seen_users seen_user_dates seen_sites
     local -A snapshot_user snapshot_date snapshot_site snapshot_ts snapshot_encrypted snapshot_has_tar snapshot_has_sql snapshot_complete
     local -A archive_part_counts seen_archive_parts
 
@@ -3947,33 +3951,18 @@ ensure_remote_index() {
         else
             continue
         fi
-        seen_sites["${snapshot_user[$snapshot_key]}|$site_name"]=1
-        date_part="${ts_part%%_*}"
-        time_part="${ts_part##*_}"
-        if [[ "$time_part" =~ ^([0-9]{2})-([0-9]{2})-([0-9]{2})-([0-9]{9})$ ]]; then
-            label="${date_part} ${BASH_REMATCH[1]}:${BASH_REMATCH[2]}:${BASH_REMATCH[3]}.${BASH_REMATCH[4]}"
-        else
-            label="${date_part} ${time_part//-/:}"
-        fi
-        if [[ "$archive_kind" == sql ]]; then
-            label="${label} [SQL]"
-        fi
-        if [[ "$encrypted" == "1" ]]; then
-            label="${label} [шифр]"
-        fi
-        archive_key="${snapshot_user[$snapshot_key]}|${snapshot_date[$snapshot_key]}|${site_name}_${ts_part}|${archive_kind}|${encrypted}"
+        user_name="${snapshot_user[$snapshot_key]}"
+        date_dir="${snapshot_date[$snapshot_key]}"
+        seen_sites["$user_name|$site_name"]=1
+        archive_key="$user_name|$date_dir|${site_name}_$ts_part|$archive_kind|$encrypted"
         part_count="${archive_part_counts[$archive_key]:-0}"
         if ((part_count == 0)); then
             # Как при восстановлении: старое имя используем, если нового нет.
-            archive_key="${snapshot_user[$snapshot_key]}|${snapshot_date[$snapshot_key]}|${site_name}|${archive_kind}|${encrypted}"
+            archive_key="$user_name|$date_dir|$site_name|$archive_kind|$encrypted"
             part_count="${archive_part_counts[$archive_key]:-0}"
         fi
-        label="${label} [ok] (${part_count})"
-        pair_key="${snapshot_user[$snapshot_key]}|${site_name}|${label}"
-        if [ -z "${seen_site_labels[$pair_key]:-}" ]; then
-            seen_site_labels["$pair_key"]=1
-            snapshot_meta["$pair_key"]="${snapshot_user[$snapshot_key]};${snapshot_date[$snapshot_key]};${site_name};${ts_part};${archive_kind};${encrypted};${has_sql}"
-        fi
+        cache_key="$remote_name|$user_name|$site_name|$date_dir|$ts_part|$encrypted"
+        CACHE_SNAPSHOT_META["$cache_key"]="$user_name;$date_dir;$site_name;$ts_part;$archive_kind;$encrypted;$has_sql;$part_count"
     done
 
     CACHE_SITES["$remote_name"]=""
@@ -3984,25 +3973,6 @@ ensure_remote_index() {
 
     mapfile -t sorted_sites < <(printf '%s\n' "${!seen_sites[@]}" | LC_ALL=C sort)
     CACHE_SITES["$remote_name"]="$(printf '%s\n' "${sorted_sites[@]}")"
-
-    for site_cache_key in "${sorted_sites[@]}"; do
-        user_name="${site_cache_key%%|*}"
-        site_name="${site_cache_key#*|}"
-        site_prefix="${user_name}|${site_name}|"
-        mapfile -t labels_for_site < <(
-            for pair_key in "${!seen_site_labels[@]}"; do
-                if [[ "$pair_key" == "${site_prefix}"* ]]; then
-                    printf '%s\n' "${pair_key#"${site_prefix}"}"
-                fi
-            done | sort -r
-        )
-        if [ "${#labels_for_site[@]}" -gt 0 ]; then
-            for label in "${labels_for_site[@]}"; do
-                pair_key="${user_name}|${site_name}|${label}"
-                CACHE_SNAPSHOT_META["$remote_name|$user_name|$site_name|$label"]="${snapshot_meta[$pair_key]}"
-            done
-        fi
-    done
 
     CACHE_READY["$remote_name"]=1
 }
@@ -4027,33 +3997,34 @@ collect_sites_for_remote() {
 collect_snapshots_for_site() {
     local remote_name="$1"
     local site_name="$2"
-    local _user_name="$3"
+    local user_name="$3"
     local archive_kind_filter="${4:-}"
-    local key prefix label metadata
+    local key metadata prefix="$remote_name|$user_name|$site_name|"
     local -a metadata_fields=()
-    local -A seen_labels
 
-    prefix="${remote_name}|${_user_name}|${site_name}|"
     for key in "${!CACHE_SNAPSHOT_META[@]}"; do
-        if [[ "$key" == "${prefix}"* ]]; then
-            label="${key#"${prefix}"}"
-            [ -n "$label" ] && seen_labels["$label"]=1
-        fi
-    done
-
-    if [ "${#seen_labels[@]}" -eq 0 ]; then
-        return 0
-    fi
-
-    while IFS= read -r label; do
-        [ -z "$label" ] && continue
-        metadata="${CACHE_SNAPSHOT_META["$remote_name|$_user_name|$site_name|$label"]}"
+        [[ "$key" == "$prefix"* ]] || continue
+        metadata="${CACHE_SNAPSHOT_META[$key]}"
         if [[ -n "$archive_kind_filter" ]]; then
             IFS=';' read -r -a metadata_fields <<< "$metadata"
             [[ "${metadata_fields[4]:-}" == "$archive_kind_filter" ]] || continue
         fi
-        printf '%s|%s\n' "$label" "$metadata"
-    done < <(printf '%s\n' "${!seen_labels[@]}" | sort -r)
+        printf '%s\n' "$metadata"
+    done | LC_ALL=C sort -t ';' -k4,4r -k5,5 -k6,6r -k2,2r
+}
+
+format_backup_snapshot_label() {
+    local result_var="$1" ts_part="$2" archive_kind="$3" encrypted="$4" part_count="$5"
+    local date_part="${ts_part%%_*}" time_part="${ts_part##*_}" label
+
+    if [[ "$time_part" =~ ^([0-9]{2})-([0-9]{2})-([0-9]{2})-([0-9]{9})$ ]]; then
+        label="$date_part ${BASH_REMATCH[1]}:${BASH_REMATCH[2]}:${BASH_REMATCH[3]}.${BASH_REMATCH[4]}"
+    else
+        label="$date_part ${time_part//-/:}"
+    fi
+    [[ "$archive_kind" != sql ]] || label+=" [SQL]"
+    [[ "$encrypted" != 1 ]] || label+=" [шифр]"
+    printf -v "$result_var" '%s [ok] (%s)' "$label" "$part_count"
 }
 
 download_site_snapshot_archive() {
@@ -4268,16 +4239,15 @@ restore_backup_menu() {
     local target_hint="${2:-}"
     local snapshot_kind_filter=""
     local menu_start_row status_header_row remote_choice remote_exit_index
-    local selected_remote selected_site selected_snapshot site_owner
+    local selected_remote selected_site site_owner
     local site_line site_index
     local site_name_from_line site_user_from_line
-    local snapshot_line snapshot_label snapshot_meta_line
+    local snapshot_label snapshot_part_count
     local right_x right_y snapshot_x snapshot_y
     local snapshot_meta snapshot_user snapshot_date snapshot_site snapshot_ts snapshot_kind snapshot_encrypted snapshot_has_sql status_row
     local remote_menu_y remote_menu_h snapshot_menu_y snapshot_menu_h
     local site_menu_y site_menu_x site_menu_h site_menu_w site_menu_drawn
-    local -a remotes remote_menu site_entries sites site_owners site_menu snapshot_entries snapshots snapshot_menu
-    local -A snapshot_map
+    local -a remotes remote_menu site_entries sites site_owners site_menu snapshot_entries snapshot_menu
 
     echo
     if [[ "$restore_mode" == "stream" ]]; then
@@ -4422,25 +4392,17 @@ restore_backup_menu() {
 
             mapfile -t snapshot_entries < <(collect_snapshots_for_site \
                 "$selected_remote" "$selected_site" "$site_owner" "$snapshot_kind_filter")
-            snapshots=()
-            snapshot_map=()
-            for snapshot_line in "${snapshot_entries[@]}"; do
-                [ -z "$snapshot_line" ] && continue
-                snapshot_label="${snapshot_line%%|*}"
-                snapshot_meta_line="${snapshot_line#*|}"
-                [ -z "$snapshot_label" ] && continue
-                snapshots+=("$snapshot_label")
-                snapshot_map["$snapshot_label"]="$snapshot_meta_line"
-            done
-
-            if [ "${#snapshots[@]}" -eq 0 ]; then
+            if [ "${#snapshot_entries[@]}" -eq 0 ]; then
                 echo -e "${YELLOW}Для сайта ${selected_site} не найдено доступных дат.${WHITE}"
                 continue
             fi
 
             snapshot_menu=()
-            for selected_snapshot in "${snapshots[@]}"; do
-                snapshot_menu+=("$selected_snapshot")
+            for snapshot_meta in "${snapshot_entries[@]}"; do
+                IFS=';' read -r snapshot_user snapshot_date snapshot_site snapshot_ts snapshot_kind \
+                    snapshot_encrypted snapshot_has_sql snapshot_part_count <<< "$snapshot_meta"
+                format_backup_snapshot_label snapshot_label "$snapshot_ts" "$snapshot_kind" "$snapshot_encrypted" "$snapshot_part_count"
+                snapshot_menu+=("$snapshot_label")
             done
             snapshot_menu+=("Назад")
 
@@ -4461,13 +4423,12 @@ restore_backup_menu() {
             status_row=$((snapshot_menu_y + snapshot_menu_h + 1))
             clear_last_vertical_menu
 
-            if [ "$remote_choice" -eq 255 ] || [ "$remote_choice" -eq "${#snapshots[@]}" ]; then
+            if [ "$remote_choice" -eq 255 ] || [ "$remote_choice" -ge "${#snapshot_entries[@]}" ]; then
                 continue
             fi
 
-            selected_snapshot="${snapshots[$remote_choice]}"
-            snapshot_meta="${snapshot_map[$selected_snapshot]}"
-            IFS=';' read -r snapshot_user snapshot_date snapshot_site snapshot_ts snapshot_kind snapshot_encrypted snapshot_has_sql <<< "$snapshot_meta"
+            snapshot_meta="${snapshot_entries[$remote_choice]}"
+            IFS=';' read -r snapshot_user snapshot_date snapshot_site snapshot_ts snapshot_kind snapshot_encrypted snapshot_has_sql _ <<< "$snapshot_meta"
             if [ -z "$snapshot_user" ] || [ -z "$snapshot_date" ] || [ -z "$snapshot_site" ] || [ -z "$snapshot_ts" ]; then
                 cursor_to "$status_row" 1
                 echo -e "${LRED}Не удалось разобрать выбранную копию.${WHITE}"
@@ -4496,7 +4457,7 @@ restore_backup_menu() {
 choose_backup_menu_item() {
     local result_var="$1"
     shift
-    local offset=0 page_size=250 page_count choice has_done=0
+    local offset=0 page_size=250 page_count choice has_done=0 previous_index next_index
     local -a page menu_options=(nomouse)
 
     if [[ "${1:-}" == --done ]]; then
@@ -4512,8 +4473,16 @@ choose_backup_menu_item() {
         if ((has_done)); then
             page=("Готово" "${page[@]}")
         fi
-        ((offset == 0)) || page+=("Предыдущая страница")
-        ((offset + page_count >= $#)) || page+=("Следующая страница")
+        previous_index=-1
+        next_index=-1
+        if ((offset > 0)); then
+            previous_index=${#page[@]}
+            page+=("Предыдущая страница")
+        fi
+        if ((offset + page_count < $#)); then
+            next_index=${#page[@]}
+            page+=("Следующая страница")
+        fi
         ((has_done)) || page+=("Отмена")
         vertical_menu "current" 2 12 5 "${menu_options[@]}" "${page[@]}"
         choice=$?
@@ -4524,11 +4493,13 @@ choose_backup_menu_item() {
             printf -v "$result_var" '%d' "$((offset + choice - has_done))"
             return 0
         fi
-        case "${page[choice]:-}" in
-            "Предыдущая страница") offset=$((offset - page_size)) ;;
-            "Следующая страница") offset=$((offset + page_size)) ;;
-            *) return 1 ;;
-        esac
+        if ((choice == previous_index)); then
+            offset=$((offset - page_size))
+        elif ((choice == next_index)); then
+            offset=$((offset + page_size))
+        else
+            return 1
+        fi
     done
 }
 

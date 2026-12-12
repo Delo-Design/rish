@@ -22,13 +22,31 @@ fi
 
 RISH_CPU_ARCH=""
 RISH_CPU_MODEL=""
-RISH_CPU_ISA_LEVEL="не определён"
+RISH_CPU_ISA_LEVEL=""
 RISH_CPU_REQUIRES_V3=0
+
+rish_read_os_release() {
+  local release_file="$1" key value
+  RISH_OS_ID=""
+  RISH_OS_ID_LIKE=""
+  OS_VERSION=""
+
+  [[ -r "$release_file" ]] || return 1
+  while IFS='=' read -r key value || [[ -n "$key" ]]; do
+    value="${value//[\"\']/}"
+    case "$key" in
+      ID) RISH_OS_ID="$value" ;;
+      ID_LIKE) RISH_OS_ID_LIKE="$value" ;;
+      VERSION_ID) OS_VERSION="${value%%.*}" ;;
+    esac
+  done < "$release_file" || return 1
+  [[ -n "$RISH_OS_ID" && "$OS_VERSION" =~ ^[0-9]+$ ]]
+}
 
 rish_print_cpu_info() {
   local level_color="$GREEN"
 
-  if [[ "$RISH_CPU_ISA_LEVEL" == "не определён" ]]; then
+  if [[ -z "$RISH_CPU_ISA_LEVEL" ]]; then
     level_color="$YELLOW"
   elif ((RISH_CPU_REQUIRES_V3)) && [[ "$RISH_CPU_ISA_LEVEL" != "x86-64-v3" && "$RISH_CPU_ISA_LEVEL" != "x86-64-v4" ]]; then
     level_color="$RED"
@@ -37,7 +55,7 @@ rish_print_cpu_info() {
   printf 'Процессор: %b%s%b\n' "$GREEN" "$RISH_CPU_MODEL" "$WHITE"
   printf 'Архитектура CPU: %b%s%b\n' "$GREEN" "$RISH_CPU_ARCH" "$WHITE"
   if [[ "$RISH_CPU_ARCH" == "x86_64" ]]; then
-    printf 'Доступный уровень инструкций CPU: %b%s%b\n' "$level_color" "$RISH_CPU_ISA_LEVEL" "$WHITE"
+    printf 'Доступный уровень инструкций CPU: %b%s%b\n' "$level_color" "${RISH_CPU_ISA_LEVEL:-не определён}" "$WHITE"
     if ((RISH_CPU_REQUIRES_V3)); then
       printf 'Требование RISH на EL10: не ниже %bx86-64-v3%b.\n' "$GREEN" "$WHITE"
     fi
@@ -45,10 +63,10 @@ rish_print_cpu_info() {
 }
 
 rish_check_cpu_compatibility() {
-  local os_major os_family loader loader_help level
+  local loader loader_help level
 
   RISH_CPU_REQUIRES_V3=0
-  RISH_CPU_ISA_LEVEL="не определён"
+  RISH_CPU_ISA_LEVEL=""
   if ! RISH_CPU_ARCH="$(uname -m)" || [[ -z "$RISH_CPU_ARCH" ]]; then
     echo "Не удалось определить архитектуру CPU. Установка RISH остановлена."
     return 1
@@ -57,16 +75,12 @@ rish_check_cpu_compatibility() {
   RISH_CPU_MODEL="${RISH_CPU_MODEL:-не определена}"
 
   if [[ "$RISH_CPU_ARCH" == "x86_64" ]]; then
-    if [[ -r /etc/os-release ]]; then
-      os_major="$(awk -F= '$1 == "VERSION_ID" { gsub(/["\047]/, "", $2); split($2, version, "."); print version[1]; exit }' /etc/os-release)"
-      os_family="$(awk -F= '$1 == "ID" || $1 == "ID_LIKE" { gsub(/["\047]/, "", $2); printf "%s ", $2 }' /etc/os-release)"
-      if [[ "$os_major" == "10" ]]; then
-        case " $os_family " in
-          *" rhel "*|*" almalinux "*|*" rocky "*|*" centos "*|*" ol "*)
-            RISH_CPU_REQUIRES_V3=1
-            ;;
-        esac
-      fi
+    if [[ "$OS_VERSION" == "10" ]]; then
+      case " $RISH_OS_ID $RISH_OS_ID_LIKE " in
+        *" rhel "*|*" almalinux "*|*" rocky "*|*" centos "*|*" ol "*)
+          RISH_CPU_REQUIRES_V3=1
+          ;;
+      esac
     fi
 
     for loader in /lib64/ld-linux-x86-64.so.2 /usr/lib64/ld-linux-x86-64.so.2; do
@@ -88,7 +102,7 @@ rish_check_cpu_compatibility() {
   rish_print_cpu_info
   if ((RISH_CPU_REQUIRES_V3)) && [[ "$RISH_CPU_ISA_LEVEL" != "x86-64-v3" && "$RISH_CPU_ISA_LEVEL" != "x86-64-v4" ]]; then
     echo
-    if [[ "$RISH_CPU_ISA_LEVEL" == "не определён" ]]; then
+    if [[ -z "$RISH_CPU_ISA_LEVEL" ]]; then
       echo "Не удалось проверить поддержку x86-64-v3 через загрузчик glibc."
     else
       printf 'Внимание: доступный CPU не поддерживает %bx86-64-v3%b.\n' "$RED" "$WHITE"
@@ -102,6 +116,11 @@ rish_check_cpu_compatibility() {
   fi
   return 0
 }
+
+if ! rish_read_os_release /etc/os-release && ! rish_read_os_release /usr/lib/os-release; then
+  echo "Не удалось определить ID и основной номер версии Linux из os-release. Установка RISH остановлена."
+  exit 1
+fi
 
 # Проверка CPU должна выполняться до создания конфигов и записи состояния шагов.
 if ! rish_check_cpu_compatibility; then
@@ -125,8 +144,6 @@ add_var_if_not_exists() {
         echo -e "$var_value" >> "$config_file"
     fi
 }
-
-OS_VERSION=$( hostnamectl | grep -Eo 'Operating.*' |  sed 's@^[^0-9]*\([0-9]\+\).*@\1@' )
 
 SYSTEM_UPDATE_MARKER="/run/rish/system-update-performed"
 EARLY_REBOOT_REASONS=()
@@ -221,12 +238,6 @@ else
 fi
 
 rish_print_cpu_info
-
-if echo ${CURRENT_OS} | grep -Eq "Fedora"
-then
-  FedoraVersion=$( cat /etc/fedora-release | sed 's@^[^0-9]*\([0-9]\+\).*@\1@' )
-fi
-
 
 InstallOptional() {
     local package="$1"
@@ -670,7 +681,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     Install mc
     Install cronie
     Install idn2
-    if ! echo ${CURRENT_OS} | grep -qE "Fedora"; then
+    if [[ "$RISH_OS_ID" != "fedora" ]]; then
       Install epel-release
     fi
     Install wget
@@ -893,12 +904,11 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   if ! check_step "$STEP"; then
     echo -e "Ставим репозиторий ${GREEN}Remi Collet${WHITE} для установки ${GREEN}PHP${WHITE}"
     Down
-    if echo ${CURRENT_OS} | grep -qE "Fedora"; then
-      FedoraVersion=$(cat /etc/fedora-release | sed 's@^[^0-9]*\([0-9]\+\).*@\1@')
-      dnf install -y https://rpms.remirepo.net/fedora/remi-release-${FedoraVersion}.rpm
+    if [[ "$RISH_OS_ID" == "fedora" ]]; then
+      dnf install -y "https://rpms.remirepo.net/fedora/remi-release-${OS_VERSION}.rpm"
       dnf config-manager --set-enabled remi
     else
-      if ! dnf install -y https://rpms.remirepo.net/enterprise/remi-release-${OS_VERSION}.rpm
+      if ! dnf install -y "https://rpms.remirepo.net/enterprise/remi-release-${OS_VERSION}.rpm"
       then
         echo -e "${RED}Ошибка${WHITE} при попытке установить репозитарий ${GREEN}Remi Collet${WHITE} для установки ${GREEN}PHP${WHITE}"
         exit 1

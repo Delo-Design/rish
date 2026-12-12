@@ -5,17 +5,33 @@
 
 rish_refresh_mc_menu_server_ip() {
   # U+2007 (figure space) occupies the shortcut column without a visible mark.
-  local menu_file="$1" server_ip label_prefix="   IP сервера  "
+  local menu_file="$1" server_ip menu_row line_number current_value replacement
 
   server_ip=$(ip route get 1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }') || server_ip=""
   [[ "$server_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || server_ip="не определён"
   printf '%s\n' "$server_ip"
 
-  if grep -Fxq -- "$label_prefix$server_ip" "$menu_file"; then
-    return 0
-  fi
-  grep -q -- "^$label_prefix" "$menu_file" || return 1
-  sed -i -- "s/^$label_prefix.*/$label_prefix$server_ip/" "$menu_file"
+  # The entry title precedes its command and ends with two spaces and the value.
+  menu_row=$(awk -v shortcut="   " '
+    /^[[:blank:]]+bash -c .* && rish_show_mc_menu_server_ip "\$1"\047 -- %m[[:blank:]]*$/ {
+      commands++
+      if (index(previous, shortcut) == 1) {
+        value = substr(previous, length(shortcut) + 1)
+        if (sub(/^.+  /, "", value) && value != "") line_number = NR - 1
+      }
+    }
+    { previous = $0 }
+    END {
+      if (commands != 1 || !line_number) exit 1
+      printf "%d\t%s\n", line_number, value
+    }
+  ' < "$menu_file") || return 1
+  IFS=$'\t' read -r line_number current_value <<< "$menu_row"
+  [[ "$current_value" != "$server_ip" ]] || return 0
+  replacement=${server_ip//\\/\\\\}
+  replacement=${replacement//&/\\&}
+  replacement=${replacement//|/\\|}
+  sed -i -- "${line_number}s|^\(.*  \).*|\1$replacement|" "$menu_file"
 }
 
 rish_show_mc_menu_server_ip() {
