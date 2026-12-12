@@ -143,7 +143,7 @@ cloud_verify_origin() {
 
 cloud_snapshot_candidates() {
     local listing="$1" day="$2"
-    local time_pattern='[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])_([01][0-9]|2[0-3])-[0-5][0-9](-[0-5][0-9]-[0-9]{9})?'
+    local time_pattern='[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])_([01][0-9]|2[0-3])-[0-5][0-9](-[0-5][0-9](-[0-9]{9})?)?'
     local age_pattern='(\.age)?'
     local name remainder timestamp
     while IFS=';' read -r _ name; do
@@ -152,7 +152,7 @@ cloud_snapshot_candidates() {
             if [[ "$remainder" =~ ^($time_pattern)\.tar\.gz$age_pattern-part-[0-9]+\.end$ ]]; then
                 timestamp="${BASH_REMATCH[1]}"
                 printf '%s;%s;%s;%s_%s.sql.gz%s\n' "$timestamp" "$day" "${name%-part-*}" \
-                    "$SITE_NAME" "$timestamp" "${BASH_REMATCH[6]}"
+                    "$SITE_NAME" "$timestamp" "${BASH_REMATCH[7]}"
             fi
         elif [[ "$name" == "$SITE_NAME".tar.gz* ]]; then
             remainder="${name#"$SITE_NAME"}"
@@ -365,8 +365,12 @@ cloud_import() (
             return 0
         fi
     fi
-    archive_id="$(date +%Y-%m-%d_%H-%M-%S-%N)" && valid_archive_id "$archive_id" || return 1
+    archive_id="$(date +%Y-%m-%d_%H-%M-%S)" && valid_archive_id "$archive_id" || return 1
     archive="${SITE_NAME}_$archive_id.tar.gz"
+    if [[ -e "$DOWNLOADS/$archive" || -L "$DOWNLOADS/$archive" ]]; then
+        printf '%s\n' "Имя локального архива ${archive} уже занято." >&2
+        return 1
+    fi
     cloud_read_archive "$base/$day" "$scratch" "$tar_name" "$sql_name" || return 1
     printf '%s\n' "$archive" > "$scratch/import" &&
         mv -fT -- "$scratch/import" "$WORK_DIR/cloud-import.$id" &&

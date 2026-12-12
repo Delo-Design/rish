@@ -407,7 +407,7 @@ read_site_database() {
 }
 
 valid_archive_id() {
-    [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{9}$ ]]
+    [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}(-[0-9]{9})?$ ]]
 }
 
 free_export_blocks() {
@@ -430,7 +430,7 @@ make_export() (
     temporary="$(mktemp -d -- "$DOWNLOADS/.export.XXXXXXXX")" || return 1
     trap 'rm -rf -- "$temporary"' EXIT
     trap 'exit 1' HUP INT TERM
-    archive_id="$(date +%Y-%m-%d_%H-%M-%S-%N)" && valid_archive_id "$archive_id" || return 1
+    archive_id="$(date +%Y-%m-%d_%H-%M-%S)" && valid_archive_id "$archive_id" || return 1
     archive="${SITE_NAME}_$archive_id.tar.gz"
 
     blocks="$(free_export_blocks)" || return 1

@@ -3,7 +3,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKUP_MENU_ARGS=("$@")
 BACKUP_JOOMLA_MODE=0
 BACKUP_NEW_SITE_MODE=0
-BACKUP_SNAPSHOT_TIME_PATTERN='[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}(-[0-9]{2}-[0-9]{9})?'
+BACKUP_SNAPSHOT_TIME_PATTERN='[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}(-[0-9]{2}(-[0-9]{9})?)?'
 if [[ "${1:-}" == --joomla-site ]]; then
     if ((EUID != 0)); then
         printf 'Серверный обработчик бэкапов из админки сайта запускается от root.\n' >&2
@@ -1054,7 +1054,7 @@ backupall() (
     fi
 
     # Время относится к запуску архивации, а не к моменту открытия меню.
-    if ! site_date_ts="$(/bin/date '+%Y-%m-%d_%H-%M-%S-%N')" ||
+    if ! site_date_ts="$(/bin/date '+%Y-%m-%d_%H-%M-%S')" ||
        [[ ! "$site_date_ts" =~ ^${BACKUP_SNAPSHOT_TIME_PATTERN}$ ]]; then
         echo "Не удалось определить дату и время для имени архива."
         return 1
@@ -1372,7 +1372,7 @@ backupall() (
             return 1
         fi
         snapshot_remote="${REMOTE}:${server}/${USER}/${DATE_DIR}"
-        if [[ "$backup_scope" == joomla ]]; then
+        if [[ "$backup_scope" == joomla ]] || ((publish_site_origin)); then
             existing_parts="$(rclone lsf --files-only --max-depth 1 --include "${name}.*" \
                 --contimeout 30s --timeout 2m --retries 3 --low-level-retries 3 \
                 "$snapshot_remote/" </dev/null 2>/dev/null)" || listing_status=$?
@@ -4017,11 +4017,8 @@ format_backup_snapshot_label() {
     local result_var="$1" ts_part="$2" archive_kind="$3" encrypted="$4" part_count="$5"
     local date_part="${ts_part%%_*}" time_part="${ts_part##*_}" label
 
-    if [[ "$time_part" =~ ^([0-9]{2})-([0-9]{2})-([0-9]{2})-([0-9]{9})$ ]]; then
-        label="$date_part ${BASH_REMATCH[1]}:${BASH_REMATCH[2]}:${BASH_REMATCH[3]}.${BASH_REMATCH[4]}"
-    else
-        label="$date_part ${time_part//-/:}"
-    fi
+    time_part="${time_part:0:8}"
+    label="$date_part ${time_part//-/:}"
     [[ "$archive_kind" != sql ]] || label+=" [SQL]"
     [[ "$encrypted" != 1 ]] || label+=" [шифр]"
     printf -v "$result_var" '%s [ok] (%s)' "$label" "$part_count"
