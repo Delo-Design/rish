@@ -1245,7 +1245,14 @@ restore_site_check_config() {
 
 restore_site_offer_document_root() (
   local SM_DIRECTORY="$1" SM_FILE_NAME="$2" public_path="$3" new_root
+  local RISH_HOME="$SCRIPT_DIR" RISH_LANG=ru
 
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    source "$RISH_HOME/rish_config.sh" || return 1
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" || return 1
+  rish_load_messages common || return 1
+  rish_load_messages site_manager || return 1
   source "${SCRIPT_DIR}/scripts/site_manager.sh" || return 1
   if ! site_manager_resolve_context || ((!SM_DELETE_AVAILABLE)) ||
     [[ "$SM_SITE_PATH" != "$SM_DIRECTORY/$SM_FILE_NAME" ]]; then

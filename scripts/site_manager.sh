@@ -212,14 +212,24 @@ site_manager_resolve_context() {
 }
 
 site_manager_render_document_root() {
-  python3 - "$1" "$2" "$3" "${4:-}" "${5:-render}" <<'PY'
+  python3 - "$1" "$2" "$3" "${4:-}" "${5:-render}" \
+    directive "${MSG[site.root.parse.directive]}" \
+    variable "${MSG[site.root.parse.variable]}" \
+    alias "${MSG[site.root.parse.alias]}" \
+    include "${MSG[site.root.parse.include]}" \
+    ambiguous "${MSG[site.root.parse.ambiguous]}" \
+    path "${MSG[site.root.parse.path]}" \
+    outside "${MSG[site.root.parse.outside]}" \
+    mismatch "${MSG[site.root.parse.mismatch]}" \
+    missing "${MSG[site.root.parse.missing]}" <<'PY'
 from fnmatch import fnmatchcase
 import os
 import re
 import shlex
 import sys
 
-filename, site, new_root, site_path, mode = sys.argv[1:]
+filename, site, new_root, site_path, mode, *messages = sys.argv[1:]
+msg = {key: os.fsencode(text).decode("utf-8") for key, text in zip(messages[::2], messages[1::2])}
 with open(filename, encoding="utf-8", errors="surrogateescape", newline="") as source:
     config = source.read()
 
@@ -233,8 +243,10 @@ site_names = {site, f"www.{site}"}
 site_real = os.path.realpath(site_path) if site_path else None
 matched = False
 
-def fail(message):
-    sys.exit(f"{message} ({os.path.basename(filename)})")
+def fail(key, *args):
+    message = msg[key] % args
+    sys.stderr.buffer.write(f"{message} ({os.path.basename(filename)})\n".encode("utf-8", "surrogateescape"))
+    raise SystemExit(1)
 
 def hostname(value):
     return value.rsplit("://", 1)[-1].split(":", 1)[0].rstrip(".").lower()
@@ -243,7 +255,7 @@ def directive_values(line):
     try:
         return shlex.split(line, comments=True)
     except ValueError:
-        fail("Не удалось прочитать директиву VirtualHost")
+        fail("directive")
 
 def matches_site(block):
     names = set()
@@ -251,7 +263,7 @@ def matches_site(block):
     for directive, line in server_host.findall(block):
         values = directive_values(line)
         if any("${" in value for value in values):
-            fail("Не удалось проверить имя VirtualHost с переменной")
+            fail("variable")
         hosts = {hostname(value) for value in values}
         if directive.lower() == "servername":
             names.update(hosts)
@@ -260,7 +272,7 @@ def matches_site(block):
     if site_names & (names | aliases):
         return True
     if any(fnmatchcase(name, alias) for name in site_names for alias in aliases):
-        fail(f"VirtualHost может обслуживать {site} через шаблон ServerAlias")
+        fail("alias", site)
     return False
 
 def literal_path(token):
@@ -285,21 +297,21 @@ def replace_vhost(match):
     # Certbot inserts this include for TLS settings into its HTTPS vhost.
     for argument in include.findall(directives):
         if directive_values(argument) != ["/etc/letsencrypt/options-ssl-apache.conf"]:
-            fail(f"VirtualHost сайта {site} содержит внешний файл конфигурации")
+            fail("include", site)
     declared = len(re.findall(r"^[ \t]*DocumentRoot\b", block, re.I | re.M))
     roots = list(document_root.finditer(block))
     if len(roots) != 1 or declared != 1:
-        fail(f"Не удалось однозначно определить DocumentRoot для {site}")
+        fail("ambiguous", site)
     old_root = literal_path(roots[0][2])
     if not old_root.startswith("/") or "${" in old_root or "\\" in old_root:
-        fail(f"Не удалось проверить путь DocumentRoot для {site}")
+        fail("path", site)
     old_real = os.path.realpath(old_root)
     if site_real and os.path.commonpath((site_real, old_real)) != site_real:
-        fail(f"DocumentRoot для {site} находится за пределами папки сайта: {old_root}")
+        fail("outside", site, old_root)
     matched = True
     if mode == "check":
         if old_real != os.path.realpath(new_root):
-            fail(f"DocumentRoot для {site} указывает на {old_root}")
+            fail("mismatch", site, old_root)
         return block
 
     def replace_directory(section):
@@ -311,7 +323,7 @@ def replace_vhost(match):
 
 result = vhost.sub(replace_vhost, config)
 if not matched and os.path.basename(filename) == site + ".conf":
-    fail(f"В конфигурации не найден DocumentRoot для {site}")
+    fail("missing", site)
 if mode == "render":
     sys.stdout.buffer.write(result.encode("utf-8", "surrogateescape"))
 PY
@@ -321,8 +333,17 @@ site_manager_apply_document_root() {
   local status=0
   site_manager_commit_document_root "$@" || status=$?
   ((status == 2)) && return 2
-  vertical_menu current 2 0 5 "Нажмите Enter"
+  vertical_menu current 2 0 5 "${MSG[common.press_enter]}"
   return "$status"
+}
+
+site_manager_print_root_change() {
+  local LC_ALL=en_US.UTF-8
+  local before="${MSG[site.root.before]}" after="${MSG[site.root.after]}" width
+  width=${#before}
+  if ((${#after} > width)); then width=${#after}; fi
+  printf '%s%*s  %s\n' "$before" "$((width - ${#before}))" '' "$1"
+  printf '%s%*s  %s\n\n' "$after" "$((width - ${#after}))" '' "$2"
 }
 
 site_manager_commit_document_root() (
@@ -330,27 +351,30 @@ site_manager_commit_document_root() (
   local mode="${3:-select}" confirm work name file lock_fd reload_attempted=0 restoring=0
   local after_change="${4:-}" finish_change="${5:-}" after_change_started=0
   local target_real site_user site_uid path index directory_id displayed_root folder columns
-  local config_root="$new_root" site_real
+  local config_root="$new_root" site_real green white
+  # The archive and CMS callers supply escaped ANSI sequences.
+  printf -v green '%b' "$GREEN"
+  printf -v white '%b' "$WHITE"
   local -a missing=() created=() created_ids=()
   local input_count=0 current_count=0
   local -a configs=() touched=()
 
   if ! site_manager_document_root_path_ok "$site_path" "$new_root" ||
     ! site_manager_check_document_root "$site_path" "$new_root"; then
-    echo "Выберите допустимую папку внутри сайта." >&2
+    printf '%s\n' "${MSG[site.root.invalid_path]}" >&2
     return 1
   fi
   target_real="$(realpath -m -- "$new_root")" || return 1
   case "$mode" in
     create)
       if [[ -e "$new_root" || -L "$new_root" ]]; then
-        echo "Это имя уже занято. Выберите папку из списка или введите другое имя." >&2
+        printf '%s\n' "${MSG[site.root.exists]}" >&2
         return 1
       fi
       ;;
     select)
       if [[ ! -d "$new_root" ]]; then
-        echo "Выбранная папка больше не существует." >&2
+        printf '%s\n' "${MSG[site.root.gone]}" >&2
         return 1
       fi
       ;;
@@ -375,13 +399,13 @@ site_manager_commit_document_root() (
       trap '' INT TERM HUP
       # Finish or isolate the site's files before the original vhosts can serve them.
       if [[ -n "$finish_change" ]] && ! "$finish_change" "$status"; then
-        printf 'Прежний DocumentRoot не восстановлен. Копии конфигураций Apache сохранены в %s.\n' "$work" >&2
+        printf -- "${MSG[site.root.restore_failed]}\n" "$work" >&2
         return
       fi
       if ((status != 0)); then
         for item in "${touched[@]}"; do
           if [[ -L "$conf_dir/$item" ]] || ! cmp -s -- "$work/applied/$item" "$conf_dir/$item"; then
-            printf 'Конфигурация %s изменилась во время установки. Копии сохранены в %s.\n' "$item" "$work" >&2
+            printf -- "${MSG[site.root.install_conflict]}\n" "$item" "$work" >&2
             return
           fi
         done
@@ -402,16 +426,16 @@ site_manager_commit_document_root() (
             [[ "$(stat -Lc '%d:%i' -- "$item" 2>/dev/null)" == "${created_ids[index]}" ]] &&
             site_manager_check_document_root "$site_path" "$item"; then
             runuser -u "$site_user" -- rmdir -- "$item" ||
-              printf 'Созданная папка сохранена: %s\n' "$item" >&2
+              printf -- "${MSG[site.root.kept]}\n" "$item" >&2
           fi
         done
       fi
     fi
     if ((failed)); then
-      printf 'Не удалось завершить откат. Проверьте конфигурации Apache и копии в %s.\n' "$work" >&2
+      printf -- "${MSG[site.root.rollback_failed]}\n" "$work" >&2
     else
       if ((status != 0 && ${#touched[@]})); then
-        echo "Изменение отменено. Прежние конфигурации Apache восстановлены." >&2
+        printf '%s\n' "${MSG[site.root.rolled_back]}" >&2
       fi
       rm -rf -- "$work"
     fi
@@ -421,101 +445,100 @@ site_manager_commit_document_root() (
 
   mkdir -- "$work/original" "$work/new" "$work/applied" "$work/restore" || return 1
   if [[ -L "$conf_dir/$site.conf" || ! -f "$conf_dir/$site.conf" ]]; then
-    printf 'Нужен обычный файл конфигурации: %s\n' "$conf_dir/$site.conf" >&2
+    printf -- "${MSG[site.root.regular_file]}\n" "$conf_dir/$site.conf" >&2
     return 1
   fi
   for file in "$conf_dir"/*.conf; do
     name="${file##*/}"
     if [[ ! -f "$file" ]]; then
-      printf 'Нужен обычный файл конфигурации: %s\n' "$file" >&2
+      printf -- "${MSG[site.root.regular_file]}\n" "$file" >&2
       return 1
     fi
     ((input_count += 1))
     cp -aL -- "$file" "$work/original/$name" &&
       cp -a -- "$work/original/$name" "$work/new/$name" || return 1
     if ! site_manager_render_document_root "$work/original/$name" "$site" "$config_root" "$site_path" >"$work/new/$name"; then
-      printf 'Не удалось подготовить %s.\n' "$file" >&2
+      printf -- "${MSG[site.root.prepare_failed]}\n" "$file" >&2
       return 1
     fi
     if ! cmp -s -- "$work/original/$name" "$work/new/$name"; then
       if [[ -L "$file" ]]; then
-        printf 'DocumentRoot нужно изменить в файле, на который ссылается %s.\n' "$file" >&2
+        printf -- "${MSG[site.root.link]}\n" "$file" >&2
         return 1
       fi
       configs+=("$name")
     fi
   done
   if ((${#configs[@]} == 0)) && [[ "$mode" == select ]]; then
-    printf 'Сайт %b%s%b уже использует папку %b%s%b.\n' "$GREEN" "$site" "$WHITE" "$GREEN" "$new_root" "$WHITE"
+    printf -- "${MSG[site.root.unchanged]}\n" "${green}${site}${white}" "${green}${new_root}${white}"
     return 0
   fi
   if [[ "$new_root" == "$site_path" ]]; then
-    folder="корень сайта"
+    folder="${MSG[common.site_root]}"
   else
-    folder="папку «${new_root#"$site_path/"}»"
+    printf -v folder -- "${MSG[site.root.folder]}" "${new_root#"$site_path/"}"
   fi
   if ((restoring)); then
-    printf 'Восстановить публичную папку сайта %b%s%b?\n\n' "$GREEN" "$site" "$WHITE"
-    printf 'Будет создана пустая папка  %b%s%b\n' "$GREEN" "$new_root" "$WHITE"
+    printf -- "${MSG[site.root.restore_question]}\n\n" "${green}${site}${white}"
+    printf -- "${MSG[site.root.restore_path]}\n" "${green}${new_root}${white}"
     if ((${#configs[@]})); then
-      echo "Этот путь также будет назначен остальным конфигурациям сайта."
+      printf '%s\n' "${MSG[site.root.restore_others]}"
     fi
-    confirm="Восстановить папку"
+    confirm="${MSG[site.root.restore_button]}"
   else
     if [[ "$mode" == create ]]; then
-      printf 'Создать и назначить %s для сайта %b%s%b?\n\n' "$folder" "$GREEN" "$site" "$WHITE"
-      confirm="Создать и назначить"
+      printf -- "${MSG[site.root.create_question]}\n\n" "$folder" "${green}${site}${white}"
+      confirm="${MSG[site.root.create_button]}"
     else
       if [[ "$new_root" == "$site_path" ]]; then
-        printf 'Использовать корень сайта %b%s%b как публичную папку?\n\n' "$GREEN" "$site" "$WHITE"
+        printf -- "${MSG[site.root.use_root_question]}\n\n" "${green}${site}${white}"
       else
-        printf 'Использовать %s для сайта %b%s%b?\n\n' "$folder" "$GREEN" "$site" "$WHITE"
+        printf -- "${MSG[site.root.use_question]}\n\n" "$folder" "${green}${site}${white}"
       fi
-      confirm="Использовать $folder"
+      printf -v confirm -- "${MSG[site.root.use_button]}" "$folder"
       read -r _ columns < <(stty size 2>/dev/null)
       [[ "$columns" =~ ^[1-9][0-9]*$ ]] || columns=80
       if ((${#confirm} > columns - 10)); then
-        confirm="Использовать эту папку"
+        confirm="${MSG[site.root.use_short]}"
       fi
     fi
     if [[ "$config_root" == "$old_root" ]]; then
-      echo "В конфигурациях сайта указаны разные пути."
-      printf 'Общая публичная папка  %b%s%b\n\n' "$GREEN" "$new_root" "$WHITE"
+      printf '%s\n' "${MSG[site.root.different_paths]}"
+      printf -- "${MSG[site.root.shared_path]}\n\n" "${green}${new_root}${white}"
     else
       site_manager_format_path "$old_root" displayed_root
-      printf 'Сейчас       %b%s%b\n' "$GREEN" "$displayed_root" "$WHITE"
-      printf 'После смены  %b%s%b\n\n' "$GREEN" "$new_root" "$WHITE"
+      site_manager_print_root_change "${green}${displayed_root}${white}" "${green}${new_root}${white}"
     fi
     if [[ "$mode" == create ]]; then
-      echo "Новая папка будет пустой."
+      printf '%s\n' "${MSG[site.root.empty]}"
     fi
-    echo "Файлы останутся на своих местах."
+    printf '%s\n' "${MSG[site.root.keep_files]}"
   fi
   echo
-  vertical_menu current 2 0 24 "Отмена" "$confirm"
+  vertical_menu current 2 0 24 "${MSG[common.cancel]}" "$confirm"
   [[ $? == 1 ]] || return 2
 
   exec {lock_fd}<"$conf_dir" && flock -n "$lock_fd" || {
-    echo "Уже выполняется смена DocumentRoot." >&2
+    printf '%s\n' "${MSG[site.root.busy]}" >&2
     return 1
   }
   if ! site_manager_resolve_context || ((!SM_DELETE_AVAILABLE)) ||
     [[ "$SM_SITE_PATH" != "$site_path" || "$SM_DOCUMENT_ROOT" != "$old_root" ]] ||
     ! site_manager_check_document_root "$site_path" "$new_root" ||
     [[ "$(realpath -m -- "$new_root")" != "$target_real" ]]; then
-    echo "Путь сайта или DocumentRoot изменился. Операция отменена." >&2
+    printf '%s\n' "${MSG[site.root.cancelled_change]}" >&2
     return 1
   fi
   if [[ "$mode" == create ]]; then
     if [[ -e "$new_root" || -L "$new_root" ||
       ( "$restoring" == 0 && ! -d "${new_root%/*}" ) ]]; then
-      echo "Папка изменилась во время выбора. Откройте список заново." >&2
+      printf '%s\n' "${MSG[site.root.selection_changed]}" >&2
       return 1
     fi
     site_user="${SM_SITE_DIRECTORY%/www}"
     site_user="${site_user##*/}"
     site_uid="$(id -u -- "$site_user")" && [[ "$site_uid" =~ ^[1-9][0-9]*$ ]] || {
-      echo "Не удалось определить пользователя сайта." >&2
+      printf '%s\n' "${MSG[site.root.user_error]}" >&2
       return 1
     }
     path="$new_root"
@@ -524,7 +547,7 @@ site_manager_commit_document_root() (
       path="${path%/*}"
     done
     if [[ ! -d "$path" || ${#missing[@]} -eq 0 ]]; then
-      echo "Не удалось найти родительский каталог для новой папки." >&2
+      printf '%s\n' "${MSG[site.root.parent_missing]}" >&2
       return 1
     fi
     for ((index=${#missing[@]}-1; index>=0; index--)); do
@@ -538,27 +561,27 @@ site_manager_commit_document_root() (
   fi
   if [[ ! -d "$new_root" || "$(realpath -e -- "$new_root")" != "$target_real" ]] ||
     ! site_manager_check_document_root "$site_path" "$new_root"; then
-    echo "Выбранная папка изменилась. Операция отменена." >&2
+    printf '%s\n' "${MSG[site.root.folder_changed]}" >&2
     return 1
   fi
   for file in "$conf_dir"/*.conf; do
     name="${file##*/}"
     ((current_count += 1))
     if [[ ! -f "$file" ]] || ! cmp -s -- "$work/original/$name" "$file"; then
-      printf 'Конфигурация изменилась во время выбора: %s\n' "$file" >&2
+      printf -- "${MSG[site.root.config_changed]}\n" "$file" >&2
       return 1
     fi
   done
   if ((current_count != input_count)); then
-    echo "Список конфигураций Apache изменился во время выбора." >&2
+    printf '%s\n' "${MSG[site.root.list_changed]}" >&2
     return 1
   fi
   if ((${#configs[@]} == 0)); then
-    printf 'Папка DocumentRoot создана: %b%s%b\n' "$GREEN" "$new_root" "$WHITE"
+    printf -- "${MSG[site.root.created]}\n" "${green}${new_root}${white}"
   else
     for name in "${configs[@]}"; do
       if [[ -L "$conf_dir/$name" ]]; then
-        printf 'Конфигурация изменилась во время выбора: %s\n' "$conf_dir/$name" >&2
+        printf -- "${MSG[site.root.config_changed]}\n" "$conf_dir/$name" >&2
         return 1
       fi
       if [[ -n "$after_change" ]]; then
@@ -570,7 +593,7 @@ site_manager_commit_document_root() (
     apachectl configtest || return 1
     reload_attempted=1
     systemctl reload httpd || return 1
-    printf 'Сайт %b%s%b теперь использует папку %b%s%b.\n' "$GREEN" "$site" "$WHITE" "$GREEN" "$new_root" "$WHITE"
+    printf -- "${MSG[site.root.success]}\n" "${green}${site}${white}" "${green}${new_root}${white}"
   fi
   if [[ -n "$after_change" ]]; then
     after_change_started=1
@@ -614,6 +637,7 @@ site_manager_format_path() {
 }
 
 site_manager_document_root_label() {
+  local LC_ALL=en_US.UTF-8
   local prefix="$1" name="$2" suffix="$3" width="$4" display available
   site_manager_format_path "$name" display
   available=$((width - ${#prefix} - ${#suffix}))
@@ -628,8 +652,8 @@ site_manager_change_document_root() {
   local site_path="$SM_SITE_PATH" selected="" active="$SM_DOCUMENT_ROOT" site_real active_real
   local name path label mark focus choice action mode status rows width menu_height default_index
   local page=0 page_size=245 first last index restore=0
-  local previous_label="Предыдущая страница" next_label="Следующая страница" cancel_label="Отмена"
-  local root_prefix="Корень сайта " root_label
+  local previous_label="${MSG[common.previous_page]}" next_label="${MSG[common.next_page]}" cancel_label="${MSG[common.cancel]}"
+  local root_prefix="${MSG[site.root.prefix]} " root_label
   local -a folders=("$site_path") labels actions
 
   if [[ -d "$SM_SELECTED_PATH" ]] && site_manager_check_document_root "$site_path" "$SM_SELECTED_PATH"; then
@@ -662,15 +686,15 @@ site_manager_change_document_root() {
   focus="${selected:-$active}"
   while true; do
     clear
-    printf 'Публичная папка сайта %b%s%b\n\n' "$GREEN" "$SM_SITE_NAME" "$WHITE"
-    echo "Выберите папку, из которой сайт будет отдавать файлы."
+    printf -- "${MSG[site.root.title]}\n\n" "${GREEN}${SM_SITE_NAME}${WHITE}"
+    printf '%s\n' "${MSG[site.root.choose]}"
     echo
     read -r rows width < <(stty size 2>/dev/null)
     [[ "$rows" =~ ^[1-9][0-9]*$ ]] || rows=24
     [[ "$width" =~ ^[1-9][0-9]*$ ]] || width=80
     menu_height=$((rows > 6 ? rows - 6 : 1))
     width=$((width - 10))
-    labels=("Создать и назначить новую папку…")
+    labels=("${MSG[site.root.new]}")
     actions=(create)
     site_manager_document_root_label "$root_prefix" "$SM_SITE_NAME" "" "$width" root_label
     default_index=1
@@ -682,12 +706,12 @@ site_manager_change_document_root() {
       path="${folders[index]}"
       mark=""
       if [[ "$path" == "$active" && "$restore" == 0 ]]; then
-        mark=" — используется сейчас"
+        mark=" — ${MSG[site.root.current]}"
       fi
       if [[ "$path" == "$site_path" ]]; then
         site_manager_document_root_label "$root_prefix" "$SM_SITE_NAME" "$mark" "$width" label
       elif [[ "$path" == "$active" && "$restore" == 1 ]]; then
-        site_manager_document_root_label "Восстановить " "${path#"$site_path/"}" " — каталог отсутствует" "$width" label
+        site_manager_document_root_label "${MSG[common.restore]} " "${path#"$site_path/"}" " — ${MSG[site.root.missing]}" "$width" label
       else
         site_manager_document_root_label "" "${path#"$site_path/"}" "$mark" "$width" label
         case "$label" in
@@ -718,16 +742,16 @@ site_manager_change_document_root() {
     mode=select
     case "$action" in
       create)
-        printf 'Новая папка будет создана в %b%s%b.\n' "$GREEN" "$site_path" "$WHITE"
-        echo "Введите имя папки, например public. Enter без имени вернёт к списку."
+        printf -- "${MSG[site.root.create_in]}\n" "${GREEN}${site_path}${WHITE}"
+        printf -- "${MSG[site.root.name_help]}\n" public
         while true; do
-          IFS= read -r -e -p "Имя папки: " name || return 0
+          IFS= read -r -e -p "${MSG[site.root.name_prompt]} " name || return 0
           [[ -n "$name" ]] || continue 2
           path="$site_path/$name"
           if ! site_manager_document_root_name_ok "$name"; then
-            echo "Это имя нельзя использовать для папки DocumentRoot. Попробуйте другое."
+            printf '%s\n' "${MSG[site.root.invalid_name]}"
           elif [[ -e "$path" || -L "$path" ]]; then
-            echo "Такое имя уже занято. Введите другое имя или нажмите Enter для возврата."
+            printf '%s\n' "${MSG[site.root.name_taken]}"
           else
             break
           fi
@@ -754,23 +778,23 @@ site_manager_clear_site() {
   local site_path="$SM_SITE_PATH" document_root="$SM_DOCUMENT_ROOT" site_user choice
 
   clear
-  printf 'Очистить папку сайта %b%s%b?\n' "$GREEN" "$SM_SITE_NAME" "$WHITE"
-  printf 'Папка: %b%s%b\n' "$GREEN" "$site_path" "$WHITE"
-  printf 'Все файлы и подпапки %bбудут удалены%b, включая скрытые.\n' "$YELLOW" "$WHITE"
-  printf 'Будет создан пустой DocumentRoot: %b%s%b\n' "$GREEN" "$document_root" "$WHITE"
-  vertical_menu "current" 2 0 30 "Отмена" "Очистить папку"
+  printf -- "${MSG[site.clear]}?\n" "${GREEN}${SM_SITE_NAME}${WHITE}"
+  printf '%s %s\n' "${MSG[site.folder]}" "${GREEN}${site_path}${WHITE}"
+  printf -- "${MSG[site.clear.warning]}\n" "${YELLOW}${MSG[site.clear.removed]}${WHITE}"
+  printf -- "${MSG[site.clear.empty]}\n" "${GREEN}${document_root}${WHITE}"
+  vertical_menu "current" 2 0 30 "${MSG[common.cancel]}" "${MSG[site.clear.button]}"
   choice=$?
   ((choice == 1)) || return 0
 
   if ! site_manager_resolve_context || ((SM_CLEAR_AVAILABLE == 0)) ||
     [[ "$SM_SITE_PATH" != "$site_path" || "$SM_DOCUMENT_ROOT" != "$document_root" ]]; then
-    site_manager_message "Путь сайта или DocumentRoot изменился. Очистка отменена."
+    site_manager_message "${MSG[site.clear.changed]}"
     return 1
   fi
   site_user="${SM_SITE_DIRECTORY%/www}"
   site_user="${site_user##*/}"
   if ! cd -- "$SM_SITE_DIRECTORY"; then
-    site_manager_message "Не удалось перейти в родительскую папку сайта. Очистка отменена."
+    site_manager_message "${MSG[site.clear.parent_error]}"
     return 1
   fi
   SM_DIRECTORY="$SM_SITE_DIRECTORY"
@@ -778,9 +802,9 @@ site_manager_clear_site() {
   if find "$site_path" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + &&
     install -d -m 755 -o "$site_user" -g "$site_user" -- "$document_root" &&
     chown -R "$site_user:$site_user" -- "$site_path"; then
-    site_manager_message "Папка сайта очищена. Пустой DocumentRoot создан."
+    site_manager_message "${MSG[site.clear.done]}"
   else
-    site_manager_message "Не удалось полностью очистить папку сайта или создать DocumentRoot."
+    site_manager_message "${MSG[site.clear.failed]}"
     return 1
   fi
 }

@@ -142,7 +142,7 @@ joomla_switch_document_root_to_public() (
     [[ "$SM_SITE_PATH" != "$site_root_path" ||
       "$(realpath -e -- "$SM_DOCUMENT_ROOT" 2>/dev/null)" != "$site_path" ]] ||
     ! joomla_public_install_available; then
-    echo "Папка сайта или DocumentRoot изменились. Запустите установку заново." >&2
+    printf '%s\n' "${MSG[site.root.install_changed]}" >&2
     return 1
   fi
   site_manager_commit_document_root /etc/httpd/conf.d "$1" create \
@@ -1547,7 +1547,7 @@ detect_phpmyadmin_installations() {
     dir_is_phpmyadmin "$candidate" || continue
 
     if [[ "$candidate" == "$site_path" ]]; then
-      relative_path="${MSG[site.phpmyadmin_root]}"
+      relative_path="${MSG[common.site_root]}"
     else
       relative_path="${candidate#"$site_path"/}"
     fi
