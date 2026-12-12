@@ -97,6 +97,31 @@ rish_database_get_local_grantees() {
     ORDER BY account;"
 }
 
+# delete_site.sh уже загрузил переводы. Для database_manager.sh читаем их
+# только при выводе и не меняем настройки вызывающего скрипта.
+rish_database_grant_message() (
+  local key="$1" database
+  if ! declare -F rish_load_messages >/dev/null || ! declare -p MSG &>/dev/null; then
+    local RISH_HOME="${RISH_HOME:-/root/rish}" RISH_LANG=ru
+    if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+      # shellcheck source=/dev/null
+      source "$RISH_HOME/rish_config.sh" >/dev/null || return 1
+    fi
+    # shellcheck source=scripts/i18n.sh
+    source "$RISH_HOME/scripts/i18n.sh" || return 1
+  fi
+  [[ -n "${MSG[$key]:-}" ]] || rish_load_messages mariadb_grants || return 1
+
+  if (($# == 1)); then
+    printf '%s\n' "${MSG[$key]}"
+  else
+    printf -v database '%b%s%b' "$2" "$3" "${WHITE:-}"
+    # Формат берём из каталога, имя базы передаём отдельным аргументом.
+    # shellcheck disable=SC2059
+    printf -- "${MSG[$key]}\n" "$database"
+  fi
+)
+
 rish_database_cleanup_dropped_grants() {
   local db_name="$1"
   shift
@@ -105,7 +130,7 @@ rish_database_cleanup_dropped_grants() {
 
   grant_name="$(rish_database_grant_name "$db_name")"
   if ! grantees="$(rish_database_get_local_grantees "$grant_name" "$@")"; then
-    printf '%bНе удалось%b получить список прав для очистки.\n' "$RED" "$WHITE" >&2
+    rish_database_grant_message grants.list_failed >&2
     return 1
   fi
   [[ -n "$grantees" ]] || return 0
@@ -113,11 +138,11 @@ rish_database_cleanup_dropped_grants() {
   rish_database_exists "$db_name" "$@" || database_status=$?
   case "$database_status" in
     0)
-      printf 'База %b%s%b уже создана повторно. Очистка её прав остановлена.\n' "$YELLOW" "$db_name" "$WHITE" >&2
+      rish_database_grant_message grants.recreated "${YELLOW:-}" "$db_name" >&2
       return 1
       ;;
     2)
-      printf '%bНе удалось%b проверить, существует ли база. Очистка прав остановлена.\n' "$RED" "$WHITE" >&2
+      rish_database_grant_message grants.check_failed >&2
       return 1
       ;;
   esac
@@ -129,13 +154,13 @@ rish_database_cleanup_dropped_grants() {
   done <<< "$grantees"
 
   if ! grantees="$(rish_database_get_local_grantees "$grant_name" "$@")"; then
-    printf '%bНе удалось%b проверить, какие права остались после очистки.\n' "$RED" "$WHITE" >&2
+    rish_database_grant_message grants.verify_failed >&2
     return 1
   fi
   if [[ -n "$grantees" ]]; then
-    printf 'Точные права на удалённую базу %b%s%b остались у следующих учётных записей.\n' "$YELLOW" "$db_name" "$WHITE" >&2
+    rish_database_grant_message grants.remaining "${YELLOW:-}" "$db_name" >&2
     printf '%s\n' "$grantees" >&2
     return 1
   fi
-  printf 'Точные права локальных пользователей на базу %b%s%b сняты.\n' "$GREEN" "$db_name" "$WHITE"
+  rish_database_grant_message grants.revoked "${GREEN:-}" "$db_name"
 }

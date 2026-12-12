@@ -1,82 +1,96 @@
 #!/usr/bin/env bash
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-WHITE='\033[0m'
+RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || exit 1
+RISH_LANG=ru
+if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+  source "$RISH_HOME/rish_config.sh" || exit 1
+fi
+source "$RISH_HOME/scripts/i18n.sh" || exit 1
+rish_load_messages common || exit 1
+rish_load_messages site_permissions || exit 1
+source "$RISH_HOME/windows.sh" || exit 1
 
-source /root/rish/windows.sh
-
-wait_for_enter() {
-  vertical_menu "current" 2 0 5 "Нажмите Enter"
-}
-
-fail() {
-  echo -e "$1"
-  wait_for_enter
-  exit 1
-}
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+WHITE=$'\033[0m'
 
 run_step() {
-  local label="$1"
-  shift
+  local number="$1" label="$2"
+  shift 2
 
-  echo -e "${label}"
+  printf '[%s/5] %s\n' "$number" "$label"
   if ! "$@"; then
-    fail "Ошибка при выполнении шага: ${RED}${label}${WHITE}"
+    printf -- "${MSG[common.step_failed]}\n" "${RED}$number${WHITE}" >&2
+    return 1
   fi
-  echo -e "${GREEN}Готово${WHITE}"
+  printf '%s\n' "${GREEN}${MSG[common.done]}${WHITE}"
 }
 
-directory="$1"
-folder="$2"
-directory="${directory%/}"
-target_path="${directory}/${folder}"
+fix_permissions() {
+  local directory="${1%/}" folder="$2" user_name user_id www requested logical target owner
 
-if [[ -z "$directory" || -z "$folder" ]]; then
-  fail "Не удалось определить выбранный каталог."
-fi
+  if [[ -z "$directory" || -z "$folder" || "$folder" == */* || "$directory/$folder" == *[[:cntrl:]]* ]]; then
+    printf '%s\n' "${MSG[permissions.selection]}" >&2
+    return 1
+  fi
+  if [[ ! "$directory" =~ ^/var/www/([a-zA-Z_][a-zA-Z0-9_-]*)/www(/|$) ]]; then
+    printf -- "${MSG[permissions.outside]}\n" '/var/www/<user>/www' >&2
+    return 1
+  fi
+  user_name="${BASH_REMATCH[1]}"
+  www="/var/www/$user_name/www"
+  requested="$directory/$folder"
 
-if ! target_path="$(realpath -m -- "$target_path" 2>/dev/null)"; then
-  fail "Не удалось определить полный путь выбранного каталога."
-fi
+  # Проверяем владельца по пути из MC до разрешения ссылок. Сам www менять нельзя.
+  if ! logical="$(realpath -ms -- "$requested" 2>/dev/null)" || [[ "$logical" != "$www/"* ]]; then
+    printf -- "${MSG[permissions.outside]}\n" "$www" >&2
+    return 1
+  fi
+  if ! target="$(realpath -e -- "$requested" 2>/dev/null)" || [[ ! -d "$target" ]]; then
+    printf -- "${MSG[permissions.not_directory]}\n" "${RED}$logical${WHITE}" >&2
+    return 1
+  fi
+  if [[ "$target" != "$www/"* || "$target" == *[[:cntrl:]]* || ! "$logical" -ef "$target" ]]; then
+    printf -- "${MSG[permissions.outside]}\n" "$www" >&2
+    return 1
+  fi
+  if ! user_id="$(id -u -- "$user_name" 2>/dev/null)" || [[ ! "$user_id" =~ ^[1-9][0-9]*$ ]]; then
+    printf -- "${MSG[permissions.user]}\n" "${RED}$user_name${WHITE}" >&2
+    return 1
+  fi
+  if ! getent group "$user_name" >/dev/null 2>&1; then
+    printf -- "${MSG[permissions.group]}\n" "${RED}$user_name${WHITE}" >&2
+    return 1
+  fi
 
-if [[ ! -d "$target_path" ]]; then
-  fail "Выбранный путь ${RED}${target_path}${WHITE} не является каталогом."
-fi
+  owner="$user_name:$user_name"
+  printf -- "${MSG[permissions.confirm]}\n" "${GREEN}${target##*/}${WHITE}"
+  printf -- "${MSG[permissions.path]}\n" "${GREEN}$target${WHITE}"
+  printf -- "${MSG[permissions.summary]}\n" "${GREEN}755${WHITE}" "${GREEN}644${WHITE}" "${GREEN}$owner${WHITE}"
+  printf '%s\n' "${MSG[permissions.special]}"
+  if ! vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+    printf '%s\n' "${MSG[common.no_changes]}"
+    return 0
+  fi
+  if [[ ! -d "$target" || "$(realpath -e -- "$requested" 2>/dev/null)" != "$target" ]]; then
+    printf '%s\n' "${MSG[permissions.changed]}" >&2
+    return 1
+  fi
 
-user_name="${target_path#/var/www/}"
-user_name="${user_name%%/*}"
+  run_step 1 "$(printf -- "${MSG[permissions.directories]}" "${GREEN}755${WHITE}")" \
+    find "$target" -type d -exec chmod 755 {} + || return 1
+  run_step 2 "${MSG[permissions.directory_bits]}" \
+    find "$target" -type d -exec chmod u-s,g-s,-t {} + || return 1
+  run_step 3 "$(printf -- "${MSG[permissions.files]}" "${GREEN}644${WHITE}")" \
+    find "$target" -type f -exec chmod 644 {} + || return 1
+  run_step 4 "${MSG[permissions.file_bits]}" \
+    find "$target" -type f -exec chmod u-s,g-s,-t {} + || return 1
+  run_step 5 "$(printf -- "${MSG[permissions.owner]}" "${GREEN}$owner${WHITE}")" \
+    chown -hR -- "$owner" "$target" || return 1
+  printf '%s\n' "${MSG[permissions.success]}"
+}
 
-if [[ "$target_path" != /var/www/* || -z "$user_name" || "$user_name" == "." || "$user_name" == ".." ]]; then
-  fail "Настройка прав доступна только для каталогов внутри /var/www/<пользователь>."
-fi
-
-if [[ "$target_path" == "/var/www/${user_name}" ]]; then
-  fail "Выберите папку сайта или вложенный каталог внутри ${GREEN}/var/www/${user_name}${WHITE}."
-fi
-
-target_name="$(basename -- "$target_path")"
-
-echo -e "Настроить права и владельца для папки ${GREEN}${target_name}${WHITE} и всех вложенных в нее папок и файлов?"
-echo -e "Путь: ${GREEN}${target_path}${WHITE}"
-echo -e "Папки: ${GREEN}755${WHITE}, файлы: ${GREEN}644${WHITE}, владелец: ${GREEN}${user_name}:${user_name}${WHITE}"
-echo -e "Special bits будут сняты с папок и файлов."
-if vertical_menu "current" 2 0 5 "Да" "Нет"
-then
-  run_step "[1/5] Устанавливаем права 755 для папок..." \
-    find "$target_path" -type d -exec chmod 755 {} +
-  run_step "[2/5] Снимаем special bits с папок..." \
-    find "$target_path" -type d -exec chmod u-s,g-s,-t {} +
-  run_step "[3/5] Устанавливаем права 644 для файлов..." \
-    find "$target_path" -type f -exec chmod 644 {} +
-  run_step "[4/5] Снимаем special bits с файлов..." \
-    find "$target_path" -type f -exec chmod u-s,g-s,-t {} +
-  run_step "[5/5] Устанавливаем владельца ${user_name}:${user_name}..." \
-    chown -R "${user_name}:${user_name}" "$target_path"
-
-  echo -e "Права и владелец ${GREEN}приведены в порядок${WHITE}."
-else
-  echo "Никаких изменений не сделано."
-fi
-
-wait_for_enter
+status=0
+fix_permissions "${1:-}" "${2:-}" || status=$?
+vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
+exit "$status"
