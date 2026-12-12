@@ -131,7 +131,8 @@ ServerManagementMenu() {
       ;;
     8)
       if [[ -f "${RISH_HOME}/scripts/composer_manager.sh" ]]; then
-        bash "${RISH_HOME}/scripts/composer_manager.sh" server-menu
+        bash "${RISH_HOME}/scripts/composer_manager.sh" server-menu ||
+          vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
       else
         printf -- "${MSG[server.composer_missing]}\n" "${RED}Composer${WHITE}"
         vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
