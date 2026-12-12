@@ -1,111 +1,202 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2155
 
+function describe_site_certificate_file() {
+  local certificate="$1"
+  local letsencrypt_live="/etc/letsencrypt/live"
+  local selectel_storage="/etc/pki/tls/rish/selectel"
+  local identity
+
+  if [[ ! -f "$certificate" ]]; then
+    printf 'certificate\tmissing\n'
+  elif [[ "${certificate%/*/*}" == "$letsencrypt_live" &&
+      ( "${certificate##*/}" == fullchain.pem || "${certificate##*/}" == cert.pem ) ]]; then
+    printf 'certificate\tletsencrypt\n'
+  elif [[ "$certificate" == "$selectel_storage/"* ]]; then
+    printf 'certificate\tselectel\n'
+  elif ! { identity=$(timeout -s KILL 2s openssl x509 -in "$certificate" -noout \
+      -subject -issuer -nameopt sep_multiline,utf8); } 2>/dev/null; then
+    printf 'certificate\tunreadable\n'
+  else
+    awk '
+      /^(subject|issuer)=/ {
+        key = substr($0, 1, index($0, "=") - 1)
+        names[key] = substr($0, length(key) + 2)
+        next
+      }
+      /^[ \t]/ && key != "" {
+        names[key] = names[key] "\n" $0
+        if (key == "issuer") {
+          if (sub(/^[ \t]*O[ \t]*=[ \t]*/, "")) organization = $0
+          else if (sub(/^[ \t]*CN[ \t]*=[ \t]*/, "")) common_name = $0
+        }
+        next
+      }
+      { key = "" }
+      END {
+        if (names["issuer"] == "") print "certificate\tunknown_issuer"
+        else if (names["issuer"] == names["subject"]) print "certificate\tself_signed"
+        else if (organization != "") print "certificate\tissuer\t" organization
+        else if (common_name != "") print "certificate\tissuer\t" common_name
+        else print "certificate\tunknown_issuer"
+      }
+    ' <<< "$identity"
+  fi
+}
+
 function describe_site_apache_records() {
-  python3 - "$1" <<'PY'
-from pathlib import Path
-import re
-import shlex
-import subprocess
-import sys
+  local site="${1,,}" server_root="/etc/httpd"
+  local config records row
+  local -a configs=() other_configs=()
 
-site = sys.argv[1].lower()
-site_names = {site, f"www.{site}"}
-server_root = Path("/etc/httpd")
-vhost = re.compile(
-    r"^[ \t]*<VirtualHost[ \t]+([^>\n]+)>[^\n]*\n(.*?)^[ \t]*</VirtualHost[ \t]*>",
-    re.I | re.M | re.S,
-)
-directive = re.compile(
-    r"^[ \t]*(ServerName|ServerAlias|SSLEngine|SSLCertificateFile)[ \t]+([^\n]+)",
-    re.I | re.M,
-)
+  mapfile -d '' -t configs < <(
+    LC_ALL=C
+    shopt -s dotglob
+    # Keep the primary configuration first, then the remaining names in byte order.
+    for config in "$server_root"/conf.d/*.conf; do
+      [[ -f "$config" && -r "$config" ]] || continue
+      if [[ "${config##*/}" == "$site.conf" ]]; then
+        printf '%s\0' "$config"
+      else
+        other_configs+=("$config")
+      fi
+    done
+    if ((${#other_configs[@]})); then
+      printf '%s\0' "${other_configs[@]}"
+    fi
+  )
+  ((${#configs[@]})) || return 0
 
+  records=$(awk -v site="$site" -v server_root="$server_root" '
+    # Split directive arguments, keeping quoted paths and stopping at unquoted comments.
+    function read_arguments(text, values,    i, ch, quote, word, started, count) {
+      count = 0
+      for (i = 1; i <= length(text); i++) {
+        ch = substr(text, i, 1)
+        if (ch == quote) {
+          quote = ""
+        } else if (ch == "\\" && quote != "\047") {
+          if (++i > length(text)) return 0
+          ch = substr(text, i, 1)
+          if (quote == "\"" && ch != "\"" && ch != "\\") word = word "\\"
+          word = word ch
+          started = 1
+        } else if (quote != "") {
+          word = word ch
+        } else if (ch == "\"" || ch == "\047") {
+          quote = ch
+          started = 1
+        } else if (ch == "#") {
+          break
+        } else if (ch == " " || ch == "\t") {
+          if (started) values[++count] = word
+          word = ""
+          started = 0
+        } else {
+          word = word ch
+          started = 1
+        }
+      }
+      if (quote != "") return 0
+      if (started) values[++count] = word
+      return count
+    }
 
-def read_site_vhosts(config):
-    try:
-        content = config.read_text(encoding="utf-8", errors="replace").replace("\\\n", "")
-    except OSError:
-        return
+    function domain_key(name) {
+      sub(/\.+$/, "", name)
+      return tolower(name)
+    }
 
-    for addresses, body in vhost.findall(content):
+    function queue_certificate(path,    parts, length_parts, i, root, relative_path) {
+      if (path !~ /^\//) path = server_root "/" path
+      root = (path ~ /^\/\/([^\/]|$)/ ? "//" : "/")
+      length_parts = split(path, parts, "/")
+      for (i = 1; i <= length_parts; i++) {
+        if (parts[i] == "" || parts[i] == ".") continue
+        relative_path = relative_path (relative_path == "" ? "" : "/") parts[i]
+      }
+      path = root relative_path
+      if (path in seen_files) return
+      seen_files[path] = 1
+      certificate_files[++file_count] = path
+    }
+
+    function read_vhost_line(line,    lower, key, values, count, i, alias_key) {
+      lower = tolower(line)
+      if (!in_vhost && match(lower, /^[ \t]*<virtualhost[ \t]+[^>]+>/)) {
+        # RISH HTTPS vhosts can inherit SSLEngine from the server.
+        has_https_address = (substr(lower, 1, RLENGTH - 1) ~ /:443([[:space:]]|$)/)
         name = ssl_engine = ""
-        aliases = {}
-        certificates = []
-        for key, args in directive.findall(body):
-            try:
-                values = shlex.split(args, comments=True)
-            except ValueError:
-                continue
-            if not values:
-                continue
-            key = key.lower()
-            if key == "servername":
-                name = values[0].rsplit("://", 1)[-1].split(":", 1)[0].rstrip(".").lower()
-            elif key == "serveralias":
-                for alias in values:
-                    if alias and alias.isprintable() and not any(char.isspace() for char in alias):
-                        aliases.setdefault(alias.rstrip(".").lower(), alias)
-            elif key == "sslengine":
-                ssl_engine = values[0].lower()
-            else:
-                certificates.append(values[0])
+        alias_count = certificate_count = alias_matches = 0
+        in_vhost = 1
+      } else if (in_vhost && lower ~ /^[ \t]*<\/virtualhost[ \t]*>/) {
+        if (name == site || name == www_site || alias_matches) {
+          for (i = 1; i <= alias_count; i++) {
+            alias_key = domain_key(aliases[i])
+            if (alias_key == site || alias_key in seen_aliases) continue
+            seen_aliases[alias_key] = 1
+            printf "alias\t%s\n", aliases[i]
+          }
+          if (ssl_engine == "on" || (ssl_engine != "off" && has_https_address)) {
+            for (i = 1; i <= certificate_count; i++) queue_certificate(certificates[i])
+          }
+        }
+        in_vhost = 0
+      } else if (in_vhost && match(lower, /^[ \t]*(servername|serveralias|sslengine|sslcertificatefile)[ \t]+/)) {
+        key = substr(lower, 1, RLENGTH)
+        count = read_arguments(substr(line, RLENGTH + 1), values)
+        if (!count) return
+        gsub(/[ \t]/, "", key)
+        if (key == "servername") {
+          sub(/^.*:\/\//, "", values[1])
+          sub(/:.*/, "", values[1])
+          name = domain_key(values[1])
+        } else if (key == "serveralias") {
+          for (i = 1; i <= count; i++) {
+            # Some locales omit non-breaking Unicode spaces from [:space:].
+            if (values[i] == "" || values[i] ~ /[[:space:][:cntrl:]]/ ||
+                index(values[i], "\302\240") || index(values[i], "\342\200\207") ||
+                index(values[i], "\342\200\257")) continue
+            alias_key = domain_key(values[i])
+            if (alias_key == site || alias_key == www_site) alias_matches = 1
+            aliases[++alias_count] = values[i]
+          }
+        } else if (key == "sslengine") {
+          ssl_engine = tolower(values[1])
+        } else {
+          certificates[++certificate_count] = values[1]
+        }
+      }
+    }
 
-        if name not in site_names and site_names.isdisjoint(aliases):
+    BEGIN {
+      RS = "\r\n|\r|\n"
+      www_site = "www." site
+      for (file_index = 1; file_index < ARGC; file_index++) {
+        in_vhost = 0
+        continuation = ""
+        while ((getline line < ARGV[file_index]) > 0) {
+          if (sub(/\\$/, "", line)) {
+            continuation = continuation line
             continue
-        # In RISH, managed HTTPS vhosts can inherit SSLEngine from the server.
-        https = ssl_engine == "on" or (
-            ssl_engine != "off" and any(address.endswith(":443") for address in addresses.split())
-        )
-        yield aliases, certificates if https else []
+          }
+          read_vhost_line(continuation line)
+          continuation = ""
+        }
+        if (continuation != "") read_vhost_line(continuation)
+        close(ARGV[file_index])
+      }
+      for (i = 1; i <= file_count; i++) printf "file\t%s\n", certificate_files[i]
+      exit
+    }
+  ' "${configs[@]}") || return
 
-
-def certificate_description(path):
-    if not path.is_file():
-        return "missing", ""
-    if path.parent.parent == Path("/etc/letsencrypt/live") and path.name in ("fullchain.pem", "cert.pem"):
-        return "letsencrypt", ""
-    if Path("/etc/pki/tls/rish/selectel") in path.parents:
-        return "selectel", ""
-    try:
-        identity = subprocess.run(
-            [
-                "openssl", "x509", "-in", str(path), "-noout",
-                "-subject", "-issuer", "-nameopt", "sep_multiline,utf8",
-            ],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=2,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return "unreadable", ""
-    names = dict(re.findall(r"^(subject|issuer)=([^\n]*(?:\n[ \t]+[^\n]*)*)", identity, re.M))
-    issuer = names.get("issuer")
-    if not issuer:
-        return "unknown_issuer", ""
-    if issuer == names.get("subject"):
-        return "self_signed", ""
-    fields = dict(re.findall(r"^[ \t]*(O|CN)[ \t]*=[ \t]*(.+)$", issuer, re.M))
-    issuer_name = fields.get("O") or fields.get("CN")
-    return ("issuer", issuer_name) if issuer_name else ("unknown_issuer", "")
-
-
-aliases = {}
-certificates = {}
-configs = (server_root / "conf.d").glob("*.conf")
-for config in sorted(configs, key=lambda path: (path.name != f"{site}.conf", path.name)):
-    if not config.is_file():
-        continue
-    for vhost_aliases, files in read_site_vhosts(config):
-        for key, alias in vhost_aliases.items():
-            if key != site:
-                aliases.setdefault(key, alias)
-        for file in files:
-            certificates.setdefault(server_root / file)
-
-for alias in aliases.values():
-    print(f"alias\t{alias}")
-for status, issuer_name in dict.fromkeys(certificate_description(path) for path in certificates):
-    print(f"certificate\t{status}\t{issuer_name}")
-PY
+  while IFS= read -r row; do
+    case "$row" in
+      alias$'\t'*) printf '%s\n' "$row" ;;
+      file$'\t'*) describe_site_certificate_file "${row#*$'\t'}" ;;
+    esac
+  done <<< "$records"
 }
 
 function describe_site_apache() {
