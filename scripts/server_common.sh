@@ -48,16 +48,17 @@ rish_show_mc_menu_server_ip() {
 
 rish_initialize_split_screen() {
   local size
+  local size_error="${1:-Не удалось определить размер терминала.}"
 
   if ! size="$(stty size)"; then
-    echo "Не удалось определить размер терминала." >&2
+    printf '%s\n' "$size_error" >&2
     return 1
   fi
   lines=${size% *}
   columns=${size#* }
   if [[ ! "$lines" =~ ^[0-9]+$ || ! "$columns" =~ ^[0-9]+$ ]] ||
     ((lines < 6 || columns < 1)); then
-    echo "Не удалось определить размер терминала." >&2
+    printf '%s\n' "$size_error" >&2
     return 1
   fi
   upperY=1

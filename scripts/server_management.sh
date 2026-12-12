@@ -5,8 +5,6 @@
 
 # Initialized by rish_initialize_split_screen from server_common.sh.
 declare -g rim columns lines
-# Меню доступно и при отсутствии каталога отдельного модуля.
-declare -A MSG
 
 rish_server_management_print_services() {
   local installed
@@ -14,26 +12,26 @@ rish_server_management_print_services() {
 
   Down
   echo
-  echo -e "Версия ${GREEN}apache${WHITE}"
+  printf -- "${MSG[server.info.apache]}\n" "${GREEN}Apache${WHITE}"
   httpd -v
   echo
   print_effective_ssh_authentication
   echo
-  echo -e "Установленные версии ${GREEN}PHP${WHITE}:"
+  printf -- "${MSG[server.info.php]}\n" "${GREEN}PHP${WHITE}"
   mapfile -t installed_versions < <(get_installed_php_version_labels)
   for installed in "${installed_versions[@]}"; do
-    echo "       "$installed
+    printf '       %s\n' "$installed"
   done
   echo
-  if [[ -f /root/rish/scripts/composer_manager.sh ]]; then
-    bash /root/rish/scripts/composer_manager.sh status
+  if [[ -f "${RISH_HOME}/scripts/composer_manager.sh" ]]; then
+    bash "${RISH_HOME}/scripts/composer_manager.sh" status
   else
-    echo -e "Управление ${RED}Composer${WHITE}: модуль не найден."
+    printf -- "${MSG[server.composer_missing]}\n" "${RED}Composer${WHITE}"
   fi
 }
 
 rish_server_management_refresh() {
-  rish_initialize_split_screen || return 1
+  rish_initialize_split_screen "${MSG[server.terminal.size_error]}" || return 1
   rish_draw_split_screen
   rish_server_management_print_info
   rish_server_management_print_services
@@ -42,12 +40,6 @@ rish_server_management_refresh() {
 
 rish_server_management_open_module() {
   local module_path="${RISH_HOME}/scripts/$1"
-  local missing='Модуль не найден или недоступен: %s'
-  local prompt="Нажмите Enter"
-  if [[ "$1" == php_restart.sh ]]; then
-    missing="${MSG[php.fpm.module_missing]:-$missing}"
-    prompt="${MSG[php.fpm.press_enter]:-$prompt}"
-  fi
   shift
 
   local pause_on_error=0
@@ -59,10 +51,10 @@ rish_server_management_open_module() {
   RemoveRim
   clear
   if [[ ! -r "$module_path" ]]; then
-    printf -- "${missing}\n" "$module_path" >&2
-    vertical_menu "current" 2 0 5 "$prompt"
+    printf -- "${MSG[server.module_missing]}\n" "$module_path" >&2
+    vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
   elif ! bash "$module_path" "$@" && ((pause_on_error)); then
-    vertical_menu "current" 2 0 5 "$prompt"
+    vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
   fi
   rish_server_management_refresh
 }
@@ -70,19 +62,20 @@ rish_server_management_open_module() {
 ServerManagementMenu() {
   local context_directory="$1"
   local choice=0
-  local -a options=("Статус и перезапуск Apache"
-    "TCP-соединения и перегрузка портов"
+  local -a options=(
+    "${MSG[server.menu.apache]}"
+    "${MSG[server.menu.tcp]}"
     "${MSG[php.fpm.title]:-PHP-FPM}"
-    "Статус и перезапуск MariaDB"
-    "Управление TLS"
-    "Управление CRON"
-    "Установка новых версий PHP"
-    "Удалить версию PHP"
-    "Включить/отключить Composer"
-    "Включить/отключить авторизацию по паролю по SSH"
-    "Включить/отключить управление DNS"
-    "Добавить внешние DNS"
-    "Выйти")
+    "${MSG[server.menu.mariadb]}"
+    "${MSG[server.menu.tls]}"
+    "${MSG[server.menu.cron]}"
+    "${MSG[server.menu.php_install]}"
+    "${MSG[server.menu.php_remove]}"
+    "${MSG[server.menu.composer]}"
+    "${MSG[server.menu.ssh]}"
+    "${MSG[server.menu.dns]}"
+    "${MSG[server.menu.external_dns]}"
+    "${MSG[common.exit]}")
 
   while true; do
 
@@ -133,11 +126,11 @@ ServerManagementMenu() {
       rish_server_management_open_module php_remove.sh || return 1
       ;;
     8)
-      if [[ -f /root/rish/scripts/composer_manager.sh ]]; then
-        bash /root/rish/scripts/composer_manager.sh server-menu
+      if [[ -f "${RISH_HOME}/scripts/composer_manager.sh" ]]; then
+        bash "${RISH_HOME}/scripts/composer_manager.sh" server-menu
       else
-        echo -e "Модуль управления ${RED}Composer${WHITE} не найден."
-        vertical_menu "current" 2 0 5 "Нажмите Enter"
+        printf -- "${MSG[server.composer_missing]}\n" "${RED}Composer${WHITE}"
+        vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
       fi
       ;;
     9)
@@ -292,11 +285,11 @@ ServerManagementMenu() {
       vertical_menu "current" 2 0 5 "Нажмите Enter"
       ;;
     11)
-      if [[ -f /root/rish/scripts/external_dns.sh ]]; then
-        bash /root/rish/scripts/external_dns.sh menu
+      if [[ -f "${RISH_HOME}/scripts/external_dns.sh" ]]; then
+        bash "${RISH_HOME}/scripts/external_dns.sh" menu
       else
-        echo "Модуль настройки внешних DNS не найден."
-        vertical_menu "current" 2 0 5 "Нажмите Enter"
+        printf '%s\n' "${MSG[server.external_dns_missing]}"
+        vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
       fi
       ;;
     *)
@@ -316,12 +309,12 @@ rish_server_management_print_info() {
     version=$(tr -d '\r' < "${RISH_HOME}/version" | awk '{$1=$1; print; exit}')
   fi
   if [[ -n "$version" ]]; then
-    printf 'Версия RISH: %b%s%b\n' "$GREEN" "$version" "$WHITE"
+    printf -- "${MSG[server.info.version]}\n" "${GREEN}${version}${WHITE}"
   else
-    printf 'Версия RISH: %bне определена%b\n' "$YELLOW" "$WHITE"
+    printf -- "${MSG[server.info.version]}\n" "${YELLOW}${MSG[server.info.version_unknown]}${WHITE}"
   fi
   server_ip=$(ip route get 1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }') || server_ip=""
-  printf 'IP сервера: %b%s%b\n' "$YELLOW" "${server_ip:-не определён}" "$WHITE"
+  printf -- "${MSG[server.info.ip]}\n" "${YELLOW}${server_ip:-${MSG[server.info.unknown]}}${WHITE}"
 
   if [[ -r /etc/system-release ]]; then
     current_os=$(head -1 /etc/system-release)
@@ -330,15 +323,15 @@ rish_server_management_print_info() {
   else
     current_os=$(uname -sr)
   fi
-  printf 'Ваша версия Linux: %b%s%b\n' "$GREEN" "$current_os" "$WHITE"
+  printf -- "${MSG[server.info.linux]}\n" "${GREEN}${current_os}${WHITE}"
 
   cpu_model=$(awk '/^model name[[:space:]]*:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' /proc/cpuinfo 2>/dev/null)
-  printf 'Процессор: %b%s%b\n' "$GREEN" "${cpu_model:-не определена}" "$WHITE"
-  printf 'Архитектура CPU: %b%s%b\n' "$GREEN" "$(uname -m)" "$WHITE"
-  printf '%bSystem memory:%b\n' "$GREEN" "$WHITE"
+  printf -- "${MSG[server.info.cpu]}\n" "${GREEN}${cpu_model:-${MSG[server.info.unknown]}}${WHITE}"
+  printf -- "${MSG[server.info.arch]}\n" "${GREEN}$(uname -m)${WHITE}"
+  printf '%s\n' "${GREEN}${MSG[server.info.memory]}${WHITE}"
   free -m
   echo
-  printf '%bDisk space:%b\n' "$GREEN" "$WHITE"
+  printf '%s\n' "${GREEN}${MSG[server.info.disk]}${WHITE}"
   df -h -P -l -x tmpfs -x devtmpfs
   echo
 }
@@ -358,27 +351,28 @@ rish_server_management_main() {
   export RISH_HOME
   cd "$RISH_HOME" || return 1
 
-  GREEN='\033[0;32m'
-  RED='\033[0;31m'
-  VIOLET='\033[0;35m'
-  WHITE='\033[0m'
-  YELLOW='\033[0;33m'
+  GREEN=$'\033[0;32m'
+  RED=$'\033[0;31m'
+  VIOLET=$'\033[0;35m'
+  WHITE=$'\033[0m'
+  YELLOW=$'\033[0;33m'
   CURSORUP='\033[1A'
   ERASEUNTILLENDOFLINE='\033[K'
 
+  source "${RISH_HOME}/scripts/i18n.sh" || return 1
   config_file="${RISH_HOME}/rish_config.sh"
-  if [[ ! -r "$config_file" ]]; then
-    printf 'Не удалось прочитать конфигурацию RISH: %s\n' "$config_file" >&2
+  # shellcheck source=/dev/null
+  if [[ ! -r "$config_file" ]] || ! source "$config_file"; then
+    rish_load_messages server_management || return 1
+    printf -- "${MSG[server.config_error]}\n" "$config_file" >&2
     return 1
   fi
-  # shellcheck source=/dev/null
-  source "$config_file" || return 1
   LocalServer="${LocalServer:-false}"
 
-  # При неполной установке ошибку покажет сам модуль при открытии.
-  if ! source "${RISH_HOME}/scripts/i18n.sh" || ! rish_load_messages php_fpm; then
-    MSG=()
-  fi
+  rish_load_messages common || return 1
+  rish_load_messages server_management || return 1
+  # Отсутствие каталога PHP-FPM не должно блокировать остальные разделы.
+  rish_load_messages php_fpm || :
   source "${RISH_HOME}/windows.sh" || return 1
   source "${RISH_HOME}/scripts/server_common.sh" || return 1
   source "${RISH_HOME}/php_helpers.sh" || return 1
@@ -397,24 +391,25 @@ rish_server_management_main() {
         mark_step_completed "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"
         ;;
       2)
-        echo -e "${YELLOW}Одновременно найдены /root/rish/dns и /root/rish/dns_bak.${WHITE}"
-        echo "Выберите сохраняемые настройки через меню управления сервером."
+        printf -- "${MSG[server.dns_conflict]}\n" "${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}" \
+          "${YELLOW}${RISH_DNS_LEGACY_DISABLED_DIR}${WHITE}"
+        printf '%s\n' "${MSG[server.dns_choose]}"
         ;;
       *)
-        echo -e "${RED}Не удалось перенести состояние управления DNS.${WHITE}" >&2
+        printf '%s\n' "${MSG[server.dns_migration_error]}" >&2
         return 1
         ;;
     esac
   fi
 
-  rish_initialize_split_screen || return 1
+  rish_initialize_split_screen "${MSG[server.terminal.size_error]}" || return 1
   if ((lines < 40 || columns < 140)); then
     echo
-    echo "Размер окна вашего терминала слишком маленький."
-    echo -e "Советуем увеличить окно терминала до размера ${YELLOW}140x40${WHITE} символов."
-    echo "Иначе вывод на экран возможно будет некорректным."
+    printf '%s\n' "${MSG[server.terminal.small]}"
+    printf -- "${MSG[server.terminal.recommended]}\n" "${YELLOW}140x40${WHITE}"
+    printf '%s\n' "${MSG[server.terminal.warning]}"
     echo
-    if vertical_menu "current" 2 0 5 "Выйти" "Хорошо понятно. Продолжаем"; then
+    if vertical_menu "current" 2 0 5 "${MSG[common.exit]}" "${MSG[server.terminal.continue]}"; then
       return 0
     fi
   fi

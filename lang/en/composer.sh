@@ -1,0 +1,10 @@
+# shellcheck shell=bash disable=SC2034,SC2154
+MSG[composer.management_enabled]='%s management: %senabled%s'
+MSG[composer.management_disabled]='%s management: %sdisabled%s'
+MSG[composer.not_installed]='Composer: %snot installed%s'
+MSG[composer.unsafe_file]='Composer: %sunsafe file owner, permissions, or file type%s'
+MSG[composer.php_missing]='Composer is installed, but no compatible %s was found.'
+MSG[composer.check_failed]='Composer is installed, but the version check %sfailed%s.'
+MSG[composer.unsupported_version]='Composer is installed, but this version is %sunsupported%s: %s'
+MSG[composer.requires_v2]='RISH requires Composer 2.'
+MSG[composer.path]='Path: %s'

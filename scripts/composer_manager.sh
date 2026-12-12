@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-YELLOW='\033[0;33m'
-WHITE='\033[0m'
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+YELLOW=$'\033[0;33m'
+WHITE=$'\033[0m'
 
 RISH_HOME="${RISH_HOME:-/root/rish}"
 RISH_COMPOSER_RUNTIME_DIR="${RISH_HOME}/composer"
@@ -14,11 +14,17 @@ source "${RISH_HOME}/windows.sh"
 source "${RISH_HOME}/php_helpers.sh"
 source "${RISH_HOME}/scripts/site_helpers.sh"
 
+RISH_LANG=ru
 if [[ -f "${RISH_HOME}/rish_config.sh" ]]; then
   # shellcheck disable=SC1091
   source "${RISH_HOME}/rish_config.sh"
 fi
 LocalServer="${LocalServer:-false}"
+
+if [[ "${1:-}" == status || "${1:-}" == server-menu ]]; then
+  source "${RISH_HOME}/scripts/i18n.sh" || exit 1
+  rish_load_messages composer || exit 1
+fi
 
 wait_for_enter() {
   vertical_menu "current" 2 0 5 "Нажмите Enter"
@@ -127,36 +133,36 @@ print_composer_status() {
   local composer_version
 
   if composer_management_is_enabled; then
-    echo -e "Управление ${GREEN}Composer${WHITE}: ${GREEN}включено${WHITE}"
+    printf -- "${MSG[composer.management_enabled]}\n" "${GREEN}Composer${WHITE}" "$GREEN" "$WHITE"
   else
-    echo -e "Управление ${GREEN}Composer${WHITE}: ${YELLOW}выключено${WHITE}"
+    printf -- "${MSG[composer.management_disabled]}\n" "${GREEN}Composer${WHITE}" "$YELLOW" "$WHITE"
   fi
 
   if ! composer_binary_exists; then
-    echo -e "Composer: ${YELLOW}не установлен${WHITE}"
+    printf -- "${MSG[composer.not_installed]}\n" "$YELLOW" "$WHITE"
     return 0
   fi
   if ! composer_binary_is_trusted; then
-    echo -e "Composer: ${RED}небезопасные владелец, права или тип файла${WHITE}"
-    echo -e "Путь: ${YELLOW}${RISH_COMPOSER_BIN}${WHITE}"
+    printf -- "${MSG[composer.unsafe_file]}\n" "$RED" "$WHITE"
+    printf -- "${MSG[composer.path]}\n" "${YELLOW}${RISH_COMPOSER_BIN}${WHITE}"
     return 1
   fi
   if ! php_bin="$(get_preferred_composer_php_bin)"; then
-    echo -e "Composer установлен, но не найден совместимый ${RED}PHP CLI${WHITE}."
+    printf -- "${MSG[composer.php_missing]}\n" "${RED}PHP CLI${WHITE}"
     return 1
   fi
   if ! composer_version="$(get_composer_version "$php_bin")"; then
-    echo -e "Composer установлен, но проверка завершилась с ${RED}ошибкой${WHITE}."
+    printf -- "${MSG[composer.check_failed]}\n" "$RED" "$WHITE"
     return 1
   fi
   if ! composer_version_is_supported "$composer_version"; then
-    echo -e "Composer установлен, но версия ${RED}не поддерживается${WHITE}: ${composer_version}"
-    echo "Для работы RISH требуется Composer 2."
+    printf -- "${MSG[composer.unsupported_version]}\n" "$RED" "$WHITE" "$composer_version"
+    printf '%s\n' "${MSG[composer.requires_v2]}"
     return 1
   fi
 
-  echo -e "Composer: ${GREEN}${composer_version}${WHITE}"
-  echo -e "Путь: ${YELLOW}${RISH_COMPOSER_BIN}${WHITE}"
+  printf 'Composer: %s\n' "${GREEN}${composer_version}${WHITE}"
+  printf -- "${MSG[composer.path]}\n" "${YELLOW}${RISH_COMPOSER_BIN}${WHITE}"
 }
 
 cleanup_composer_install_files() {
