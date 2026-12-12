@@ -1,91 +1,251 @@
 #!/usr/bin/env bash
-source /root/rish/windows.sh
-source /root/rish/php_helpers.sh
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
-CURSORUP='\033[1A'
-ERASEUNTILLENDOFLINE='\033[K'
 
-function create_php_fpm_pool() {
-  local selected_php="$1"
-  local username="$2"
-  local php_mode="$3"
+RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || { return 1 2>/dev/null || exit 1; }
+RISH_LANG=ru
+if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+  # shellcheck source=/dev/null
+  source "$RISH_HOME/rish_config.sh" || { return 1 2>/dev/null || exit 1; }
+fi
+# shellcheck source=windows.sh
+source "$RISH_HOME/windows.sh" || { return 1 2>/dev/null || exit 1; }
+# shellcheck source=php_helpers.sh
+source "$RISH_HOME/php_helpers.sh" || { return 1 2>/dev/null || exit 1; }
+# shellcheck source=scripts/i18n.sh
+source "$RISH_HOME/scripts/i18n.sh" || { return 1 2>/dev/null || exit 1; }
+rish_load_messages common && rish_load_messages php_fpm &&
+  rish_load_messages apache && rish_load_messages site_php || { return 1 2>/dev/null || exit 1; }
 
-  local fpm_conf="/etc/opt/remi/${selected_php}/php-fpm.d/${username}.conf"
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+WHITE=$'\033[0m'
+YELLOW=$'\033[0;33m'
 
-  if [[ ! -f "$fpm_conf" ]]; then
-    echo -e "Создаем пул PHP-FPM для ${GREEN}${username} ${WHITE}(${YELLOW}${selected_php}${WHITE}, ${YELLOW}${php_mode}${WHITE})..."
+function format_site_name_label() {
+  local name="$1"
+  local decoded_name
 
-    if [ ! -d "/var/www/${username}/tmp" ]; then
-      echo -e "Папка ${YELLOW}/var/www/${username}/tmp${WHITE} не существует, создаём..."
-      mkdir -p "/var/www/${username}/tmp"
+  if [[ "$name" =~ (^|\.)xn-- ]]; then
+    decoded_name="$(idn2 -d "$name" 2>/dev/null)"
+    if [[ -n "$decoded_name" && "$decoded_name" != "$name" ]]; then
+      printf '%s (%s)' "$name" "$decoded_name"
+      return 0
     fi
+  fi
 
-    {
-      echo "[${username}]"
-      echo "listen = /var/opt/remi/${selected_php}/run/php-fpm/${username}.sock"
-      echo "user = ${username}"
-      echo "group = ${username}"
-      echo "listen.owner = ${username}"
-      echo "listen.group = ${username}"
-      echo "listen.allowed_clients = 127.0.0.1"
-      echo "pm = ${php_mode}"
-      echo "pm.max_children = 20"
-      echo "pm.start_servers = 3"
-      echo "pm.min_spare_servers = 3"
-      echo "pm.max_spare_servers = 5"
-      echo "pm.process_idle_timeout = 10s"
-      echo ";slowlog = /var/www/${username}/logs/php-slow-log"
-      echo ";request_slowlog_timeout = 15s"
-      echo ";php_admin_value[error_log] = /var/www/${username}/logs/php-error-log"
-      echo ";php_admin_flag[log_errors] = on"
-      echo "php_value[session.save_handler] = files"
-      echo "php_value[session.save_path] = /var/www/${username}/session"
-      echo "php_value[soap.wsdl_cache_dir] = /var/www/${username}/wsdlcache"
-      echo "php_value[upload_tmp_dir] = /var/www/${username}/tmp"
-    } > "$fpm_conf"
+  printf '%s' "$name"
+}
 
-    if [[ -f "/etc/opt/remi/${selected_php}/php-fpm.d/www.conf" ]]; then
-      mv "/etc/opt/remi/${selected_php}/php-fpm.d/www.conf" \
-         "/etc/opt/remi/${selected_php}/php-fpm.d/www.conf.old"
-    fi
+site_php_user() {
+  if [[ ! "$1" =~ ^/var/www/([a-zA-Z_][a-zA-Z0-9_-]*)/www/?$ ]]; then
+    printf "${MSG[site_php.path_error]}\n" "${RED}$1${WHITE}" "${YELLOW}/var/www/<user>/www${WHITE}"
+    return 1
+  fi
+  if [[ "${BASH_REMATCH[1]}" == www ]]; then
+    printf "${MSG[site_php.reserved_pool]}\n" "${RED}www${WHITE}"
+    return 1
+  fi
+  printf -v "$2" '%s' "${BASH_REMATCH[1]}"
+}
 
-    echo "Пул PHP-FPM создан."
+# 1 — нет версий, 2 — пользователь отменил выбор.
+select_site_php_version() {
+  local preferred="${2:-}" version choice=0
+  local -a installed_versions=()
+  mapfile -t installed_versions < <(get_installed_php_versions)
+  if ((${#installed_versions[@]} == 0)); then
+    printf '%s\n' "${MSG[site_php.empty]}"
+    return 1
+  fi
+  if [[ -n "$preferred" ]]; then
+    for version in "${installed_versions[@]}"; do
+      if [[ "$version" == "$preferred" ]]; then
+        printf "${MSG[site_php.source_version]}\n" "${GREEN}$preferred${WHITE}"
+        printf -v "$1" '%s' "$preferred"
+        return 0
+      fi
+    done
+    printf "${MSG[site_php.source_missing]}\n" "${YELLOW}$preferred${WHITE}"
+  fi
+
+  printf '\n%s\n' "${MSG[site_php.choose]}"
+  vertical_menu current 1 0 10 "${installed_versions[@]}" || choice=$?
+  ((choice < ${#installed_versions[@]})) || return 2
+  printf -v "$1" '%s' "${installed_versions[choice]}"
+  printf "${MSG[site_php.selected]}\n" "${GREEN}${installed_versions[choice]}${WHITE}"
+}
+
+select_site_php_mode() {
+  local choice=0
+  printf "\n${MSG[site_php.mode]}\n" "${GREEN}$1${WHITE}"
+  vertical_menu current 2 0 5 "${MSG[site_php.ondemand]}" "${MSG[site_php.dynamic]}" || choice=$?
+  case "$choice" in
+    0) printf -v "$2" '%s' ondemand ;;
+    1) printf -v "$2" '%s' dynamic ;;
+    *) printf '%s\n' "${MSG[common.action_cancelled]}"; return 1 ;;
+  esac
+}
+
+site_php_confirm_restart() {
+  printf "${MSG[site_php.restart_question]}\n" "${GREEN}$1-php-fpm${WHITE}"
+  vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"
+}
+
+site_php_confirm_reload() {
+  printf "\n${MSG[site_php.reload_question]}\n" "${GREEN}$(format_site_name_label "$1")${WHITE}"
+  vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"
+}
+
+site_php_check_fpm() {
+  printf "${MSG[site_php.check]}\n" "${GREEN}$1${WHITE}"
+  if ! "/opt/remi/$1/root/usr/sbin/php-fpm" -t; then
+    printf "${MSG[php.fpm.config_error]}\n" "${RED}$1${WHITE}"
+    printf '%s\n' "${MSG[php.fpm.not_restarted]}"
+    return 1
   fi
 }
 
-function highlight_path_basename() {
-  local path="$1"
-  local dir="${path%/*}"
-  local file="${path##*/}"
+site_php_restart_fpm() {
+  printf "${MSG[site_php.restart]}\n" "${GREEN}$1-php-fpm${WHITE}"
+  if ! systemctl restart "$1-php-fpm"; then
+    printf "${MSG[php.fpm.restart_error]}\n" "${RED}$1-php-fpm${WHITE}"
+    return 1
+  fi
+  printf "${MSG[php.fpm.restart_success]}\n" "${GREEN}$1${WHITE}"
+}
 
-  if [[ "$dir" == "$path" ]]; then
-    echo -e "${YELLOW}${file}${WHITE}"
-  else
-    echo -e "${dir}/${YELLOW}${file}${WHITE}"
+site_php_check_apache() {
+  printf "${MSG[site_php.apache_check]}\n" "${GREEN}apachectl configtest${WHITE}"
+  if ! apachectl configtest; then
+    printf '%s\n' "${MSG[apache.reload.config_error]}"
+    return 1
+  fi
+}
+
+site_php_reload_apache() {
+  printf '%s\n' "${MSG[site_php.apache_reload]}"
+  if ! systemctl reload httpd; then
+    printf '%s\n' "${MSG[apache.reload.failed]}"
+    return 1
+  fi
+  printf "${MSG[apache.reload.success]}\n" "${GREEN}Apache${WHITE}"
+}
+
+disable_site_php_default() {
+  local default_conf="$1/www.conf" backup="$1/www.conf.old"
+  [[ -f "$default_conf" ]] || return 0
+  if [[ -e "$backup" ]]; then
+    backup="$backup.$BASHPID"
+  fi
+  if ! mv "$default_conf" "$backup"; then
+    printf "${MSG[site_php.disable_failed]}\n" "${RED}$default_conf${WHITE}"
+    return 1
+  fi
+  if [[ -n "${2:-}" ]]; then
+    printf -v "$2" '%s' "$backup"
+  fi
+}
+
+function create_php_fpm_pool() {
+  local selected_php="$1" username="$2" php_mode="$3"
+  local dir="/etc/opt/remi/${selected_php}/php-fpm.d"
+  local fpm_conf="$dir/$username.conf" tmp_dir="/var/www/$username/tmp"
+  local temp
+
+  [[ ! -f "$fpm_conf" ]] || return 0
+  printf "${MSG[site_php.pool_create]}\n" "${GREEN}$username${WHITE}" "${YELLOW}$selected_php${WHITE}" "${YELLOW}$php_mode${WHITE}"
+  if [[ ! -d "$tmp_dir" ]]; then
+    printf "${MSG[site_php.tmp_create]}\n" "${YELLOW}$tmp_dir${WHITE}"
+    if ! mkdir -p "$tmp_dir"; then
+      printf "${MSG[site_php.tmp_failed]}\n" "${RED}$tmp_dir${WHITE}"
+      return 1
+    fi
+  fi
+
+  if [[ -e "$fpm_conf" || -L "$fpm_conf" ]] || ! temp="$(mktemp "$fpm_conf.XXXXXXXX")"; then
+    printf "${MSG[site_php.pool_failed]}\n" "${RED}$fpm_conf${WHITE}"
+    return 1
+  fi
+  if ! printf '%s\n' \
+      "[${username}]" \
+      "listen = /var/opt/remi/${selected_php}/run/php-fpm/${username}.sock" \
+      "user = ${username}" \
+      "group = ${username}" \
+      "listen.owner = ${username}" \
+      "listen.group = ${username}" \
+      "listen.allowed_clients = 127.0.0.1" \
+      "pm = ${php_mode}" \
+      "pm.max_children = 20" \
+      "pm.start_servers = 3" \
+      "pm.min_spare_servers = 3" \
+      "pm.max_spare_servers = 5" \
+      "pm.process_idle_timeout = 10s" \
+      ";slowlog = /var/www/${username}/logs/php-slow-log" \
+      ";request_slowlog_timeout = 15s" \
+      ";php_admin_value[error_log] = /var/www/${username}/logs/php-error-log" \
+      ";php_admin_flag[log_errors] = on" \
+      "php_value[session.save_handler] = files" \
+      "php_value[session.save_path] = /var/www/${username}/session" \
+      "php_value[soap.wsdl_cache_dir] = /var/www/${username}/wsdlcache" \
+      "php_value[upload_tmp_dir] = /var/www/${username}/tmp" >"$temp" || ! mv "$temp" "$fpm_conf"; then
+    rm -f "$temp"
+    printf "${MSG[site_php.pool_failed]}\n" "${RED}$fpm_conf${WHITE}"
+    return 1
+  fi
+
+  if ! disable_site_php_default "$dir" "${4:-}"; then
+    rollback_site_php_pool "$fpm_conf" ""
+    return 1
+  fi
+  printf '%s\n' "${MSG[site_php.pool_done]}"
+}
+
+rollback_site_php_pool() {
+  local pool="$1" backup="$2" default_conf="${2%/*}/www.conf"
+  if [[ -n "$backup" ]]; then
+    if [[ -e "$default_conf" ]] || ! mv "$backup" "$default_conf"; then
+      printf "${MSG[common.restore_failed]}\n" "${RED}$default_conf${WHITE}"
+      return 1
+    fi
+    printf "${MSG[site_php.pool_restored]}\n" "${YELLOW}$default_conf${WHITE}"
+  fi
+  if [[ -n "$pool" && -f "$pool" ]]; then
+    if ! rm -f "$pool"; then
+      printf "${MSG[common.remove_file]}\n" "${RED}$pool${WHITE}"
+      return 1
+    fi
+    printf "${MSG[site_php.pool_removed]}\n" "${YELLOW}$pool${WHITE}"
   fi
 }
 
 function update_site_php_conf() {
-  local conf_file="$1"
-  local selected_php="$2"
-  local backup_file="${conf_file}.bak"
+  local conf_file="$1" selected_php="$2" backup_file="$1.bak"
+  local -n updated="$3"
+  local sockets rc=0
 
   [[ -f "$conf_file" ]] || return 0
+  sockets="$(grep -oE '/var/opt/remi/php[0-9]{2}/run/php-fpm/' "$conf_file")" || rc=$?
+  ((rc < 2)) || return 1
+  if [[ ! "${sockets//$selected_php/}" =~ php[0-9]{2} ]]; then
+    printf "${MSG[site_php.unchanged]}\n" "${YELLOW}$conf_file${WHITE}"
+    return 0
+  fi
 
   cp "$conf_file" "$backup_file" || return 1
-
+  updated+=("$conf_file")
   sed -i -r "s|/var/opt/remi/php[0-9][0-9]/run/php-fpm/|/var/opt/remi/${selected_php}/run/php-fpm/|g" "$conf_file" || return 1
+  printf "${MSG[site_php.changed]}\n" "$conf_file" "${GREEN}$selected_php${WHITE}"
+  printf "${MSG[common.backup_file]}\n" "${backup_file%/*}/${YELLOW}${backup_file##*/}${WHITE}"
+}
 
-  if cmp -s "$conf_file" "$backup_file"; then
-    echo -e " Замен в файле ${RED}${conf_file}${WHITE} не произведено."
-    rm "$backup_file" || return 1
-  else
-    echo -e "Версия PHP в файле ${conf_file} изменена на ${GREEN}${selected_php}${WHITE}."
-    echo -e "Сохранен предыдущий конфиг: $(highlight_path_basename "$backup_file")"
-  fi
+rollback_site_php_configs() {
+  local file
+  for file in "$@"; do
+    if cp "$file.bak" "$file"; then
+      printf "${MSG[site_php.restored]}\n" "${YELLOW}$file${WHITE}"
+    else
+      printf "${MSG[common.restore_failed]}\n" "${RED}$file${WHITE}"
+    fi
+  done
 }
 
 php_cron_matches_site_path() {
@@ -137,7 +297,7 @@ check_site_php_cron() {
   [[ "$username" == root ]] || owners+=(root)
   site_root="$(realpath -ms -- "${site_parent}/${site_name}")" || return 1
   echo
-  echo -e "Проверяем CRON для ${GREEN}${site_root}${WHITE}. PHP в конфигурации сайта: ${YELLOW}${selected_php}${WHITE}."
+  printf "${MSG[site_php.cron_check]}\n" "${GREEN}$site_root${WHITE}" "${YELLOW}$selected_php${WHITE}"
 
   for owner in "${owners[@]}"; do
     cron_status=0
@@ -147,7 +307,7 @@ check_site_php_cron() {
         continue
       fi
       read_errors=1
-      echo -e "Не удалось прочитать CRON пользователя ${YELLOW}${owner}${WHITE}:"
+      printf "${MSG[site_php.cron_read_failed]}\n" "${YELLOW}$owner${WHITE}"
       printf '  %s\n' "$cron_content"
       continue
     fi
@@ -170,153 +330,112 @@ check_site_php_cron() {
       [[ -n "$versions" ]] || continue
       if ((owner_has_matches == 0)); then
         echo
-        echo -e "Возможно требуют обновления задания CRON пользователя ${YELLOW}${owner}${WHITE}:"
+        printf "${MSG[site_php.cron_matches]}\n" "${YELLOW}$owner${WHITE}"
         affected_owners+=("$owner")
         owner_has_matches=1
       fi
-      printf '  Строка %s, PHP %s:\n    %s\n' "$line_number" "$versions" "$line"
+      printf "  ${MSG[site_php.cron_line]}\n    %s\n" "$line_number" "$versions" "$line"
     done <<< "$cron_content"
   done
 
   if ((${#affected_owners[@]} == 0)); then
     if ((read_errors == 0)); then
-      echo "В crontab владельца сайта и root прямые вызовы PHP для этого пути с другой версией не найдены."
+      printf '%s\n' "${MSG[site_php.cron_none]}"
     fi
     return 0
   fi
   echo
   if cli_bin="$(get_site_php_bin "$site_name")"; then
-    echo -e "Для выбранной версии PHP используйте: ${GREEN}${cli_bin}${WHITE}."
+    printf "${MSG[site_php.cron_cli]}\n" "${GREEN}$cli_bin${WHITE}"
   else
-    echo -e "CLI для ${YELLOW}${selected_php}${WHITE} не найден. Проверьте установку перед изменением заданий."
+    printf "${MSG[site_php.cron_no_cli]}\n" "${YELLOW}$selected_php${WHITE}"
   fi
-  echo "Проверьте найденные строки: команда может вызывать несколько сайтов или скрипт-обёртку."
+  printf '%s\n' "${MSG[site_php.cron_review]}"
   for owner in "${affected_owners[@]}"; do
-    menu_items+=("Открыть CRON пользователя ${owner}")
+    menu_items+=("$(printf "${MSG[site_php.cron_open]}" "$owner")")
   done
-  menu_items+=("Продолжить")
+  menu_items+=("${MSG[common.continue]}")
   while true; do
-    vertical_menu current 2 0 60 "default=${#affected_owners[@]}" "${menu_items[@]}"
-    choice=$?
+    choice=0
+    vertical_menu current 2 0 60 "default=${#affected_owners[@]}" "${menu_items[@]}" || choice=$?
     ((choice < ${#affected_owners[@]})) || return 0
     owner="${affected_owners[$choice]}"
     if ! crontab -e -u "$owner"; then
-      echo -e "Не удалось открыть CRON пользователя ${YELLOW}${owner}${WHITE}."
+      printf "${MSG[site_php.cron_edit_failed]}\n" "${YELLOW}$owner${WHITE}"
     fi
   done
 }
 
 function change_php_version() {
-  echo
-  local path="$2"
-  local site_name="$1" # Имя сайта
-  local username
-  local php_version
-  if [[ -f "/etc/httpd/conf.d/$site_name.conf" ]]; then
+  local site_name="$1" path="$2" username php_version selected_php php_mode
+  local pool_file pending_pool="" disabled_www="" suffix conf_file rc=0
+  local -a changed_files=()
 
-    php_version=$(get_site_php_version "$site_name")
-    if [[ -z "$php_version" ]]; then
-      echo -e "Сайт ${GREEN}${site_name}${WHITE} не использует ${GREEN}PHP-FPM${WHITE}."
-      echo "Смена версии PHP для этого сайта недоступна."
-      echo "Никаких изменений не произведено."
-      return
-    fi
+  site_php_user "$path" username || return 1
+  if [[ -z "$site_name" || "$site_name" == */* || ! -f "/etc/httpd/conf.d/$site_name.conf" ]]; then
+    printf "${MSG[site_php.missing]}\n" "${RED}$site_name${WHITE}"
+    printf '%s\n' "${MSG[common.no_changes]}"
+    return 1
+  fi
+  if ! php_version="$(get_site_php_version "$site_name")"; then
+    printf "${MSG[site_php.unavailable]}\n" "${YELLOW}$site_name${WHITE}"
+    printf '%s\n' "${MSG[common.no_changes]}"
+    return 1
+  fi
 
-    echo -e "Сайт ${GREEN}${site_name}${WHITE} использует ${GREEN}${php_version}${WHITE}"
-    username=$(echo "$path" | cut -d'/' -f4)
-    mapfile -t installed_versions < <(rpm -qa | grep php | grep -oP 'php[0-9]{2}' | sort -r | uniq)
-    echo
-    echo -e "Выберите нужную версию ${GREEN}PHP${WHITE} из доступных."
-    echo
-    vertical_menu "current" 1 0 10 "${installed_versions[@]}"
-    local ret=$?
-    if ((ret == 255)); then
-      echo -e "Никаких изменений в конфигурации ${RED}не производилось${WHITE}!"
-      vertical_menu "current" 2 0 5 "Нажмите Enter"
-      return
-    fi
-    local selected_php=${installed_versions[${ret}]}
-    if [[ ! -f "/etc/opt/remi/${selected_php}/php-fpm.d/${username}.conf" ]]; then
-      # Если пул для этой версии PHP еще не был создан, то создаем
-      echo
-      echo -e "Выберите режим работы PHP для пользователя ${GREEN}${username}${WHITE}:"
-      vertical_menu "current" 2 0 5 "ondemand - оптимально расходует память" "dynamic - более оперативно реагирует на запросы"
-      ret=$?
-      echo -e ${CURSORUP}${ERASEUNTILLENDOFLINE}
-      local php_mode
-      if ((ret == 0)); then
-        php_mode="ondemand"
-      else
-        php_mode="dynamic"
+  printf "\n${MSG[site_php.current]}\n" "${GREEN}$site_name${WHITE}" "${GREEN}$php_version${WHITE}"
+  select_site_php_version selected_php || rc=$?
+  if ((rc != 0)); then
+    printf '%s\n' "${MSG[common.no_changes]}"
+    ((rc == 2)) && return 0
+    return 1
+  fi
+
+  pool_file="/etc/opt/remi/${selected_php}/php-fpm.d/${username}.conf"
+  if [[ ! -f "$pool_file" ]]; then
+    select_site_php_mode "$username" php_mode || return 0
+    create_php_fpm_pool "$selected_php" "$username" "$php_mode" disabled_www || return 1
+    if site_php_confirm_restart "$selected_php"; then
+      if ! site_php_check_fpm "$selected_php" || ! site_php_restart_fpm "$selected_php"; then
+        rollback_site_php_pool "$pool_file" "$disabled_www"
+        return 1
       fi
-
-      create_php_fpm_pool "$selected_php" "$username" "$php_mode"
-
-      echo -e "Перезапускаем ${GREEN}${selected_php}-php-fpm${WHITE} для активации версии ${GREEN}${selected_php}${WHITE}?"
-      if vertical_menu "current" 2 0 5 "Да" "Нет"; then
-        if /opt/remi/${selected_php}/root/usr/sbin/php-fpm -t; then
-          if systemctl restart "${selected_php}-php-fpm"; then
-            echo -e "Версия ${GREEN}${selected_php}${WHITE} корректно перезапущена."
-            echo
-          else
-            echo
-            echo -e "Ошибка при перезапуске ${RED}${selected_php}-php-fpm${WHITE}. Проверьте журналы для диагностики."
-            echo
-          fi
-        else
-          echo
-          echo -e "Версия ${RED}${selected_php}${WHITE} имеет проблемы в конфигурационных файлах."
-          echo -e "Сервис ${RED}не был перезапущен${WHITE} и продолжает работать."
-          echo
-          systemctl status "${selected_php}-php-fpm"
-        fi
-      else
-        echo -e "${RED}${selected_php}-php-fpm${WHITE} перезапущен не был. Не забудьте потом перезапустить его самостоятельно."
-      fi
-
-    fi
-    update_site_php_conf "/etc/httpd/conf.d/${site_name}.conf" "$selected_php" || return 1
-    update_site_php_conf "/etc/httpd/conf.d/${site_name}-ssl.conf" "$selected_php" || return 1
-    update_site_php_conf "/etc/httpd/conf.d/${site_name}-le-ssl.conf" "$selected_php" || return 1
-    update_site_php_conf "/etc/httpd/conf.d/${site_name}-selectel-ssl.conf" "$selected_php" || return 1
-    if [[ -f "/etc/opt/remi/${selected_php}/php-fpm.d/www.conf" ]]; then
-      mv "/etc/opt/remi/${selected_php}/php-fpm.d/www.conf" "/etc/opt/remi/${selected_php}/php-fpm.d/www.conf.old"
-    fi
-    echo
-    echo -e -n "Перезапускаем apache для активации сайта ${LRED}${site_name}${WHITE}?"
-        # Проверяем, а не punycode ли?
-    if [[ "$site_name" =~ (xn\-\-) ]]
-    then
-        echo -e -n " (${GREEN}$(idn2 -d "$site_name")${WHITE})"
-        echo
+      disabled_www=""
     else
-        echo
-    fi
-    if vertical_menu "current" 2 0 5 "Да" "Нет"; then
-      if apachectl configtest; then
-        if systemctl reload httpd; then
-          echo "Сервер apache перезагружен"
-        else
-          echo "Не удалось перезагрузить сервер apache. Проверьте журналы для диагностики."
-        fi
-      else
-        echo "Сервер не был перезагружен"
-      fi
-    else
-      echo "Сервер apache перезапущен не был. Не забудьте потом перезапустить его самостоятельно."
-    fi
-    if [[ "$selected_php" != "$php_version" ]]; then
-      check_site_php_cron "$site_name" "$path" "$username" "$selected_php" || return 1
+      pending_pool="$pool_file"
+      printf "${MSG[site_php.restart_later]}\n" "${YELLOW}$selected_php-php-fpm${WHITE}"
     fi
   else
-    echo -e "Сайт(vhost) ${RED}${site_name}${WHITE} не существует."
-    echo -e "Вначале создайте сайт (vhost)."
-    echo -e "Никаких изменений не произведено."
+    disable_site_php_default "${pool_file%/*}" disabled_www || return 1
+  fi
+
+  for suffix in '' -ssl -le-ssl -selectel-ssl; do
+    conf_file="/etc/httpd/conf.d/${site_name}${suffix}.conf"
+    if ! update_site_php_conf "$conf_file" "$selected_php" changed_files; then
+      printf "${MSG[site_php.update_failed]}\n" "${RED}$conf_file${WHITE}"
+      rollback_site_php_configs "${changed_files[@]}"
+      rollback_site_php_pool "$pending_pool" "$disabled_www"
+      return 1
+    fi
+  done
+
+  if site_php_confirm_reload "$site_name"; then
+    if ! site_php_check_apache || ! site_php_reload_apache; then
+      rollback_site_php_configs "${changed_files[@]}"
+      rollback_site_php_pool "$pending_pool" "$disabled_www"
+      return 1
+    fi
+  else
+    printf '%s\n' "${MSG[site_php.reload_later]}"
+  fi
+  if [[ "$selected_php" != "$php_version" ]]; then
+    check_site_php_cron "$site_name" "$path" "$username" "$selected_php" || return 1
   fi
 }
 
-# Если идет прямой вызов - выполняем функцию. Если идет подключение через source - то ничего не делаем
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    change_php_version "$1" "$2"
-    vertical_menu "current" 2 0 5 "Нажмите Enter"
- fi
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  status=0
+  change_php_version "${1:-}" "${2:-}" || status=$?
+  vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
+  exit "$status"
+fi

@@ -3,9 +3,8 @@
 
 RISH_HOME="${RISH_HOME:-/root/rish}"
 
-source "${RISH_HOME}/windows.sh"
-source "${RISH_HOME}/create_site.sh"
-source "${RISH_HOME}/scripts/site_helpers.sh"
+# shellcheck source=create_site.sh
+source "${RISH_HOME}/create_site.sh" || { return 1 2>/dev/null || exit 1; }
 
 GREEN="${GREEN:-$'\033[0;32m'}"
 RED="${RED:-$'\033[0;31m'}"
@@ -147,21 +146,6 @@ function format_document_root_label() {
   else
     printf '/%s' "${document_root#/}"
   fi
-}
-
-function format_site_name_label() {
-  local name="$1"
-  local decoded_name
-
-  if [[ "$name" =~ (^|\.)xn-- ]]; then
-    decoded_name="$(idn2 -d "$name" 2>/dev/null)"
-    if [[ -n "$decoded_name" && "$decoded_name" != "$name" ]]; then
-      printf '%s (%s)' "$name" "$decoded_name"
-      return 0
-    fi
-  fi
-
-  printf '%s' "$name"
 }
 
 function format_php_label() {
@@ -727,56 +711,13 @@ function can_use_existing_target_site() {
 }
 
 function select_clone_php_version() {
-  local preferred="$1"
-  local choice selected_php
-  local -a installed_versions=()
-
-  mapfile -t installed_versions < <(rpm -qa | grep php | grep -oP 'php[0-9]{2}' | sort -r | uniq)
-  if (( ${#installed_versions[@]} == 0 )); then
-    echo -e "Установленные версии PHP не найдены."
-    return 1
-  fi
-
-  if [[ -n "$preferred" ]]; then
-    local i
-    for i in "${!installed_versions[@]}"; do
-      if [[ "${installed_versions[$i]}" == "$preferred" ]]; then
-        echo -e "Используем PHP как на источнике: ${GREEN}${preferred}${WHITE}"
-        CLONE_LOCAL_PHP="$preferred"
-        return 0
-      fi
-    done
-    echo -e "PHP ${YELLOW}${preferred}${WHITE} найден на источнике, но не установлен на текущем сервере."
-  fi
-
-  echo
-  echo -e "Выберите версию ${GREEN}PHP${WHITE} для целевого сайта."
-  vertical_menu "current" 1 0 10 "${installed_versions[@]}"
-  choice=$?
-  if (( choice == 255 )); then
-    return 1
-  fi
-  selected_php="${installed_versions[$choice]}"
-  echo -e "${CURSORUP}${ERASEUNTILLENDOFLINE}Выбрана версия ${GREEN}${selected_php}${WHITE} для целевого сайта."
-  CLONE_LOCAL_PHP="$selected_php"
+  select_site_php_version CLONE_LOCAL_PHP "$1"
 }
 
 function select_clone_php_mode() {
-  local pool_file="/etc/opt/remi/${CLONE_LOCAL_PHP}/php-fpm.d/${CLONE_LOCAL_USER}.conf"
-  local choice
-
   CLONE_PHP_MODE="ondemand"
-  if [[ -f "$pool_file" ]]; then
-    return 0
-  fi
-
-  echo
-  echo -e "Выберите режим работы PHP для пользователя ${GREEN}${CLONE_LOCAL_USER}${WHITE}:"
-  vertical_menu "current" 2 0 5 "ondemand - оптимально расходует память" "dynamic - более оперативно реагирует на запросы"
-  choice=$?
-  if (( choice == 1 )); then
-    CLONE_PHP_MODE="dynamic"
-  fi
+  [[ ! -f "/etc/opt/remi/${CLONE_LOCAL_PHP}/php-fpm.d/${CLONE_LOCAL_USER}.conf" ]] || return 0
+  select_site_php_mode "$CLONE_LOCAL_USER" CLONE_PHP_MODE
 }
 
 function normalize_clone_exclude_dir() {
@@ -1076,7 +1017,7 @@ function clone_site_validate_core_params() {
   fi
 
   if [[ "${CLONE_PHP_MODE:-ondemand}" != "ondemand" && "${CLONE_PHP_MODE:-ondemand}" != "dynamic" ]]; then
-    echo -e "Режим PHP-FPM ${RED}некорректный${WHITE}: ${CLONE_PHP_MODE:-ondemand}"
+    printf "${MSG[site_php.invalid_mode]}\n" "${RED}${CLONE_PHP_MODE:-ondemand}${WHITE}"
     return 1
   fi
 }
@@ -1125,12 +1066,21 @@ function clone_site_prepare_target() {
     else
       return 1
     fi
-  elif [[ -d "$CLONE_LOCAL_SITE_ROOT" ]] && ! is_directory_empty "$CLONE_LOCAL_SITE_ROOT"; then
-    handle_non_empty_target_site_root "$CLONE_LOCAL_SITE_ROOT" || return 1
   elif [[ "${CLONE_CREATE_SITE:-1}" != "1" ]]; then
     echo -e "Целевой vhost ${RED}/etc/httpd/conf.d/${CLONE_LOCAL_SITE}.conf${WHITE} не найден."
     echo "Политика core запрещает создавать новый сайт."
     return 1
+  else
+    # До возможной очистки папки пользователь ещё может отменить выбор PHP.
+    site_php_user "$CLONE_LOCAL_PATH" CLONE_LOCAL_USER || return 1
+    if [[ "${1:-}" == interactive ]]; then
+      select_clone_php_version "$CLONE_REMOTE_PHP_VERSION" || return 1
+      select_clone_php_mode || return 1
+    fi
+    check_site_php_installation "${CLONE_LOCAL_PHP:-}" || return 1
+    if [[ -d "$CLONE_LOCAL_SITE_ROOT" ]] && ! is_directory_empty "$CLONE_LOCAL_SITE_ROOT"; then
+      handle_non_empty_target_site_root "$CLONE_LOCAL_SITE_ROOT" || return 1
+    fi
   fi
 
   CLONE_TARGET_PREPARED=1
@@ -1147,13 +1097,8 @@ function clone_site_create_or_reuse_target() {
     return 0
   fi
 
-  if [[ ! "${CLONE_LOCAL_PHP:-}" =~ ^php[0-9]{2}$ ]]; then
-    echo -e "Версия PHP для целевого сайта ${RED}некорректная${WHITE}: ${CLONE_LOCAL_PHP:-}"
-    return 1
-  fi
-
   echo
-  echo -e "Создаем сайт ${GREEN}$(format_site_name_label "$CLONE_LOCAL_SITE")${WHITE}."
+  printf "${MSG[create_site.creating]}\n" "${GREEN}$(format_site_name_label "$CLONE_LOCAL_SITE")${WHITE}"
   if ! create_site_core "$CLONE_LOCAL_SITE" "$CLONE_LOCAL_PATH" "$CLONE_LOCAL_PHP" "$CLONE_REMOTE_DOCUMENT_ROOT_REL" "$CLONE_PHP_MODE" "$CLONE_RESTART_PHP_FPM" "$CLONE_RELOAD_APACHE" "$CLONE_UPDATE_HOTLIST"; then
     echo -e "Создание целевого сайта ${RED}${CLONE_LOCAL_SITE}${WHITE} не удалось. Перенос файлов не выполнялся."
     return 1
@@ -1272,11 +1217,6 @@ function clone_site_interactive() {
   local target_php_label
   local target_php_full_version
 
-  if [[ -f "${RISH_HOME}/rish_config.sh" ]]; then
-    # shellcheck disable=SC1091
-    source "${RISH_HOME}/rish_config.sh"
-  fi
-
   if [[ "$mode" == "Mysql" ]]; then
     echo "Клонируем только базу данных."
   fi
@@ -1322,11 +1262,9 @@ function clone_site_interactive() {
     select_clone_exclude_dirs || return 1
   fi
 
-  clone_site_prepare_target || return 1
+  clone_site_prepare_target interactive || return 1
 
   if [[ "$CLONE_USE_EXISTING_TARGET" -eq 0 ]]; then
-    select_clone_php_version "$CLONE_REMOTE_PHP_VERSION" || return 1
-    select_clone_php_mode || return 1
     target_php_label="$CLONE_LOCAL_PHP"
     target_php_full_version="$(get_local_php_full_version "$CLONE_LOCAL_PHP")"
   else

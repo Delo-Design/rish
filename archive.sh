@@ -1376,15 +1376,14 @@ function restore_site() {
   # Один и тот же мастер создания сайта используется для обоих источников.
   # Создание vhost завершается до очистки или распаковки файлов.
   if [[ "$skip_create" -eq 0 ]]; then
-    source /root/rish/create_site.sh || return 1
-    create_site "$site_guess" "$site_path"
-    ret=$?
+    # shellcheck source=create_site.sh
+    source "$SCRIPT_DIR/create_site.sh" || return 1
+    ret=0
+    create_site "$site_guess" "$site_path" || ret=$?
     if [[ "$ret" -ne 0 && "$ret" -ne 2 ]]; then
       return 1
     fi
-    # Старый мастер может вернуть 0 при Esc в выборе PHP: без vhost
-    # восстановление всё равно не должно начинать запись файлов.
-    restore_site_find_config "$site_name" || { echo "Сайт не был создан. Восстановление прервано."; return 1; }
+    restore_site_find_config "$site_name" || { printf '%s\n' "${MSG[create_site.restore_aborted]}"; return 1; }
     conf_file="$RESTORE_SITE_CONF"
   fi
   target_path="${site_path}/${site_name}"

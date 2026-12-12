@@ -1,6 +1,12 @@
 # shellcheck shell=bash disable=SC2034,SC2154
 MSG[common.yes]='Да'
 MSG[common.no]='Нет'
+MSG[common.continue]='Продолжить'
+MSG[common.no_changes]='Изменений нет.'
+MSG[common.invalid_parameter]='Некорректное значение параметра %s: %s.'
+MSG[common.load_failed]='Не удалось подключить скрипт %s.'
+MSG[common.remove_file]='Не удалось удалить файл %s.'
+MSG[common.restore_failed]='Не удалось восстановить файл %s.'
 MSG[common.exit]='Выйти'
 MSG[common.cancel]='Отмена'
 MSG[common.continue_question]='Продолжить?'
