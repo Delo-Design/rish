@@ -16,22 +16,22 @@ rish_https_paths() {
 rish_https_file_safe() {
   local file="$1" prefix
   if [[ -L "$file" || ! -f "$file" || "$file" == *$'\t'* || "$file" == *$'\n'* || "$file" == *$'\r'* ]]; then
-    echo "Нужен обычный файл конфигурации без символической ссылки: ${file}" >&2
+    printf -- "${MSG[tls.file.regular]}\n" "${file}" >&2
     return 1
   fi
   if [[ "$(stat -c %h -- "$file")" != 1 ]]; then
-    echo "Файл имеет жёсткие ссылки: ${file}" >&2
+    printf -- "${MSG[tls.file.hard_links]}\n" "${file}" >&2
     return 1
   fi
   prefix=$(head -c 3 -- "$file" | od -An -tx1 | tr -d ' \n')
   if [[ "$prefix" == efbbbf ]] || ! (set -o pipefail; iconv -f UTF-8 -t UTF-8 "$file" | cat >/dev/null); then
-    echo "Требуется UTF-8 без BOM: ${file}" >&2
+    printf -- "${MSG[tls.file.encoding]}\n" "${file}" >&2
     return 1
   fi
   # Both commands only read the configuration.
   # shellcheck disable=SC2094
   if ! tr -d '\000' <"$file" | cmp -s -- "$file" -; then
-    echo "В конфигурации обнаружены нулевые байты: ${file}" >&2
+    printf -- "${MSG[tls.file.null_bytes]}\n" "${file}" >&2
     return 1
   fi
 }
@@ -40,14 +40,24 @@ rish_https_parse() {
   local action="$1" file="$2" mode="$3" scope="$4" targets="$5" site_name="$6" terminated=0
   [[ "$(tail -c 1 -- "$file" | od -An -tx1 | tr -d ' \n')" != 0a ]] || terminated=1
   awk -v action="$action" -v mode="$mode" -v scope="$scope" -v targets="$targets" \
-    -v site_name="$site_name" -v terminated="$terminated" '
+    -v site_name="$site_name" -v terminated="$terminated" \
+    -v err_title="${MSG[tls.parse.error]}" \
+    -v err_damaged_block="${MSG[tls.parse.damaged_block]}" \
+    -v err_nested="${MSG[tls.parse.nested]}" \
+    -v err_unmatched="${MSG[tls.parse.unmatched]}" \
+    -v err_outside_https="${MSG[tls.parse.outside_https]}" \
+    -v err_ambiguous="${MSG[tls.parse.ambiguous]}" \
+    -v err_virtual_host="${MSG[tls.parse.virtual_host]}" \
+    -v err_server_name="${MSG[tls.parse.server_name]}" \
+    -v err_multiple_names="${MSG[tls.parse.multiple_names]}" \
+    -v err_unclosed="${MSG[tls.parse.unclosed]}" '
     function trim(value) {
       sub(/^[ \t\r]+/, "", value)
       sub(/[ \t\r]+$/, "", value)
       return value
     }
     function fail(message) {
-      print "Ошибка HTTPS: " message " (" FILENAME ":" NR ")" > "/dev/stderr"
+      print err_title ": " message " (" FILENAME ":" NR ")" > "/dev/stderr"
       failed = 1
       exit 1
     }
@@ -60,11 +70,11 @@ rish_https_parse() {
       lines[NR] = $0
       text = trim($0)
       if (text == begin_marker) {
-        if (!inside || marker) fail("повреждён блок RISH")
+        if (!inside || marker) fail(err_damaged_block)
         marker = NR
       } else if (text == end_marker) {
         if (!marker || NR != marker + 2 || trim(lines[marker + 1]) != policy)
-          fail("повреждён блок RISH")
+          fail(err_damaged_block)
         for (i = marker; i <= NR; i++) managed[i] = 1
         host_managed = 1
         marker = 0
@@ -74,7 +84,7 @@ rish_https_parse() {
       sub(/[ \t]+#.*/, "", clean)
       lower = tolower(clean)
       if (lower ~ /^<virtualhost[ \t]+[^>]+>$/) {
-        if (inside) fail("вложенный VirtualHost")
+        if (inside) fail(err_nested)
         inside = 1
         start = NR
         name = ""
@@ -83,11 +93,11 @@ rish_https_parse() {
         custom = 0
         host_managed = 0
       } else if (lower == "</virtualhost>") {
-        if (!inside || marker) fail("непарный VirtualHost или блок RISH")
-        if (host_managed && !ssl) fail("блок RISH вне HTTPS VirtualHost")
+        if (!inside || marker) fail(err_unmatched)
+        if (host_managed && !ssl) fail(err_outside_https)
         host_count++
         key = name == "" ? "@" FILENAME ":" start : name
-        if (key == "all" || key ~ /[ \t\r\n]/) fail("неоднозначное имя сайта")
+        if (key == "all" || key ~ /[ \t\r\n]/) fail(err_ambiguous)
         eligible = ssl && name != "" && tolower(name) == tolower(site_name)
         if (eligible && action == "inventory") {
           names = key (aliases == "" ? "" : ", " aliases)
@@ -101,15 +111,15 @@ rish_https_parse() {
         }
         inside = 0
       } else if (lower ~ /^<\/?virtualhost([ \t>]|$)/) {
-        fail("неподдерживаемая запись VirtualHost")
+        fail(err_virtual_host)
       } else if (inside) {
         count = split(clean, fields, /[ \t]+/)
         directive = tolower(fields[1])
         if (directive == "servername") {
-          if (count != 2) fail("неподдерживаемая запись ServerName")
+          if (count != 2) fail(err_server_name)
           value = fields[2]
           gsub(/^"|"$/, "", value)
-          if (name != "" && name != value) fail("несколько ServerName в VirtualHost")
+          if (name != "" && name != value) fail(err_multiple_names)
           name = value
         } else if (directive == "serveralias") {
           for (i = 2; i <= count; i++) aliases = aliases (aliases == "" ? "" : ", ") fields[i]
@@ -123,7 +133,7 @@ rish_https_parse() {
     END {
       if (failed) exit 1
       if (inside || marker) {
-        print "Ошибка HTTPS: незакрытый VirtualHost или блок RISH (" FILENAME ")" > "/dev/stderr"
+        print err_title ": " err_unclosed " (" FILENAME ")" > "/dev/stderr"
         exit 1
       }
       if (action != "render") exit
@@ -148,11 +158,11 @@ rish_https_config_tool() {
   local -A site_files=()
   for command_name in awk iconv stat; do
     command -v "$command_name" >/dev/null 2>&1 || {
-      echo "Не найдена команда: ${command_name}" >&2
+      printf -- "${MSG[tls.command_missing]}\n" "${command_name}" >&2
       return 1
     }
   done
-  [[ -d "$directory" ]] || { echo "Каталог конфигураций не найден: ${directory}" >&2; return 1; }
+  [[ -d "$directory" ]] || { printf -- "${MSG[tls.file.directory_missing]}\n" "${directory}" >&2; return 1; }
   if [[ "$action" == plan ]]; then
     : >"${workdir}/manifest" || return 1
     : >"${workdir}/targets" || return 1
@@ -186,7 +196,7 @@ rish_https_config_tool() {
     backup="${file}.bak"
     if [[ -e "$backup" || -L "$backup" ]]; then
       if [[ -L "$backup" || ! -f "$backup" || "$(stat -c %h -- "$backup")" != 1 ]]; then
-        echo "Небезопасная резервная копия: ${backup}" >&2
+        printf -- "${MSG[tls.file.unsafe_backup]}\n" "${backup}" >&2
         return 1
       fi
     fi
@@ -194,7 +204,7 @@ rish_https_config_tool() {
     index=$((index + 1))
   done
   if [[ "$action" == plan && ! -s "${workdir}/targets" ]]; then
-    echo "Подходящие HTTPS-сайты не найдены." >&2
+    printf '%s\n' "${MSG[tls.no_targets]}" >&2
     return 1
   fi
 }
@@ -235,8 +245,8 @@ rish_https_versions_supported() {
       return 0
     fi
   fi
-  echo "Для режима совместимости нужны Apache 2.4.42+ или EL8 mod_ssl 2.4.37-41+ и OpenSSL 1.1.1+." >&2
-  echo "Обновите штатные пакеты сервера." >&2
+  printf '%s\n' "${MSG[tls.versions]}" >&2
+  printf '%s\n' "${MSG[tls.update_packages]}" >&2
   return 1
 }
 
@@ -248,8 +258,8 @@ rish_https_check_base_vhost() {
       base_file="${BASH_REMATCH[1]}" base_line="${BASH_REMATCH[2]}"
       while IFS=$'\t' read -r file opening_line; do
         if [[ "$file" -ef "$base_file" && "$opening_line" == "$base_line" ]]; then
-          echo "Этот сайт — базовый HTTPS-хост. Изменение может повлиять на другие HTTPS-блоки." >&2
-          echo "Режим HTTPS не изменён." >&2
+          printf '%s\n' "${MSG[tls.base_host]}" >&2
+          printf '%s\n' "${MSG[tls.not_changed]}" >&2
           return 1
         fi
       done <"$targets"
@@ -263,23 +273,23 @@ rish_https_apply() (
   local -a files=() previous_backups=() touched=()
   [[ "$mode" == compatibility || "$mode" == standard ]] && [[ -n "$scope" ]] || return 1
   if [[ "${RISH_HTTPS_TEST_MODE:-0}" != 1 && "$EUID" != 0 ]]; then
-    echo "Изменять режим HTTPS может только root." >&2
+    printf '%s\n' "${MSG[tls.root_required]}" >&2
     return 1
   fi
   for command_name in awk iconv stat flock apachectl systemctl httpd openssl; do
     command -v "$command_name" >/dev/null 2>&1 || {
-      echo "Не найдена команда: ${command_name}" >&2
+      printf -- "${MSG[tls.command_missing]}\n" "${command_name}" >&2
       return 1
     }
   done
   rish_https_paths
   exec {lock_fd}>"$RISH_HTTPS_LOCK" || return 1
   if ! flock -n "$lock_fd"; then
-    echo "Сейчас уже выполняется изменение режима HTTPS." >&2
+    printf '%s\n' "${MSG[tls.busy]}" >&2
     return 1
   fi
   if ! systemctl is-active --quiet httpd; then
-    echo "Apache не запущен. Сначала запустите его; режим HTTPS не изменён." >&2
+    printf '%s\n' "${MSG[tls.apache.inactive]}" >&2
     return 1
   fi
   rish_https_versions_supported "$mode" || return 1
@@ -309,14 +319,14 @@ rish_https_apply() (
         elif systemctl is-active --quiet httpd; then
           systemctl reload httpd || rollback_failed=1
         else
-          echo "Apache остаётся остановленным; автоматический запуск не выполняется." >&2
+          printf '%s\n' "${MSG[tls.rollback.stopped]}" >&2
         fi
       fi
       if ((rollback_failed == 1)); then
-        echo "Не удалось полностью восстановить конфигурацию Apache. Копии сохранены: ${workdir}" >&2
+        printf -- "${MSG[tls.rollback.failed]}\n" "${workdir}" >&2
         return 1
       fi
-      echo "Исходные конфигурации и резервные копии восстановлены." >&2
+      printf '%s\n' "${MSG[tls.rollback.restored]}" >&2
     fi
     rm -rf -- "$workdir"
     return "$result"
@@ -328,7 +338,7 @@ rish_https_apply() (
 
   rish_https_config_tool plan "$RISH_HTTPS_CONFIG_DIR" "$mode" "$scope" "$workdir" "$RISH_HTTPS_WEB_ROOT" || return 1
   if [[ ! -s "${workdir}/manifest" ]]; then
-    echo "Выбранный режим уже применён. Конфигурации и .bak не изменены."
+    printf '%s\n' "${MSG[tls.unchanged]}"
     return 0
   fi
   rish_https_check_base_vhost "${workdir}/targets" || return 1
@@ -336,7 +346,7 @@ rish_https_apply() (
     backup="${file}.bak"
     if [[ -L "$file" || ! -f "$file" || -L "$backup" || ( -e "$backup" && ! -f "$backup" ) ]] ||
        ! cmp -s -- "$file" "${workdir}/original.${index}"; then
-      echo "Конфигурация изменилась во время подготовки: ${file}" >&2
+      printf -- "${MSG[tls.file.changed]}\n" "${file}" >&2
       return 1
     fi
     cp -a -- "$file" "${workdir}/snapshot.${index}" || return 1
@@ -355,7 +365,7 @@ rish_https_apply() (
   for current_index in "${!files[@]}"; do
     file="${files[$current_index]}"
     if [[ -L "$file" || -L "${file}.bak" ]] || ! cmp -s -- "$file" "${workdir}/snapshot.${current_index}"; then
-      echo "Конфигурация изменилась во время подготовки: ${file}" >&2
+      printf -- "${MSG[tls.file.changed]}\n" "${file}" >&2
       return 1
     fi
   done
@@ -364,11 +374,11 @@ rish_https_apply() (
     if [[ -L "$file" || -L "${file}.bak" || ( -e "${file}.bak" && ! -f "${file}.bak" ) ]] ||
        [[ "$(stat -c %h -- "$file")" != 1 ]] ||
        ! cmp -s -- "$file" "${workdir}/snapshot.${current_index}"; then
-      echo "Конфигурация изменилась перед записью: ${file}" >&2
+      printf -- "${MSG[tls.file.changed_before_write]}\n" "${file}" >&2
       return 1
     fi
     if [[ -e "${file}.bak" && "$(stat -c %h -- "${file}.bak")" != 1 ]]; then
-      echo "Небезопасная резервная копия: ${file}.bak" >&2
+      printf -- "${MSG[tls.file.unsafe_backup]}\n" "${file}.bak" >&2
       return 1
     fi
     touched+=("$current_index")
@@ -378,44 +388,44 @@ rish_https_apply() (
   done
   apachectl configtest || return 1
   if ! systemctl is-active --quiet httpd; then
-    echo "Apache был остановлен во время изменения. Автоматический запуск не выполняется." >&2
+    printf '%s\n' "${MSG[tls.apache.stopped]}" >&2
     return 1
   fi
   systemctl reload httpd || return 1
   if ! systemctl is-active --quiet httpd; then
-    echo "После reload Apache не работает." >&2
+    printf '%s\n' "${MSG[tls.apache.reload_failed]}" >&2
     return 1
   fi
   changed=0
-  printf 'Режим HTTPS \033[0;32mприменён\033[0m.\n\n'
-  printf 'Резервные копии:\n  \033[0;32m%s/*.conf.bak\033[0m\n' "$RISH_HTTPS_CONFIG_DIR"
+  printf -- "${MSG[tls.applied]}\n\n" $'\033[0;32m' $'\033[0m'
+  printf '%s\n  \033[0;32m%s/*.conf.bak\033[0m\n' "${MSG[tls.backups]}" "$RISH_HTTPS_CONFIG_DIR"
 )
 
 rish_https_confirm() {
   local mode="$1" scope="$2" names="$3" result
-  local rish_confirm_green='\033[0;32m'
-  local rish_confirm_yellow='\033[0;33m'
-  local rish_confirm_reset='\033[0m'
+  local green=$'\033[0;32m' yellow=$'\033[0;33m' reset=$'\033[0m'
+  local mode_label
   rish_https_paths
   clear
-  echo "Режим HTTPS"
+  printf '%s\n' "${MSG[tls.title]}"
   echo
   if [[ "$scope" == all ]]; then
-    printf 'Сайты: %bвсе HTTPS-сайты RISH%b\n\n' "$rish_confirm_yellow" "$rish_confirm_reset"
+    printf -- "${MSG[tls.confirm.sites]}\n\n" "${yellow}${MSG[tls.confirm.all]}${reset}"
   else
-    printf 'Сайт: %b%s%b\n\n' "$rish_confirm_green" "$names" "$rish_confirm_reset"
+    printf -- "${MSG[tls.confirm.site]}\n\n" "${green}${names}${reset}"
   fi
   if [[ "$mode" == compatibility ]]; then
-    printf 'Режим: %bсовместимость — только TLS 1.2%b\n\n' "$rish_confirm_green" "$rish_confirm_reset"
+    mode_label="${MSG[tls.confirm.compatibility]}"
   else
-    printf 'Режим: %bштатный TLS%b\n\n' "$rish_confirm_green" "$rish_confirm_reset"
+    mode_label="${MSG[tls.confirm.standard]}"
   fi
-  printf 'Резервные копии:\n  %b%s/*.conf.bak%b\n\n' "$rish_confirm_green" "$RISH_HTTPS_CONFIG_DIR" "$rish_confirm_reset"
-  vertical_menu current 2 0 32 default=0 "Отмена" "Применить"
+  printf -- "${MSG[tls.confirm.mode]}\n\n" "${green}${mode_label}${reset}"
+  printf '%s\n  %s\n\n' "${MSG[tls.backups]}" "${green}${RISH_HTTPS_CONFIG_DIR}/*.conf.bak${reset}"
+  vertical_menu current 2 0 32 default=0 "${MSG[common.cancel]}" "${MSG[common.apply]}"
   [[ $? == 1 ]] || return 0
   rish_https_apply "$mode" "$scope"
   result=$?
-  vertical_menu current 2 0 5 "Нажмите Enter"
+  vertical_menu current 2 0 5 "${MSG[common.press_enter]}"
   return "$result"
 }
 
@@ -428,12 +438,12 @@ rish_https_menu() {
 
   while true; do
     clear
-    echo "Режим HTTPS"
+    printf '%s\n' "${MSG[tls.title]}"
     echo
     inventory=$(rish_https_inventory) || return 1
     if [[ -z "$inventory" ]]; then
-      echo "HTTPS-сайты не найдены."
-      vertical_menu "current" 2 0 5 "Нажмите Enter"
+      printf '%s\n' "${MSG[tls.no_sites]}"
+      vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
       return 0
     fi
     site_keys=() site_names=() site_titles=() site_states=()
@@ -443,8 +453,8 @@ rish_https_menu() {
       [[ "$key" != @* ]] || label="${key##*/}"
       case "$state" in
         compatibility) state="TLS 1.2" ;;
-        standard) state="Штатный" ;;
-        custom) state="Свой SSLProtocol" ;;
+        standard) state="${MSG[tls.state.standard]}" ;;
+        custom) state="${MSG[tls.state.custom]}" ;;
       esac
       site_keys+=("$key")
       site_names+=("$names")
@@ -469,7 +479,7 @@ rish_https_menu() {
     # Keep every return code below 255, which vertical_menu reserves for Esc.
     page_end=$((page_start + 250))
     ((page_end <= ${#site_keys[@]})) || page_end=${#site_keys[@]}
-    labels=("TLS 1.2 для всех сайтов" "Штатный режим для всех")
+    labels=("${MSG[tls.menu.compatibility_all]}" "${MSG[tls.menu.standard_all]}")
     for ((site_index=page_start; site_index<page_end; site_index++)); do
       label="${site_titles[$site_index]}"
       if ((${#label} > name_width)); then
@@ -481,14 +491,14 @@ rish_https_menu() {
     previous_index=-1 next_index=-1
     if ((page_start > 0)); then
       previous_index=${#labels[@]}
-      labels+=("Предыдущая страница")
+      labels+=("${MSG[common.previous_page]}")
     fi
     if ((page_end < ${#site_keys[@]})); then
       next_index=${#labels[@]}
-      labels+=("Следующая страница")
+      labels+=("${MSG[common.next_page]}")
     fi
     back_index=${#labels[@]}
-    labels+=("Назад")
+    labels+=("${MSG[common.back]}")
     vertical_menu current_noclear 2 "$height" 5 "default=$selected" "${labels[@]}"
     choice=$?
     if ((choice == 255 || choice == back_index)); then
@@ -527,7 +537,7 @@ rish_https_menu() {
           action_x=2
           action_y=$((VERTICAL_MENU_LAST_Y + VERTICAL_MENU_LAST_HEIGHT + 1))
         fi
-        vertical_menu "$action_y" "$action_x" 0 5 "TLS 1.2" "Штатный режим" "Назад"
+        vertical_menu "$action_y" "$action_x" 0 5 "TLS 1.2" "${MSG[tls.menu.standard]}" "${MSG[common.back]}"
         choice=$?
         case "$choice" in
           0) mode=compatibility ;;
@@ -541,15 +551,20 @@ rish_https_menu() {
 }
 
 rish_https_main() {
-  local script_dir menu_status
+  local RISH_HOME RISH_LANG=ru menu_status
 
-  script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+  RISH_HOME=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P) || return 1
+  if [[ -f "${RISH_HOME}/rish_config.sh" ]]; then
+    source "${RISH_HOME}/rish_config.sh" || return 1
+  fi
+  source "${RISH_HOME}/scripts/i18n.sh" || return 1
+  rish_load_messages common || return 1
   # shellcheck source=../windows.sh
-  source "${script_dir}/../windows.sh" || return 1
-  rish_https_menu
+  source "${RISH_HOME}/windows.sh" || return 1
+  rish_load_messages tls && rish_https_menu
   menu_status=$?
   if ((menu_status != 0)); then
-    vertical_menu "current" 2 0 5 "Нажмите Enter"
+    vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
   fi
   return "$menu_status"
 }
