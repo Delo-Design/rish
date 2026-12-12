@@ -5,7 +5,7 @@ function mariadb_restart() {
   local GREEN=$'\033[0;32m'
   local RED=$'\033[0;31m'
   local WHITE=$'\033[0m'
-  local choice
+  local choice restart_rc
 
   RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
   if [[ -f "${RISH_HOME}/rish_config.sh" ]]; then
@@ -28,8 +28,9 @@ function mariadb_restart() {
   0)
     printf '%s\n' "${MSG[mariadb.restart.starting]}"
     systemctl restart mariadb
+    restart_rc=$?
     sleep 2
-    if systemctl is-active --quiet mariadb; then
+    if systemctl is-active --quiet mariadb && ((restart_rc == 0)); then
       printf -- "${MSG[mariadb.restart.success]}\n" "${GREEN}MariaDB${WHITE}"
     else
       printf '%s: %s\n' "${RED}${MSG[common.error]}${WHITE}" "${MSG[mariadb.restart.failed]}"
