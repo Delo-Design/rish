@@ -190,3 +190,13 @@ MSG[common.folder_permissions]='Check the owner and permissions of directory %s.
 
 MSG[common.unknown_error]='unknown error'
 MSG[common.mib]='MiB'
+
+MSG[common.skip]='Skip'
+MSG[common.path]='Path: %s'
+MSG[common.db_removed]='Dropped database %s.'
+MSG[common.db_remove_failed]='Could not drop database %s.'
+MSG[common.mariadb_version]='MariaDB version: %s'
+MSG[common.password_generate]='Generate a strong password'
+MSG[common.password_manual]='Enter a password manually'
+MSG[common.password_generate_failed]='Could not generate a password.'
+MSG[common.password_change]='Change password'

@@ -190,3 +190,13 @@ MSG[common.folder_permissions]='Проверьте владельца и пра�
 
 MSG[common.unknown_error]='неизвестная ошибка'
 MSG[common.mib]='МиБ'
+
+MSG[common.skip]='Пропустить'
+MSG[common.path]='Путь: %s'
+MSG[common.db_removed]='База данных %s удалена.'
+MSG[common.db_remove_failed]='Не удалось удалить базу данных %s.'
+MSG[common.mariadb_version]='Версия MariaDB: %s'
+MSG[common.password_generate]='Сгенерировать сложный пароль'
+MSG[common.password_manual]='Ввести пароль самостоятельно'
+MSG[common.password_generate_failed]='Не удалось сгенерировать пароль.'
+MSG[common.password_change]='Сменить пароль'

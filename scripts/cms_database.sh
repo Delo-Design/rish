@@ -41,7 +41,7 @@ cms_database_joomla_detect() {
 }
 
 cms_database_joomla_label() {
-  printf '%s' 'Настроить Joomla configuration.php'
+  printf '%s' "${MSG[cms_database.joomla_update]}"
 }
 
 cms_database_joomla_name() {
@@ -87,24 +87,24 @@ cms_database_joomla_update() (
   trap 'exit 143' TERM
   trap 'exit 129' HUP
   if IFS= read -r -d '' password || [[ -z "$password" || "$password" == *[[:cntrl:]]* ]]; then
-    echo 'Новый пароль пуст или содержит недопустимые символы.' >&2
+    printf '%s\n' "${MSG[cms_database.password_invalid]}" >&2
     return 1
   fi
   [[ -f "$config" && ! -L "$config" ]] || return 1
   exec {config_fd}< "$config" || return 1
   if ! flock -n "$config_fd"; then
-    echo 'Конфигурация занята другим процессом.' >&2
+    printf '%s\n' "${MSG[cms_database.config_busy]}" >&2
     return 1
   fi
   if [[ ! "$fingerprint" =~ ^[a-f0-9]{64}$ || "$(sha256sum < "$config")" != "$fingerprint  -" ]]; then
-    echo 'Конфигурация изменилась после выбора сайта; запись отменена.' >&2
+    printf '%s\n' "${MSG[cms_database.config_changed]}" >&2
     return 1
   fi
   temporary="$(mktemp --suffix=.php -- "$site_path/.rish-configuration.XXXXXX")" || return 1
   backup_temporary="$(mktemp --suffix=.php -- "$site_path/.rish-configuration.XXXXXX")" || return 1
   if ! chown --reference="$config" -- "$temporary" "$backup_temporary" ||
     ! chmod 600 -- "$temporary" "$backup_temporary"; then
-    echo 'Не удалось сохранить владельца и права временных файлов.' >&2
+    printf '%s\n' "${MSG[cms_database.temp_permissions]}" >&2
     return 1
   fi
 
@@ -120,41 +120,41 @@ cms_database_joomla_update() (
       line="${BASH_REMATCH[1]}${literal}${BASH_REMATCH[6]}"
     fi
     if ! printf '%s%s' "$line" "$ending"; then
-      echo 'Не удалось записать временную конфигурацию.' >&2
+      printf '%s\n' "${MSG[cms_database.temp_write_failed]}" >&2
       return 1
     fi
     [[ -n "$ending" ]] || break
   done < "$config" > "$temporary"
   if ((matches != 1)); then
-    echo 'В configuration.php нужна ровно одна строка с объявлением $password.' >&2
+    printf -- "${MSG[cms_database.password_field]}\n" "\$password" >&2
     return 1
   fi
   if ! "$php_bin" -n -l < "$temporary" >/dev/null 2>&1; then
-    echo 'После замены пароля обнаружена ошибка синтаксиса PHP; запись отменена.' >&2
+    printf '%s\n' "${MSG[cms_database.syntax_error]}" >&2
     return 1
   fi
   if ! cp -- "$config" "$backup_temporary" ||
     ! chmod 0400 -- "$backup_temporary" ||
     ! chmod --reference="$config" -- "$temporary"; then
-    echo 'Не удалось подготовить резервную копию или сохранить права конфигурации.' >&2
+    printf '%s\n' "${MSG[cms_database.backup_prepare_failed]}" >&2
     return 1
   fi
   if [[ -e /sys/fs/selinux/enforce ]] &&
     ! chcon --reference="$config" -- "$temporary" "$backup_temporary"; then
-    echo 'Не удалось сохранить контекст SELinux; запись отменена.' >&2
+    printf '%s\n' "${MSG[cms_database.selinux_failed]}" >&2
     return 1
   fi
   if [[ "$(sha256sum < "$config")" != "$fingerprint  -" ]]; then
-    echo 'Конфигурация была изменена другим процессом; запись отменена.' >&2
+    printf '%s\n' "${MSG[cms_database.config_changed]}" >&2
     return 1
   fi
   if ! mv -fT -- "$backup_temporary" "$config.bak.php"; then
-    echo 'Не удалось сохранить резервную копию; конфигурация не изменена.' >&2
+    printf '%s\n' "${MSG[cms_database.backup_failed]}" >&2
     return 1
   fi
   backup_temporary=""
   if [[ "$(sha256sum < "$config")" != "$fingerprint  -" ]] || ! mv -fT -- "$temporary" "$config"; then
-    echo 'Не удалось заменить конфигурацию. Резервная копия уже обновлена; configuration.php не изменён этой операцией.' >&2
+    printf '%s\n' "${MSG[cms_database.replace_failed]}" >&2
     return 1
   fi
   temporary=""
@@ -203,42 +203,41 @@ cms_database_add_manual_site() {
 }
 
 cms_database_print_site() {
-  local site_name="$1" site_path="$2" site_name_color='\033[1;36m'
+  local site_name="$1" site_path="$2" site_name_color=$'\033[1;36m'
 
   if [[ -n "$site_name" ]]; then
-    printf '  %b%s%b\n' "$site_name_color" "$site_name" "${WHITE:-}"
-    printf '    Путь: %b%s%b\n' "${GREEN:-}" "$site_path" "${WHITE:-}"
+    printf '  %s\n' "$site_name_color$site_name$WHITE"
+    printf -- "    ${MSG[common.path]}\n" "$GREEN$site_path$WHITE"
   else
-    printf '  %b%s%b\n' "${GREEN:-}" "$site_path" "${WHITE:-}"
+    printf '  %s\n' "$GREEN$site_path$WHITE"
   fi
 }
 
 cms_database_print_manual_sites() {
   local i
 
-  printf '%b%s%b:\n' "${YELLOW:-}" 'Проверить и настроить вручную' "${WHITE:-}"
+  printf '%s\n' "$YELLOW${MSG[cms_database.manual_sites]}$WHITE"
   for i in "${!CMS_DATABASE_MANUAL_PATHS[@]}"; do
     cms_database_print_site "${CMS_DATABASE_MANUAL_NAMES[$i]}" "${CMS_DATABASE_MANUAL_PATHS[$i]}"
     if [[ -n "${CMS_DATABASE_MANUAL_DATABASES[$i]:-}" ]]; then
-      printf '    Имя базы RISH: %b%s%b\n' "${GREEN:-}" "${CMS_DATABASE_MANUAL_DATABASES[$i]}" "${WHITE:-}"
+      printf -- "    ${MSG[cms_database.rish_name]}\n" "$GREEN${CMS_DATABASE_MANUAL_DATABASES[$i]}$WHITE"
     fi
     if [[ -n "${CMS_DATABASE_MANUAL_HOSTS[$i]:-}" ]]; then
-      printf '    Хост БД: %b%s%b\n' "${GREEN:-}" "${CMS_DATABASE_MANUAL_HOSTS[$i]}" "${WHITE:-}"
+      printf -- "    ${MSG[cms_database.db_host]}\n" "$GREEN${CMS_DATABASE_MANUAL_HOSTS[$i]}$WHITE"
     fi
-    printf '    Причина: %s\n' "${CMS_DATABASE_MANUAL_REASONS[$i]}"
+    printf -- "    ${MSG[common.reason]}\n" "${CMS_DATABASE_MANUAL_REASONS[$i]}"
   done
 }
 
 cms_database_print_sites_without_database() {
   local i
 
-  printf 'Сайты без локальной базы RISH:\n'
+  printf '%s\n' "${MSG[cms_database.no_database]}"
   for i in "${!CMS_DATABASE_NO_DATABASE_PATHS[@]}"; do
     cms_database_print_site "${CMS_DATABASE_NO_DATABASE_NAMES[$i]}" "${CMS_DATABASE_NO_DATABASE_PATHS[$i]}"
-    printf '    База %b%s%b %bотсутствует%b.\n' "${GREEN:-}" "${CMS_DATABASE_NO_DATABASE_DATABASES[$i]}" \
-      "${WHITE:-}" "${GREEN:-}" "${WHITE:-}"
+    printf -- "    ${MSG[common.db_missing]}\n" "$GREEN${CMS_DATABASE_NO_DATABASE_DATABASES[$i]}$WHITE"
   done
-  echo 'Проверены имена баз по правилам RISH; подключения к другим или внешним базам не определялись.'
+  printf '%s\n' "${MSG[cms_database.check_scope]}"
 }
 
 cms_database_find_sites() {
@@ -320,14 +319,14 @@ cms_database_find_sites() {
       if [[ -z "$php_bin" ]]; then
         if ((candidate)); then
           cms_database_add_manual_site "$config_path" "$site_name" \
-            'Не найден PHP для проверки конфигурации; подключение к БД не проверено.'
+            "${MSG[cms_database.php_missing]}"
         fi
         break
       fi
       if ! metadata="$("cms_database_${adapter}_inspect" "$config_path" "$php_bin" 2>/dev/null)"; then
         if ((candidate)); then
           cms_database_add_manual_site "$config_path" "$site_name" \
-            'Не удалось прочитать конфигурацию; подключение к БД не проверено.'
+            "${MSG[cms_database.config_unreadable]}"
         fi
         break
       fi
@@ -335,7 +334,7 @@ cms_database_find_sites() {
       if [[ -z "$db_name" || -z "$db_user" || -z "$db_host" || -z "$fingerprint" ]]; then
         if ((candidate)); then
           cms_database_add_manual_site "$config_path" "$site_name" \
-            'Не удалось прочитать параметры конфигурации; подключение к БД не проверено.'
+            "${MSG[cms_database.settings_unreadable]}"
         fi
         break
       fi
@@ -343,7 +342,7 @@ cms_database_find_sites() {
       seen_configs["$config_path"]=1
       if [[ "$db_host" != "localhost" ]]; then
         cms_database_add_manual_site "$config_path" "$site_name" \
-          'Использование учётной записи localhost для этого хоста БД не подтверждено.' "$db_host"
+          "${MSG[cms_database.host_unconfirmed]}" "$db_host"
         break
       fi
       CMS_DATABASE_PATHS+=("$config_path")
@@ -359,7 +358,7 @@ cms_database_find_sites() {
     if ((detected == 0 && candidate)); then
       if ((mapping_status > 1)); then
         cms_database_add_manual_site "$site_path" "$site_name" \
-          'Не удалось однозначно определить имя базы сайта по site_databases; наличие базы не проверено.'
+          "${MSG[cms_database.mapping_failed]}"
         continue
       fi
       if ((mapping_status == 0)); then
@@ -378,7 +377,7 @@ cms_database_find_sites() {
       fi
       if ((local_database_status == 2)); then
         cms_database_add_manual_site "$site_path" "$site_name" \
-          'Не удалось проверить наличие локальной базы в MariaDB.' '' "$site_database"
+          "$(printf -- "${MSG[common.db_check_failed]}" "$site_database")" '' "$site_database"
         continue
       fi
       database_found=0
@@ -390,7 +389,7 @@ cms_database_find_sites() {
       done <<< "$local_database_list"
       if ((database_found)); then
         cms_database_add_manual_site "$site_path" "$site_name" \
-          'CMS не поддерживается; используемая учётная запись MariaDB не проверена.' '' "$site_database"
+          "${MSG[cms_database.unsupported]}" '' "$site_database"
       else
         CMS_DATABASE_NO_DATABASE_PATHS+=("$site_path")
         CMS_DATABASE_NO_DATABASE_NAMES+=("$site_name")
@@ -404,20 +403,18 @@ cms_database_find_sites() {
 cms_database_show_sites() {
   local i adapter
 
-  printf '\n'
-  echo "Автонастройка проверяет конфигурации CMS сайтов Apache."
-  printf 'Поддерживаемые CMS:'
+  printf '\n%s\n%s' "${MSG[cms_database.intro]}" "${MSG[cms_database.supported]}"
   for adapter in "${CMS_DATABASE_ADAPTERS[@]}"; do
-    printf ' %b%s%b' "${GREEN:-}" "$("cms_database_${adapter}_name")" "${WHITE:-}"
+    printf ' %s' "$GREEN$("cms_database_${adapter}_name")$WHITE"
   done
   printf '\n\n'
   if ((${#CMS_DATABASE_PATHS[@]} == 0)); then
-    echo "Подходящие конфигурации сайтов не найдены."
+    printf '%s\n' "${MSG[cms_database.no_sites]}"
   else
-    echo "Сайты для автоматической настройки:"
+    printf '%s\n' "${MSG[cms_database.auto_sites]}"
     for i in "${!CMS_DATABASE_PATHS[@]}"; do
       cms_database_print_site "${CMS_DATABASE_SITE_NAMES[$i]}" "${CMS_DATABASE_PATHS[$i]}"
-      printf '    База: %b%s%b\n' "${GREEN:-}" "${CMS_DATABASE_NAMES[$i]}" "${WHITE:-}"
+      printf -- "    ${MSG[common.database]}\n" "$GREEN${CMS_DATABASE_NAMES[$i]}$WHITE"
     done
   fi
   if ((${#CMS_DATABASE_MANUAL_PATHS[@]} > 0)); then
@@ -428,9 +425,7 @@ cms_database_show_sites() {
     printf '\n'
     cms_database_print_sites_without_database
   fi
-  printf '\n'
-  echo 'Для неподдерживаемых CMS автоматическая смена пароля в конфигурации недоступна.'
-  echo 'Вложенные сайты без отдельного vhost и внешние приложения с этой учётной записью MariaDB нужно настроить вручную.'
+  printf '\n%s\n%s\n' "${MSG[cms_database.unsupported_hint]}" "${MSG[cms_database.manual_hint]}"
 }
 
 cms_database_offer_updates() {
@@ -447,17 +442,17 @@ cms_database_offer_updates() {
     done
     ((${#indices[@]} > 0)) || continue
     label="$("cms_database_${adapter}_label")"
-    printf '\nНастройка конфигураций %b%s%b:\n' "${GREEN:-}" "$("cms_database_${adapter}_name")" "${WHITE:-}"
+    printf -- "\n${MSG[cms_database.update_sites]}\n" "$GREEN$("cms_database_${adapter}_name")$WHITE"
     for i in "${indices[@]}"; do
       cms_database_print_site "${CMS_DATABASE_SITE_NAMES[$i]}" "${CMS_DATABASE_PATHS[$i]}"
     done
     printf '\n'
-    vertical_menu "current" 2 0 5 "$label" "Пропустить"
+    vertical_menu "current" 2 0 5 "$label" "${MSG[common.skip]}"
     choice=$?
     for i in "${indices[@]}"; do
       if ((choice != 0)); then
         not_updated_indices+=("$i")
-        not_updated_reasons+=('Настройка пропущена пользователем; в конфигурации остался старый пароль.')
+        not_updated_reasons+=("${MSG[cms_database.skip_reason]}")
         not_updated_statuses+=(skipped)
         skipped=$((skipped + 1))
       elif update_error="$(printf '%s' "$password" | "cms_database_${adapter}_update" \
@@ -468,38 +463,38 @@ cms_database_offer_updates() {
         updated=$((updated + 1))
       else
         not_updated_indices+=("$i")
-        not_updated_reasons+=("${update_error:-Не удалось записать конфигурацию.}")
+        not_updated_reasons+=("${update_error:-${MSG[cms_database.write_failed]}}")
         not_updated_statuses+=(failed)
         failed=$((failed + 1))
       fi
     done
   done
 
-  printf '\nОбновлённые сайты:\n'
+  printf '\n%s\n' "${MSG[cms_database.updated_sites]}"
   if ((${#updated_indices[@]} == 0)); then
-    echo '  Нет.'
+    printf '  %s\n' "${MSG[common.none]}"
   else
     for i in "${updated_indices[@]}"; do
       cms_database_print_site "${CMS_DATABASE_SITE_NAMES[$i]}" "${CMS_DATABASE_PATHS[$i]}"
     done
   fi
 
-  printf '\nПропуски и ошибки автонастройки:\n'
+  printf '\n%s\n' "${MSG[cms_database.not_updated]}"
   if ((${#not_updated_indices[@]} == 0)); then
-    echo '  Нет.'
+    printf '  %s\n' "${MSG[common.none]}"
   else
     for i in "${!not_updated_indices[@]}"; do
       cms_database_print_site "${CMS_DATABASE_SITE_NAMES[${not_updated_indices[$i]}]}" \
         "${CMS_DATABASE_PATHS[${not_updated_indices[$i]}]}"
       if [[ "${not_updated_statuses[$i]}" == failed ]]; then
-        status_label='Ошибка'
-        status_color="${RED:-}"
+        status_label="${MSG[common.error]}"
+        status_color="$RED"
       else
-        status_label='Пропущено'
-        status_color="${YELLOW:-}"
+        status_label="${MSG[cms_database.skipped]}"
+        status_color="$YELLOW"
       fi
-      printf '    Статус: %b%s%b\n' "$status_color" "$status_label" "${WHITE:-}"
-      printf '    Причина: %s\n' "${not_updated_reasons[$i]}"
+      printf '    %s: %s\n' "${MSG[common.status]}" "$status_color$status_label$WHITE"
+      printf -- "    ${MSG[common.reason]}\n" "${not_updated_reasons[$i]}"
     done
   fi
 
@@ -512,45 +507,42 @@ cms_database_offer_updates() {
     cms_database_print_sites_without_database
   fi
 
-  printf '\nИтог настройки сайтов:\n'
-  printf '  Обновлено: %b%s%b\n' "${GREEN:-}" "$updated" "${WHITE:-}"
-  count_color="${GREEN:-}"
-  ((skipped > 0)) && count_color="${YELLOW:-}"
-  printf '  Пропущено: %b%s%b\n' "$count_color" "$skipped" "${WHITE:-}"
-  if ((failed > 0)); then
-    printf '  Ошибок: %b%s%b\n' "${RED:-}" "$failed" "${WHITE:-}"
-  else
-    printf '  Ошибок: %b%s%b\n' "${GREEN:-}" "$failed" "${WHITE:-}"
-  fi
-  count_color="${GREEN:-}"
-  ((${#CMS_DATABASE_MANUAL_PATHS[@]} > 0)) && count_color="${YELLOW:-}"
-  printf '  Проверить вручную: %b%s%b\n' "$count_color" "${#CMS_DATABASE_MANUAL_PATHS[@]}" "${WHITE:-}"
+  printf '\n%s\n' "${MSG[cms_database.summary]}"
+  printf -- "  ${MSG[cms_database.updated_count]}\n" "$GREEN$updated$WHITE"
+  count_color="$GREEN"
+  ((skipped > 0)) && count_color="$YELLOW"
+  printf -- "  ${MSG[cms_database.skipped_count]}\n" "$count_color$skipped$WHITE"
+  count_color="$GREEN"
+  ((failed > 0)) && count_color="$RED"
+  printf -- "  ${MSG[cms_database.failed_count]}\n" "$count_color$failed$WHITE"
+  count_color="$GREEN"
+  ((${#CMS_DATABASE_MANUAL_PATHS[@]} > 0)) && count_color="$YELLOW"
+  printf -- "  ${MSG[cms_database.manual_count]}\n" "$count_color${#CMS_DATABASE_MANUAL_PATHS[@]}$WHITE"
   if ((${#CMS_DATABASE_NO_DATABASE_PATHS[@]} > 0)); then
-    printf '  Без локальной базы RISH: %b%s%b\n' "${GREEN:-}" "${#CMS_DATABASE_NO_DATABASE_PATHS[@]}" "${WHITE:-}"
+    printf -- "  ${MSG[cms_database.no_database_count]}\n" "$GREEN${#CMS_DATABASE_NO_DATABASE_PATHS[@]}$WHITE"
   fi
 
   for db_name in "${CMS_DATABASE_AFFECTED_DATABASES[@]}"; do
     [[ -n "${successful_databases[$db_name]:-}" ]] || missing_databases+=("$db_name")
   done
-  printf '\nБазы без успешно обновлённой конфигурации:\n'
+  printf '\n%s\n' "${MSG[cms_database.missing_updates]}"
   if ((${#missing_databases[@]} == 0)); then
-    echo '  Нет.'
+    printf '  %s\n' "${MSG[common.none]}"
   else
     for db_name in "${missing_databases[@]}"; do
-      printf '  %b%s%b\n' "${GREEN:-}" "$db_name" "${WHITE:-}"
+      printf '  %s\n' "$GREEN$db_name$WHITE"
     done
   fi
 
   if ((skipped + failed + ${#CMS_DATABASE_MANUAL_PATHS[@]} + ${#missing_databases[@]} > 0)); then
-    printf '\n%b%s%b.\n' "${YELLOW:-}" 'Требуется ручная проверка' "${WHITE:-}"
+    printf '\n%s\n' "$YELLOW${MSG[cms_database.manual_required]}$WHITE"
     if ((skipped + failed > 0)); then
-      echo 'В конфигурациях сайтов с пропуском или ошибкой измените пароль подключения к базе данных самостоятельно.'
+      printf '%s\n' "${MSG[cms_database.manual_update]}"
     fi
     if ((${#CMS_DATABASE_MANUAL_PATHS[@]} + ${#missing_databases[@]} > 0)); then
-      echo 'Для перечисленных сайтов и баз проверьте используемую учётную запись MariaDB.'
-      echo 'Если сайт использует эту учётную запись MariaDB, обновите пароль в его коде или конфигурации самостоятельно.'
+      printf '%s\n' "${MSG[cms_database.check_account]}" "${MSG[cms_database.update_account]}"
     fi
-    echo 'Сайты со старым паролем могут потерять доступ к базе.'
+    printf '%s\n' "${MSG[cms_database.access_warning]}"
     return 1
   fi
   return 0

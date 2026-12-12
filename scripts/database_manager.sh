@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-YELLOW='\033[0;33m'
-LRED='\033[1;31m'
-WHITE='\033[0m'
-
 RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || exit 1
-source "${RISH_HOME}/windows.sh"
-source "${RISH_HOME}/scripts/user_credentials.sh"
-source "${RISH_HOME}/scripts/cms_database.sh"
+RISH_LANG=ru
+if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+  source "$RISH_HOME/rish_config.sh" || exit 1
+fi
+source "$RISH_HOME/scripts/i18n.sh" || exit 1
+rish_load_messages common || exit 1
+rish_load_messages user_credentials || exit 1
+rish_load_messages mariadb_grants || exit 1
+rish_load_messages cms_database || exit 1
+rish_load_messages database_manager || exit 1
+
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+YELLOW=$'\033[0;33m'
+LRED=$'\033[1;31m'
+WHITE=$'\033[0m'
+
+source "${RISH_HOME}/windows.sh" || exit 1
+source "${RISH_HOME}/scripts/user_credentials.sh" || exit 1
+source "${RISH_HOME}/scripts/cms_database.sh" || exit 1
 source "${RISH_HOME}/scripts/mariadb_grants.sh" || exit 1
 
 SITE_DATABASES_FILE="${RISH_HOME}/site_databases"
@@ -35,7 +46,7 @@ DATABASE_MENU_FRAME_WIDTH=7
 DATABASE_PASSWORD_CHARACTERS='A-Za-z0-9!@%_+=:,./?~-'
 
 wait_for_enter() {
-  vertical_menu "current" 2 0 5 "Нажмите Enter"
+  vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
 }
 
 validate_db_name() {
@@ -62,7 +73,7 @@ validate_database_grant_name() {
   local grant_name="$1"
 
   ((${#grant_name} <= 64)) && return 0
-  printf 'Имя базы после экранирования превышает лимит MariaDB в %b64 символа%b для выдачи прав.\n' "$YELLOW" "$WHITE"
+  printf -- "${MSG[database_manager.grant_name_long]}\n" "${YELLOW}64$WHITE"
   return 1
 }
 
@@ -81,13 +92,22 @@ is_system_database() {
 get_database_grantees() {
   local db_name="$1"
   local db_name_sql grant_name_sql
-  local grantee host
+  local grantee host results
   local i
   local grantees=()
 
   db_name_sql="${db_name//\'/\'\'}"
   grant_name_sql="$(rish_database_grant_name "$db_name")"
   grant_name_sql="${grant_name_sql//\'/\'\'}"
+  if ! results="$(mariadb -N -B --binary-mode --skip-reconnect -e "
+    SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+    SELECT DISTINCT GRANTEE
+    FROM INFORMATION_SCHEMA.SCHEMA_PRIVILEGES
+    WHERE BINARY TABLE_SCHEMA IN ('${db_name_sql}', '${grant_name_sql}')
+    ORDER BY GRANTEE;" 2>/dev/null)"; then
+    printf '%s' "${MSG[common.check_failed]}"
+    return
+  fi
   while IFS= read -r grantee; do
     [[ -n "$grantee" ]] || continue
     grantee="${grantee#\'}"
@@ -100,17 +120,10 @@ get_database_grantees() {
       fi
     fi
     grantees+=("$grantee")
-  done < <(
-    mariadb -N -B --binary-mode --skip-reconnect -e "
-      SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
-      SELECT DISTINCT GRANTEE
-      FROM INFORMATION_SCHEMA.SCHEMA_PRIVILEGES
-      WHERE BINARY TABLE_SCHEMA IN ('${db_name_sql}', '${grant_name_sql}')
-      ORDER BY GRANTEE;" 2>/dev/null
-  )
+  done <<< "$results"
 
   if ((${#grantees[@]} == 0)); then
-    printf '%s' "права не определены"
+    printf '%s' "${MSG[database_manager.no_grants]}"
     return
   fi
 
@@ -126,21 +139,19 @@ get_database_size_label() {
   local size_mb
 
   db_name_sql="$(sql_escape_string "$db_name")"
-  size_mb="$(mariadb -N -B -e "SELECT COALESCE(ROUND(SUM(data_length + index_length) / 1024 / 1024, 1), 0) FROM information_schema.tables WHERE table_schema='${db_name_sql}';" 2>/dev/null)"
-  if [[ -z "$size_mb" ]]; then
-    printf '%s' "неизвестно"
+  if ! size_mb="$(mariadb -N -B -e "SELECT COALESCE(ROUND(SUM(data_length + index_length) / 1024 / 1024, 1), 0) FROM information_schema.tables WHERE table_schema='${db_name_sql}';" 2>/dev/null)" || [[ -z "$size_mb" ]]; then
+    printf '%s' "${MSG[common.unknown]}"
     return
   fi
 
-  printf '%s MB' "$size_mb"
+  printf '%s %s' "$size_mb" "${MSG[common.mib]}"
 }
 
 get_database_server_version() {
   local version
 
-  version="$(mariadb -N -B -e "SELECT VERSION();" 2>/dev/null)"
-  if [[ -z "$version" ]]; then
-    printf '%s' "неизвестно"
+  if ! version="$(mariadb -N -B -e "SELECT VERSION();" 2>/dev/null)" || [[ -z "$version" ]]; then
+    printf '%s' "${MSG[common.unknown]}"
     return
   fi
 
@@ -159,7 +170,11 @@ show_database_info() {
   local collation_name
 
   db_name_sql="$(sql_escape_string "$db_name")"
-  stats="$(
+  clear
+  printf -- "${MSG[common.database]}\n" "$GREEN$db_name$WHITE"
+  printf -- "${MSG[common.mariadb_version]}\n" "$GREEN$(get_database_server_version)$WHITE"
+  printf -- "${MSG[database_manager.grantees]}\n" "$YELLOW$(get_database_grantees "$db_name")$WHITE"
+  if ! stats="$(
     mariadb -N -B -e "
       SELECT
         COUNT(*),
@@ -172,30 +187,26 @@ show_database_info() {
       FROM information_schema.SCHEMATA
       WHERE SCHEMA_NAME='${db_name_sql}';
     " 2>/dev/null
-  )"
+  )" || ! {
+    read -r table_count data_mb index_mb total_mb
+    read -r charset_name collation_name
+  } <<< "$stats"; then
+    printf -- "${MSG[database_manager.stats_failed]}\n" "$RED$db_name$WHITE" >&2
+    wait_for_enter
+    return 1
+  fi
 
-  table_count="$(printf '%s\n' "$stats" | sed -n '1p' | awk '{ print $1 }')"
-  data_mb="$(printf '%s\n' "$stats" | sed -n '1p' | awk '{ print $2 }')"
-  index_mb="$(printf '%s\n' "$stats" | sed -n '1p' | awk '{ print $3 }')"
-  total_mb="$(printf '%s\n' "$stats" | sed -n '1p' | awk '{ print $4 }')"
-  charset_name="$(printf '%s\n' "$stats" | sed -n '2p' | awk '{ print $1 }')"
-  collation_name="$(printf '%s\n' "$stats" | sed -n '2p' | awk '{ print $2 }')"
-
-  clear
-  echo -e "База данных: ${GREEN}${db_name}${WHITE}"
-  echo -e "Версия MariaDB: ${GREEN}$(get_database_server_version)${WHITE}"
-  echo -e "Пользователи с правами на базу: ${YELLOW}$(get_database_grantees "$db_name")${WHITE}"
-  echo -e "Размер базы: ${GREEN}${total_mb:-неизвестно} MB${WHITE}"
-  echo -e "Таблиц: ${GREEN}${table_count:-0}${WHITE}"
-  echo -e "Данные: ${GREEN}${data_mb:-0} MB${WHITE}"
-  echo -e "Индексы: ${GREEN}${index_mb:-0} MB${WHITE}"
-  echo -e "Кодировка: ${GREEN}${charset_name:-неизвестно}${WHITE}"
-  echo -e "Сравнение: ${GREEN}${collation_name:-неизвестно}${WHITE}"
+  printf -- "${MSG[database_manager.size]}\n" "$GREEN$total_mb ${MSG[common.mib]}$WHITE"
+  printf -- "${MSG[database_manager.tables]}\n" "$GREEN$table_count$WHITE"
+  printf -- "${MSG[database_manager.data]}\n" "$GREEN$data_mb ${MSG[common.mib]}$WHITE"
+  printf -- "${MSG[database_manager.indexes]}\n" "$GREEN$index_mb ${MSG[common.mib]}$WHITE"
+  printf -- "${MSG[database_manager.charset]}\n" "$GREEN$charset_name$WHITE"
+  printf -- "${MSG[database_manager.collation]}\n" "$GREEN$collation_name$WHITE"
   wait_for_enter
 }
 
 load_database_cache() {
-  local db_name
+  local db_name databases
   local grantees
   local max_db_name_length=0
   local db_padding
@@ -205,6 +216,10 @@ load_database_cache() {
   DATABASE_CACHE_GRANTEES=()
   DATABASE_CACHE_LABELS=()
 
+  if ! databases="$(mariadb -N -B -e "SHOW DATABASES;" 2>/dev/null)"; then
+    printf '%s\n' "${MSG[database_manager.list_failed]}" >&2
+    return 1
+  fi
   while IFS= read -r db_name; do
     [[ -n "$db_name" ]] || continue
     is_system_database "$db_name" && continue
@@ -214,7 +229,7 @@ load_database_cache() {
     if ((${#db_name} > max_db_name_length)); then
       max_db_name_length=${#db_name}
     fi
-  done < <(mariadb -N -B -e "SHOW DATABASES;" 2>/dev/null)
+  done <<< "$databases"
 
   for i in "${!DATABASE_CACHE_NAMES[@]}"; do
     db_name="${DATABASE_CACHE_NAMES[$i]}"
@@ -230,90 +245,38 @@ invalidate_database_cache() {
   DATABASE_CACHE_LOADED=0
 }
 
-ensure_site_databases_file() {
+# Подготавливаем весь список рядом с исходным файлом. При ошибке он останется на месте.
+update_site_db_mappings() (
+  local action="$1" match="$2" db_name="${3:-}" tmp_file line
+  local found=0
   if [[ ! -f "$SITE_DATABASES_FILE" ]]; then
-    {
-      echo "# site_path;db_name"
-    } > "$SITE_DATABASES_FILE"
-    chmod 600 "$SITE_DATABASES_FILE" 2>/dev/null || true
+    [[ ! -e "$SITE_DATABASES_FILE" && ! -L "$SITE_DATABASES_FILE" ]] || return 1
+    [[ "$action" == set ]] || return 0
   fi
-}
-
-normalize_site_path() {
-  local site_path="$1"
-
-  site_path="${site_path%/}"
-  printf '%s' "$site_path"
-}
-
-set_site_db_mapping() {
-  local site_path="$1"
-  local db_name="$2"
-  local normalized_path
-  local tmp_file
-  local line
-  local updated=0
-
-  normalized_path="$(normalize_site_path "$site_path")"
-  ensure_site_databases_file
   tmp_file="$(mktemp "${SITE_DATABASES_FILE}.XXXXXX")" || return 1
+  trap 'rm -f -- "$tmp_file"' EXIT
 
-  while IFS= read -r line; do
-    if [[ -n "$line" && "$line" != \#* && "${line%%;*}" == "$normalized_path" ]]; then
-      echo "${normalized_path};${db_name}" >> "$tmp_file"
-      updated=1
-    else
-      echo "$line" >> "$tmp_file"
-    fi
-  done < "$SITE_DATABASES_FILE"
-
-  if [[ "$updated" -eq 0 ]]; then
-    echo "${normalized_path};${db_name}" >> "$tmp_file"
+  if [[ -f "$SITE_DATABASES_FILE" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ -n "$line" && "$line" != \#* ]]; then
+        if [[ "$action" == remove_database ]]; then
+          [[ "${line#*;}" != "$match" ]] || continue
+        elif [[ "${line%%;*}" == "$match" ]]; then
+          [[ "$action" == set ]] || continue
+          line="$match;$db_name"
+          found=1
+        fi
+      fi
+      printf '%s\n' "$line" || return 1
+    done < "$SITE_DATABASES_FILE" > "$tmp_file" || return 1
+  else
+    printf '%s\n' '# site_path;db_name' > "$tmp_file" || return 1
   fi
-
-  mv -f "$tmp_file" "$SITE_DATABASES_FILE"
-  chmod 600 "$SITE_DATABASES_FILE" 2>/dev/null || true
-}
-
-remove_site_db_mapping() {
-  local site_path="$1"
-  local normalized_path
-  local tmp_file
-  local line
-
-  normalized_path="$(normalize_site_path "$site_path")"
-  [[ -f "$SITE_DATABASES_FILE" ]] || return 0
-  tmp_file="$(mktemp "${SITE_DATABASES_FILE}.XXXXXX")" || return 1
-
-  while IFS= read -r line; do
-    if [[ -n "$line" && "$line" != \#* && "${line%%;*}" == "$normalized_path" ]]; then
-      continue
-    fi
-    echo "$line" >> "$tmp_file"
-  done < "$SITE_DATABASES_FILE"
-
-  mv -f "$tmp_file" "$SITE_DATABASES_FILE"
-  chmod 600 "$SITE_DATABASES_FILE" 2>/dev/null || true
-}
-
-remove_db_mappings_by_db_name() {
-  local db_name="$1"
-  local tmp_file
-  local line
-
-  [[ -f "$SITE_DATABASES_FILE" ]] || return 0
-  tmp_file="$(mktemp "${SITE_DATABASES_FILE}.XXXXXX")" || return 1
-
-  while IFS= read -r line; do
-    if [[ -n "$line" && "$line" != \#* && "${line#*;}" == "$db_name" ]]; then
-      continue
-    fi
-    echo "$line" >> "$tmp_file"
-  done < "$SITE_DATABASES_FILE"
-
-  mv -f "$tmp_file" "$SITE_DATABASES_FILE"
-  chmod 600 "$SITE_DATABASES_FILE" 2>/dev/null || true
-}
+  if [[ "$action" == set && "$found" == 0 ]]; then
+    printf '%s;%s\n' "$match" "$db_name" >> "$tmp_file" || return 1
+  fi
+  chmod 600 "$tmp_file" && mv -f -- "$tmp_file" "$SITE_DATABASES_FILE"
+)
 
 detect_context() {
   local directory="$CALL_DIRECTORY"
@@ -352,7 +315,7 @@ select_system_user() {
 
   mapfile -t users < <(awk -F: '$6 ~ /^\/home\// { print $1 }' /etc/passwd | sort)
   if ((${#users[@]} == 0)); then
-    echo "В системе нет пользователей RISH."
+    printf '%s\n' "${MSG[database_manager.no_users]}"
     return 1
   fi
 
@@ -361,8 +324,8 @@ select_system_user() {
     [[ "${users[$i]}" == "$default_user" ]] && default_index="$i"
   done
 
-  echo "Выберите пользователя, которому будут выданы права:"
-  vertical_menu "current" 2 0 30 "default=${default_index}" "${user_labels[@]}" "Выйти"
+  printf '%s\n' "${MSG[database_manager.choose_grantee]}"
+  vertical_menu "current" 2 0 30 "default=${default_index}" "${user_labels[@]}" "${MSG[common.exit]}"
   choice=$?
   if ((choice == 255 || choice == ${#users[@]})); then
     return 1
@@ -377,23 +340,23 @@ apply_site_db_mapping_after_create() {
   [[ -n "$DEFAULT_SITE_PATH" && -n "$DEFAULT_SITE_NAME" ]] || return 0
 
   if [[ "$db_name" == "$DEFAULT_SITE_NAME" ]]; then
-    remove_site_db_mapping "$DEFAULT_SITE_PATH"
+    update_site_db_mappings remove_site "${DEFAULT_SITE_PATH%/}"
     return
   fi
 
-  set_site_db_mapping "$DEFAULT_SITE_PATH" "$db_name"
+  update_site_db_mappings set "${DEFAULT_SITE_PATH%/}" "$db_name"
 }
 
 with_database_write_lock() {
   local lock_file="/run/lock/rish-database-manager.lock"
 
   if [[ -L "$lock_file" || ( -e "$lock_file" && ! -f "$lock_file" ) ]]; then
-    printf '%bНевозможно%b заблокировать операции с базами данных.\n' "$RED" "$WHITE" >&2
+    printf '%s\n' "${MSG[database_manager.lock_failed]}" >&2
     return 1
   fi
   {
     if ! flock -n 9; then
-      printf '%bНе удалось%b получить блокировку операций с базами данных.\n' "$YELLOW" "$WHITE" >&2
+      printf '%s\n' "${MSG[database_manager.lock_failed]}" >&2
       return 1
     fi
     "$@"
@@ -432,23 +395,26 @@ create_database() {
   local db_name="$DEFAULT_DB_NAME"
   local grant_name user_name choice
 
-  echo -e "${WHITE}Введите имя базы данных (пустая строка для выхода): ${GREEN}"
-  read -r -e -i "$db_name" db_name
-  echo -en "${WHITE}"
+  printf '%s\n%s' "${MSG[database_manager.name_prompt]}" "$GREEN"
+  read -r -e -i "$db_name" db_name || db_name=""
+  printf '%s' "$WHITE"
 
   if [[ -z "$db_name" ]]; then
-    echo "Создание базы данных отменено."
+    printf '%s\n' "${MSG[database_manager.create_cancelled]}"
     return
   fi
 
   if ! validate_db_name "$db_name"; then
-    echo -e "Имя базы данных ${RED}${db_name}${WHITE} некорректное."
+    printf -- "${MSG[common.db_name_invalid]}\n" "$RED$db_name$WHITE"
     return
   fi
 
   if rish_database_exists "$db_name"; then
-    echo -e "База данных ${GREEN}${db_name}${WHITE} уже существует."
+    printf -- "${MSG[common.db_exists]}\n" "$GREEN$db_name$WHITE"
     return
+  elif [[ $? == 2 ]]; then
+    printf -- "${MSG[common.db_check_failed]}\n" "$RED$db_name$WHITE" >&2
+    return 1
   fi
 
   grant_name="$(rish_database_grant_name "$db_name")"
@@ -458,15 +424,15 @@ create_database() {
   user_name="$SELECTED_SYSTEM_USER"
 
   echo
-  echo -e "Будет создана база: ${GREEN}${db_name}${WHITE}"
-  echo -e "Права будут выданы пользователю: ${GREEN}${user_name}${WHITE}"
+  printf -- "${MSG[database_manager.create_name]}\n" "$GREEN$db_name$WHITE"
+  printf -- "${MSG[database_manager.create_user]}\n" "$GREEN$user_name@localhost$WHITE"
   if [[ -n "$DEFAULT_SITE_PATH" ]]; then
-    echo -e "Сайт: ${GREEN}${DEFAULT_SITE_PATH}${WHITE}"
+    printf -- "${MSG[common.site]}\n" "$GREEN$DEFAULT_SITE_PATH$WHITE"
   fi
-  vertical_menu "current" 2 0 5 "Да" "Нет"
+  vertical_menu "current" 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"
   choice=$?
   if ((choice != 0)); then
-    echo "База данных не была создана."
+    printf '%s\n' "${MSG[database_manager.create_cancelled]}"
     return
   fi
 
@@ -479,19 +445,19 @@ create_database_and_grant() {
   local user_name_sql="${user_name//\'/\'\'}"
 
   if ! conflicting_grantees="$(get_conflicting_database_grantees "$db_name" "$grant_name" "$user_name")"; then
-    printf '%bНе удалось%b проверить сохранённые права на имя базы %b%s%b.\n' "$RED" "$WHITE" "$GREEN" "$db_name" "$WHITE"
+    printf -- "${MSG[database_manager.grants_check_failed]}\n" "$RED$db_name$WHITE"
     return 1
   fi
   if [[ -n "$conflicting_grantees" ]]; then
-    printf 'Создание базы %b%s%b остановлено. На её имя уже выданы права другим учётным записям.\n' "$YELLOW" "$db_name" "$WHITE"
+    printf -- "${MSG[database_manager.grants_conflict]}\n" "$YELLOW$db_name$WHITE"
     printf '%s\n' "$conflicting_grantees"
     return 1
   fi
 
   db_name_ident="$(rish_database_escape_identifier "$db_name")"
   if ! mariadb -e "CREATE DATABASE \`${db_name_ident}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"; then
-    echo -e "Не удалось создать базу данных ${RED}${db_name}${WHITE}."
-    return
+    printf -- "${MSG[common.db_create_failed]}\n" "$RED$db_name$WHITE"
+    return 1
   fi
   invalidate_database_cache
 
@@ -499,17 +465,17 @@ create_database_and_grant() {
   if ! mariadb -B --binary-mode --skip-reconnect -e "
     SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES,NO_AUTO_CREATE_USER';
     GRANT ALL PRIVILEGES ON \`${grant_name_ident}\`.* TO '${user_name_sql}'@'localhost';"; then
-    echo -e "База создана, но права пользователю ${RED}${user_name}${WHITE} выдать не удалось."
-    echo "Проверьте пользователя MariaDB или выдайте права вручную."
-    return
+    printf -- "${MSG[database_manager.grant_incomplete]}\n" "$RED$user_name@localhost$WHITE"
+    printf '%s\n' "${MSG[database_manager.grant_hint]}"
+    return 1
   fi
 
   if ! apply_site_db_mapping_after_create "$db_name"; then
-    echo -e "База создана, но связь сайта с базой сохранить не удалось."
-    return
+    printf '%s\n' "${MSG[database_manager.mapping_failed]}" >&2
+    return 1
   fi
 
-  echo -e "База данных ${GREEN}${db_name}${WHITE} создана, права выданы пользователю ${GREEN}${user_name}${WHITE}."
+  printf -- "${MSG[database_manager.created]}\n" "$GREEN$db_name$WHITE" "$GREEN$user_name@localhost$WHITE"
 }
 
 get_database_menu_columns() {
@@ -528,13 +494,13 @@ select_database() {
   local -a labels
 
   if [[ "$DATABASE_CACHE_LOADED" -eq 0 ]]; then
-    load_database_cache
+    load_database_cache || return 3
   fi
 
   columns="$(get_database_menu_columns)"
   max_label_width=$((columns - left_x - DATABASE_MENU_FRAME_WIDTH + 1))
   ((max_label_width >= 1)) || max_label_width=1
-  labels=("Создать базу данных" "${DATABASE_CACHE_LABELS[@]}" "Выйти")
+  labels=("${MSG[database_manager.create]}" "${DATABASE_CACHE_LABELS[@]}" "${MSG[common.exit]}")
   for i in "${!labels[@]}"; do
     if ((${#labels[$i]} > max_label_width)); then
       labels[$i]="${labels[$i]:0:$((max_label_width - 1))}…"
@@ -565,12 +531,12 @@ delete_database() {
   local db_name="$1"
   local choice
 
-  echo -e "Вы хотите удалить базу данных ${LRED}${db_name}${WHITE}?"
-  echo 'Точные права локальных пользователей на эту базу также будут сняты.'
-  vertical_menu "current" 2 0 5 "Нет" "Да"
+  printf -- "${MSG[database_manager.drop_confirm]}\n" "$LRED$db_name$WHITE"
+  printf '%s\n' "${MSG[database_manager.drop_grants]}"
+  vertical_menu "current" 2 0 5 "${MSG[common.no]}" "${MSG[common.yes]}"
   choice=$?
   if ((choice != 1)); then
-    echo "База данных не была удалена."
+    printf '%s\n' "${MSG[database_manager.drop_cancelled]}"
     return
   fi
 
@@ -583,18 +549,20 @@ drop_database_and_cleanup() {
 
   db_name_ident="$(rish_database_escape_identifier "$db_name")"
   if ! mariadb -e "DROP DATABASE \`${db_name_ident}\`;"; then
-    echo -e "При удалении базы данных ${RED}${db_name}${WHITE} произошли ${RED}ошибки${WHITE}."
+    printf -- "${MSG[common.db_remove_failed]}\n" "$RED$db_name$WHITE"
     return 1
   fi
 
-  remove_db_mappings_by_db_name "$db_name"
   invalidate_database_cache
   if ((DATABASE_MENU_DEFAULT_INDEX > 1)); then
     DATABASE_MENU_DEFAULT_INDEX=$((DATABASE_MENU_DEFAULT_INDEX - 1))
   else
     DATABASE_MENU_DEFAULT_INDEX=0
   fi
-  echo -e "База данных ${GREEN}${db_name}${WHITE} удалена."
+  printf -- "${MSG[common.db_removed]}\n" "$GREEN$db_name$WHITE"
+  if ! update_site_db_mappings remove_database "$db_name"; then
+    printf -- "${MSG[database_manager.mapping_remove_failed]}\n" "$YELLOW$SITE_DATABASES_FILE$WHITE" >&2
+  fi
   rish_database_cleanup_dropped_grants "$db_name"
 }
 
@@ -622,7 +590,7 @@ change_database_access() {
   local -A system_users=()
 
   clear
-  printf 'База данных: %b%s%b\n\n' "$GREEN" "$db_name" "$WHITE"
+  printf -- "${MSG[common.database]}\n\n" "$GREEN$db_name$WHITE"
   grant_name="$(rish_database_grant_name "$db_name")"
   if [[ "$action" == 'grant' ]]; then
     validate_database_grant_name "$grant_name" || return 1
@@ -638,7 +606,7 @@ change_database_access() {
     WHERE u.Host = 'localhost' AND u.User <> 'root'
     GROUP BY u.User
     ORDER BY u.User;")"; then
-    printf '%bНе удалось%b получить пользователей MariaDB.\n' "$RED" "$WHITE" >&2
+    printf '%s\n' "${MSG[database_manager.users_failed]}" >&2
     return 1
   fi
 
@@ -661,28 +629,28 @@ change_database_access() {
 
   if ((${#users[@]} == 0)); then
     if [[ "$action" == 'grant' ]]; then
-      echo 'Нет пользователей RISH с учётной записью @localhost, которым ещё можно выдать права на эту базу.'
+      printf '%s\n' "${MSG[database_manager.no_grantees]}"
     else
-      echo 'У пользователей @localhost нет прав, выданных по точному имени этой базы.'
+      printf '%s\n' "${MSG[database_manager.no_exact_grants]}"
     fi
     return 0
   fi
 
-  printf 'Выберите пользователя MariaDB (%blocalhost%b).\n' "$GREEN" "$WHITE"
-  vertical_menu "current" 2 15 30 "default=${default_index}" "${user_labels[@]}" "Отмена"
+  printf -- "${MSG[database_manager.choose_user]}\n" "${GREEN}localhost$WHITE"
+  vertical_menu "current" 2 15 30 "default=${default_index}" "${user_labels[@]}" "${MSG[common.cancel]}"
   choice=$?
   ((choice < ${#users[@]} && choice != 255)) || return 0
   user="${users[$choice]}"
 
   if [[ "$action" == 'grant' ]]; then
-    button='Выдать права'
-    printf '\nВыдать права на базу %b%s%b для %b%s@localhost%b?\n' "$GREEN" "$db_name" "$WHITE" "$GREEN" "$user" "$WHITE"
+    button="${MSG[database_manager.grant]}"
+    printf -- "\n${MSG[database_manager.grant_confirm]}\n" "$GREEN$db_name$WHITE" "$GREEN$user@localhost$WHITE"
   else
-    button='Удалить пользователя'
-    printf '\nСайт, использующий этот логин, может %bпотерять доступ к базе%b.\n' "$YELLOW" "$WHITE"
-    printf '\nУдалить пользователя %b%s@localhost%b из базы %b%s%b?\n' "$GREEN" "$user" "$WHITE" "$GREEN" "$db_name" "$WHITE"
+    button="${MSG[database_manager.remove_user]}"
+    printf '\n%s\n' "${MSG[database_manager.revoke_warning]}"
+    printf -- "\n${MSG[database_manager.revoke_confirm]}\n" "$GREEN$user@localhost$WHITE" "$GREEN$db_name$WHITE"
   fi
-  vertical_menu "current" 2 0 5 "default=1" "$button" "Отмена" || return 0
+  vertical_menu "current" 2 0 5 "default=1" "$button" "${MSG[common.cancel]}" || return 0
 
   with_database_write_lock apply_database_access_change "$db_name" "$grant_name" "$user" "$action"
 }
@@ -698,17 +666,16 @@ apply_database_access_change() {
       SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES,NO_AUTO_CREATE_USER';
       USE \`$(rish_database_escape_identifier "$db_name")\`;
       GRANT ALL PRIVILEGES ON \`${grant_name_ident}\`.* TO '${user}'@'localhost';"; then
-      printf '%bMariaDB не подтвердила выдачу прав%b для %s@localhost.\n' "$RED" "$WHITE" "$user" >&2
+      printf -- "${MSG[database_manager.grant_failed]}\n" "$RED$user@localhost$WHITE" >&2
       return 1
     fi
-    printf 'Права на базу %b%s%b выданы пользователю %b%s@localhost%b.\n' "$GREEN" "$db_name" "$WHITE" "$GREEN" "$user" "$WHITE"
+    printf -- "${MSG[database_manager.granted]}\n" "$GREEN$db_name$WHITE" "$GREEN$user@localhost$WHITE"
   else
     if ! rish_database_revoke_user_grant "$grant_name" "$user" localhost; then
-      printf '%bMariaDB не подтвердила снятие прав%b для %s@localhost.\n' "$RED" "$WHITE" "$user" >&2
+      printf -- "${MSG[database_manager.revoke_failed]}\n" "$RED$user@localhost$WHITE" >&2
       return 1
     fi
-    printf 'У пользователя %b%s@localhost%b удалены прямые права, выданные на базу %b%s%b по её точному имени.\n' \
-      "$GREEN" "$user" "$WHITE" "$GREEN" "$db_name" "$WHITE"
+    printf -- "${MSG[database_manager.revoked]}\n" "$GREEN$user@localhost$WHITE" "$GREEN$db_name$WHITE"
   fi
 }
 
@@ -738,25 +705,25 @@ read_database_password() {
 
   NEW_DATABASE_PASSWORD=""
   DATABASE_PASSWORD_INPUT_ACTIVE=0
-  vertical_menu "current" 2 0 5 "Сгенерировать сложный пароль" "Ввести пароль самостоятельно" "Отмена"
+  vertical_menu "current" 2 0 5 "${MSG[common.password_generate]}" "${MSG[common.password_manual]}" "${MSG[common.cancel]}"
   choice=$?
   case "$choice" in
     0)
       NEW_DATABASE_PASSWORD="$(generate_database_password)" || {
-        printf '%bНе удалось%b сгенерировать пароль.\n' "$RED" "$WHITE" >&2
+        printf '%s\n' "${MSG[common.password_generate_failed]}" >&2
         return 1
       }
-      printf 'Сгенерирован сложный пароль из %b%s%b символов.\n' "$GREEN" '24' "$WHITE"
+      printf -- "${MSG[database_manager.password.generated]}\n" "$GREEN${#NEW_DATABASE_PASSWORD}$WHITE"
       ;;
     1)
       # A separate input screen allows removing wrapped input and scrollback, too.
       clear
       while true; do
-        printf 'Введите пароль открытым текстом. После %bEnter%b экран ввода будет очищен.\n' "$GREEN" "$WHITE"
-        printf 'Разрешены %b%s%b\n' "$GREEN" 'A-Z, a-z, 0-9 и символы !@%_+=:,./?~-' "$WHITE"
-        echo "Пустая строка — отмена."
+        printf -- "${MSG[database_manager.password.visible]}\n" "${GREEN}Enter$WHITE"
+        printf -- "${MSG[database_manager.password.allowed]}\n" "$GREEN${DATABASE_PASSWORD_CHARACTERS#A-Za-z0-9}$WHITE"
+        printf -- "${MSG[common.blank_cancel]}\n" "${GREEN}Enter$WHITE"
         echo
-        printf 'Пароль: '
+        printf '%s: ' "${MSG[common.password]}"
         DATABASE_PASSWORD_INPUT_ACTIVE=1
         IFS= read -r -e password
         choice=$?
@@ -767,7 +734,7 @@ read_database_password() {
           NEW_DATABASE_PASSWORD="$password"
           break
         fi
-        printf 'Пароль содержит %bнедопустимые символы%b. Повторите ввод.\n\n' "$RED" "$WHITE"
+        printf '%s\n\n' "${MSG[database_manager.password.invalid]}"
       done
       ;;
     *)
@@ -792,7 +759,7 @@ select_database_password_user() {
     WHERE BINARY p.TABLE_SCHEMA IN ('${db_name_sql}', '${grant_name_sql}') AND u.Host = 'localhost'
       AND u.plugin = 'mysql_native_password' AND u.User <> 'root'
     ORDER BY u.User;" 2>/dev/null)"; then
-    printf '%bНе удалось%b получить учётные записи MariaDB.\n' "$RED" "$WHITE" >&2
+    printf '%s\n' "${MSG[database_manager.users_failed]}" >&2
     return 1
   fi
   while IFS= read -r user; do
@@ -804,13 +771,12 @@ select_database_password_user() {
     fi
   done <<< "$result"
   if ((${#users[@]} == 0)); then
-    printf 'У базы %bнет подходящих пользователей%b RISH с %b%s%b и корректным файлом %bcredentials%b.\n' \
-      "$YELLOW" "$WHITE" "$GREEN" 'mysql_native_password' "$WHITE" "$GREEN" "$WHITE"
+    printf -- "${MSG[database_manager.password.no_users]}\n" "${GREEN}mysql_native_password$WHITE" "${GREEN}credentials$WHITE"
     return 1
   fi
 
-  printf 'Выберите пользователя MariaDB для смены пароля (%blocalhost%b):\n' "$GREEN" "$WHITE"
-  vertical_menu "current" 2 0 30 "default=${default_index}" "${user_labels[@]}" "Отмена"
+  printf -- "${MSG[database_manager.password.choose_user]}\n" "${GREEN}localhost$WHITE"
+  vertical_menu "current" 2 0 30 "default=${default_index}" "${user_labels[@]}" "${MSG[common.cancel]}"
   choice=$?
   ((choice >= 0 && choice < ${#users[@]})) || return 1
   SELECTED_DATABASE_PASSWORD_USER="${users[$choice]}"
@@ -841,8 +807,8 @@ change_database_password() (
     if ((preserve_password_temp == 0)); then
       discard_user_mariadb_password
     elif [[ -n "$RISH_MARIADB_PASSWORD_TEMP_FILE" ]] && ((password_recovery_reported == 0)); then
-      printf '\nОперация %bпрервана%b. Проверьте пароль MariaDB и конфигурации сайтов.\n' "$YELLOW" "$WHITE" >&2
-      printf 'Подготовленный файл с новым паролем сохранён: %b%s%b\n' "$GREEN" "$RISH_MARIADB_PASSWORD_TEMP_FILE" "$WHITE" >&2
+      printf '\n%s\n' "${MSG[database_manager.password.interrupted]}" >&2
+      printf -- "${MSG[database_manager.password.recovery]}\n" "$GREEN$RISH_MARIADB_PASSWORD_TEMP_FILE$WHITE" >&2
     fi
   }
   trap cleanup_database_password EXIT
@@ -850,12 +816,12 @@ change_database_password() (
   trap 'exit 143' TERM
   trap 'exit 129' HUP
   clear
-  printf 'База данных: %b%s%b\n\n' "$GREEN" "$db_name" "$WHITE"
+  printf -- "${MSG[common.database]}\n\n" "$GREEN$db_name$WHITE"
   select_database_password_user "$db_name" || return 1
   user="$SELECTED_DATABASE_PASSWORD_USER"
   credential_file="$(rish_credentials_file "$user")" || return 1
   echo
-  echo "Способ задания пароля:"
+  printf '%s\n' "${MSG[database_manager.password.method]}"
   read_database_password || return 1
   password="$NEW_DATABASE_PASSWORD"
   unset NEW_DATABASE_PASSWORD
@@ -871,57 +837,54 @@ change_database_password() (
       )
     WHERE p.GRANTEE = CONCAT(CHAR(39), '${user}', CHAR(39), '@', CHAR(39), 'localhost', CHAR(39))
     ORDER BY s.SCHEMA_NAME;" 2>/dev/null)"; then
-    printf '\n%bНе удалось%b определить базы пользователя. Смена пароля %bотменена%b.\n' "$RED" "$WHITE" "$YELLOW" "$WHITE" >&2
+    printf '\n%s\n' "${MSG[database_manager.password.databases_failed]}" >&2
     return 1
   fi
-  printf '\nПользователь MariaDB: %b%s@localhost%b\n' "$GREEN" "$user" "$WHITE"
-  echo "Пароль общий для всех баз этой учётной записи."
+  printf -- "\n${MSG[database_manager.password.account]}\n" "$GREEN$user@localhost$WHITE"
+  printf '%s\n' "${MSG[database_manager.password.shared]}"
   echo
-  echo "Затрагиваемые базы:"
+  printf '%s\n' "${MSG[database_manager.password.affected]}"
   while IFS= read -r affected_db; do
     [[ -n "$affected_db" ]] || continue
-    printf '  %b%s%b\n' "$GREEN" "$affected_db" "$WHITE"
+    printf '  %s\n' "$GREEN$affected_db$WHITE"
   done <<< "$databases"
   cms_database_find_sites "$user" "$databases"
   cms_database_show_sites
   echo
-  echo "После смены пароля будет предложено обновить найденные конфигурации сайтов."
-  printf 'До обновления конфигураций сайты могут %bпотерять доступ к базе%b.\n' "$YELLOW" "$WHITE"
+  printf '%s\n' "${MSG[database_manager.password.update_offer]}" "${MSG[database_manager.password.warning]}"
   if ! prepare_user_mariadb_password "$user" "$password"; then
-    printf '\n%bНе удалось%b подготовить файл %bcredentials%b. Пароль MariaDB %bне изменён%b.\n' \
-      "$RED" "$WHITE" "$GREEN" "$WHITE" "$YELLOW" "$WHITE" >&2
+    printf -- "\n${MSG[database_manager.password.prepare_failed]}\n" "${RED}credentials$WHITE" >&2
     return 1
   fi
 
-  printf '\nСменить пароль %b%s@localhost%b?\n' "$GREEN" "$user" "$WHITE"
-  vertical_menu "current" 2 0 5 "default=1" "Сменить пароль" "Отмена"
+  printf -- "\n${MSG[database_manager.password.confirm]}\n" "$GREEN$user@localhost$WHITE"
+  vertical_menu "current" 2 0 5 "default=1" "${MSG[common.password_change]}" "${MSG[common.cancel]}"
   choice=$?
   if ((choice != 0)); then
-    printf '\nСмена пароля %bотменена%b.\n' "$YELLOW" "$WHITE"
+    printf '\n%s\n' "${MSG[database_manager.password.cancelled]}"
     return 1
   fi
   echo
-  echo "Результат смены пароля:"
+  printf '%s\n' "${MSG[database_manager.password.result]}"
   # The server may have applied SET PASSWORD even if the client is interrupted.
   preserve_password_temp=1
   if ! set_database_user_password "$user" "$password"; then
     password_recovery_reported=1
-    printf 'MariaDB %bне подтвердила смену пароля%b. При обрыве соединения результат может быть неизвестен.\n' "$RED" "$WHITE" >&2
-    echo "Файлы credentials и сайтов не изменены. Проверьте состояние учётной записи." >&2
-    printf 'Подготовленный файл с новым паролем сохранён: %b%s%b\n' "$GREEN" "$RISH_MARIADB_PASSWORD_TEMP_FILE" "$WHITE" >&2
+    printf '%s\n' "${MSG[database_manager.password.unconfirmed]}" "${MSG[database_manager.password.unchanged_files]}" >&2
+    printf -- "${MSG[database_manager.password.recovery]}\n" "$GREEN$RISH_MARIADB_PASSWORD_TEMP_FILE$WHITE" >&2
     return 1
   fi
-  printf 'Пароль MariaDB для %b%s@localhost%b %bизменён%b.\n' "$GREEN" "$user" "$WHITE" "$GREEN" "$WHITE"
+  printf -- "${MSG[database_manager.password.changed]}\n" "$GREEN$user@localhost$WHITE"
   if commit_user_mariadb_password; then
     preserve_password_temp=0
-    printf 'Новый пароль сохранён: %b%s%b\n' "$GREEN" "$credential_file" "$WHITE"
+    printf -- "${MSG[database_manager.password.saved]}\n" "$GREEN$credential_file$WHITE"
   else
     credentials_saved=0
     password_recovery_reported=1
-    printf 'Пароль MariaDB изменён, но сохранить %bcredentials%b %bне удалось%b.\n' "$GREEN" "$WHITE" "$RED" "$WHITE" >&2
-    printf 'Подготовленный файл с новым паролем: %b%s%b\n' "$GREEN" "$RISH_MARIADB_PASSWORD_TEMP_FILE" "$WHITE" >&2
+    printf -- "${MSG[database_manager.password.save_failed]}\n" "${RED}credentials$WHITE" >&2
+    printf -- "${MSG[database_manager.password.recovery]}\n" "$GREEN$RISH_MARIADB_PASSWORD_TEMP_FILE$WHITE" >&2
     echo >&2
-    echo "Восстановите credentials из этого файла; старый пароль уже недействителен." >&2
+    printf '%s\n' "${MSG[database_manager.password.restore]}" >&2
   fi
   cms_database_offer_updates "$password" || return 1
   ((credentials_saved == 1))
@@ -929,16 +892,18 @@ change_database_password() (
 
 database_actions_menu() {
   local db_name="$1"
-  local size_label
+  local size_label info_label
   local choice
   local action_menu_x action_menu_y columns label
   local content_width=5
   local -a labels
 
   size_label="$(get_database_size_label "$db_name")"
+  printf -v info_label -- "${MSG[database_manager.info]}" "$size_label"
   labels=(
-    "Инфо о базе: ${size_label}" "Сменить пароль пользователя MariaDB"
-    "Добавить пользователя" "Удалить пользователя" "Удалить базу данных" "Назад"
+    "$info_label" "${MSG[database_manager.change_password]}"
+    "${MSG[database_manager.add_user]}" "${MSG[database_manager.remove_user]}"
+    "${MSG[database_manager.drop]}" "${MSG[common.back]}"
   )
   for label in "${labels[@]}"; do
     if ((${#label} > content_width)); then
@@ -953,7 +918,7 @@ database_actions_menu() {
       draw_database_action_connector
     else
       clear
-      printf 'База данных: %b%s%b\n\n' "$GREEN" "$db_name" "$WHITE"
+      printf -- "${MSG[common.database]}\n\n" "$GREEN$db_name$WHITE"
       action_menu_y=current
       action_menu_x=2
     fi
@@ -983,8 +948,8 @@ database_actions_menu() {
       4)
         clear
         echo
-        echo -e "База данных: ${GREEN}${db_name}${WHITE}"
-        echo -e "Пользователи с правами на базу: ${YELLOW}$(get_database_grantees "$db_name")${WHITE}"
+        printf -- "${MSG[common.database]}\n" "$GREEN$db_name$WHITE"
+        printf -- "${MSG[database_manager.grantees]}\n" "$YELLOW$(get_database_grantees "$db_name")$WHITE"
         delete_database "$db_name"
         wait_for_enter
         return
@@ -1001,13 +966,13 @@ database_manager_menu() {
 
   while true; do
     clear
-    echo -e "Управление базами данных ${GREEN}RISH${WHITE}"
-    echo -e "Версия MariaDB: ${GREEN}$(get_database_server_version)${WHITE}"
+    printf -- "${MSG[database_manager.title]}\n" "${GREEN}RISH$WHITE"
+    printf -- "${MSG[common.mariadb_version]}\n" "$GREEN$(get_database_server_version)$WHITE"
     if [[ -n "$DEFAULT_USER" ]]; then
-      echo -e "Пользователь по умолчанию: ${GREEN}${DEFAULT_USER}${WHITE}"
+      printf -- "${MSG[database_manager.default_user]}\n" "$GREEN$DEFAULT_USER$WHITE"
     fi
     if [[ -n "$DEFAULT_DB_NAME" ]]; then
-      echo -e "Имя базы по умолчанию: ${GREEN}${DEFAULT_DB_NAME}${WHITE}"
+      printf -- "${MSG[database_manager.default_db]}\n" "$GREEN$DEFAULT_DB_NAME$WHITE"
     fi
     echo
 
@@ -1021,6 +986,10 @@ database_manager_menu() {
         clear
         create_database
         wait_for_enter
+        ;;
+      3)
+        wait_for_enter
+        exit 1
         ;;
       0)
         database_actions_menu "$SELECTED_DATABASE"
