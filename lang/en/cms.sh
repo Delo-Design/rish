@@ -35,3 +35,5 @@ MSG[cms.installing]='Installing %s'
 MSG[cms.download]='Downloading %s…'
 MSG[cms.download_failed]='Could not download %s.'
 MSG[cms.temp_failed]='Could not create a temporary file for %s.'
+
+MSG[cms.backup_before_update]='We recommend backing up the site files and database before updating.'

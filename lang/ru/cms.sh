@@ -35,3 +35,5 @@ MSG[cms.installing]='Установка %s'
 MSG[cms.download]='Скачиваем %s…'
 MSG[cms.download_failed]='Не удалось скачать %s.'
 MSG[cms.temp_failed]='Не удалось создать временный файл для %s.'
+
+MSG[cms.backup_before_update]='Перед обновлением рекомендуем сохранить резервную копию файлов сайта и базы данных.'

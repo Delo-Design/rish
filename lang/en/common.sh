@@ -60,3 +60,6 @@ MSG[common.remove_directory]='Could not remove directory %s.'
 
 MSG[common.edit]='Edit'
 MSG[common.delete]='Delete'
+
+MSG[common.finish]='Finish'
+MSG[common.command_failed]='Command %s failed.'

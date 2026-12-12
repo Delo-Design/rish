@@ -648,77 +648,83 @@ cms_next_joomla_site() (
 )
 
 update_joomla_site() {
-  local user
-  local cr
-  local check_output
+  local user="$1" check_output cr=0 timeout_seconds=30
 
-  if ! user=$(get_site_user "$directory"); then
-    echo -e "Выбран ${RED}неверный${WHITE} каталог для сайта."
-    wait_for_enter
-    exit 1
-  fi
-
-  echo -e "Перед обновлением рекомендуется создать резервную копию файлов сайта и базы данных."
-  echo -e "Продолжить обновление Joomla для сайта ${YELLOW}${site_name}${WHITE}?"
-  vertical_menu "current" 2 0 5 "Продолжить" "Отмена"
-  cr=$?
-  if (( cr != 0 )); then
-    echo "Обновление Joomla отменено."
-    return 1
-  fi
-
-  echo "Проверяем наличие обновлений Joomla..."
+  printf '%s\n' "${MSG[cms_joomla.check_updates]}"
   check_output=$(
     cd "$joomla_path" &&
-      timeout 30s runuser -u "$user" -- "$php_bin" cli/joomla.php core:check-updates --no-ansi 2>&1
-  )
-  cr=$?
+      timeout "${timeout_seconds}s" runuser -u "$user" -- "$php_bin" cli/joomla.php core:check-updates --no-ansi 2>&1
+  ) || cr=$?
   printf '%s\n' "$check_output"
-  if (( cr == 124 )); then
-    echo -e "Проверка обновлений Joomla ${RED}не завершилась за 30 секунд${WHITE}."
-    echo "Проверьте доступ к серверу обновлений."
+  if ((cr == 124)); then
+    printf -- "${MSG[cms_joomla.check_timeout]}\n" "$RED$timeout_seconds$WHITE"
     return 1
-  elif (( cr != 0 )); then
-    echo -e "Не удалось ${RED}проверить наличие обновлений Joomla${WHITE}."
-    return 1
-  fi
-
-  if [[ "$check_output" == *"You already have the latest Joomla version "* ]]; then
-    echo "Обновления Joomla не требуются: установлена актуальная версия."
-    return 0
-  fi
-
-  echo "Обновляем Joomla..."
-  if ! (
-    cd "$joomla_path" &&
-      runuser -u "$user" -- "$php_bin" cli/joomla.php core:update
-  ); then
-    echo -e "Обновление Joomla ${RED}завершилось с ошибкой${WHITE}."
+  elif ((cr != 0)); then
+    printf '%s\n' "${MSG[cms_joomla.check_failed]}"
     return 1
   fi
 
-  echo -e "Обновление Joomla ${GREEN}завершено${WHITE}."
+  # Joomla CLI возвращает 0 и при отсутствии обновлений, и при отсутствии ссылки.
+  # Ответы CLI не зависят от языка интерфейса RISH.
+  case "$check_output" in
+    *"You already have the latest Joomla version "*)
+      printf '%s\n' "${MSG[cms_joomla.up_to_date]}"
+      return 0
+      ;;
+    *"We cannot find an update URL"*)
+      printf '%s\n' "${MSG[cms_joomla.no_update_url]}"
+      return 1
+      ;;
+    *"New Joomla Version "*) ;;
+    *)
+      printf '%s\n' "${MSG[cms_joomla.check_failed]}"
+      return 1
+      ;;
+  esac
+
+  printf '%s\n' "${MSG[cms_joomla.updating]}"
+  if ! run_joomla_cli "$user" core:update; then
+    printf -- "${MSG[common.update_failed]}\n" "${RED}Joomla$WHITE"
+    return 1
+  fi
+  printf '%s\n' "${MSG[cms_joomla.updated]}"
 }
 
 update_joomla() {
-  local next_site
+  local user next_site next_label choice
 
-  while update_joomla_site; do
-    if ! next_site="$(cms_next_joomla_site)"; then
-      vertical_menu "current" 2 0 5 "Завершить"
+  rish_load_messages cms_joomla || return 1
+  while true; do
+    if ! user=$(get_site_user "$directory"); then
+      printf '%s\n' "${MSG[cms.invalid_directory]}"
+      break
+    fi
+    printf '%s\n' "${MSG[cms.backup_before_update]}"
+    printf -- "${MSG[cms_joomla.update_confirm]}\n" "$YELLOW$site_name$WHITE"
+    if ! vertical_menu current 2 0 5 "${MSG[common.continue]}" "${MSG[common.cancel]}"; then
+      printf '%s\n' "${MSG[common.action_cancelled]}"
+      wait_for_enter
       return 0
     fi
 
-    vertical_menu "current" 2 0 5 "Завершить" "Перейти к следующему сайту: ${next_site##*/}"
-    (($? == 1)) || return 0
+    update_joomla_site "$user" || break
+    if ! next_site="$(cms_next_joomla_site)"; then
+      vertical_menu current 2 0 5 "${MSG[common.finish]}" || :
+      return 0
+    fi
 
+    printf -v next_label -- "${MSG[cms_joomla.next_site]}" "${next_site##*/}"
+    choice=0
+    vertical_menu current 2 0 5 "${MSG[common.finish]}" "$next_label" || choice=$?
+    ((choice == 1)) || return 0
     if ! cms_prepare_joomla_update_context "$next_site" 2>/dev/null; then
-      printf 'Сайт %b%s%b больше недоступен для обновления Joomla.\n' "$YELLOW" "${next_site##*/}" "$WHITE"
+      printf -- "${MSG[cms_joomla.next_unavailable]}\n" "$YELLOW${next_site##*/}$WHITE"
       break
     fi
     echo
   done
   wait_for_enter
+  return 1
 }
 
 joomla_config_value() {
@@ -745,7 +751,7 @@ joomla_user_count() {
   mariadb "$db_name" -NBe "SELECT COUNT(*) FROM \`${db_prefix}users\`;" 2>/dev/null
 }
 
-run_joomla_user_command() {
+run_joomla_cli() {
   local user="$1"
   shift
 
@@ -766,216 +772,146 @@ shell_quote_command() {
   printf '%s' "${quoted[*]}"
 }
 
+joomla_command_failed() {
+  printf -- "${MSG[common.command_failed]}\n" "$RED$1$WHITE"
+}
+
 show_joomla_users() {
-  local user="$1"
-  local user_count="$2"
-  local cr
+  local user="$1" user_count="$2" choice=0
 
   if [[ ! "$user_count" =~ ^[0-9]+$ || "$user_count" -gt "$joomla_users_full_list_limit" ]]; then
-    if [[ "$user_count" =~ ^[0-9]+$ ]]; then
-      echo -e "На сайте ${YELLOW}${user_count}${WHITE} пользователей."
-    else
-      echo -e "Количество пользователей ${YELLOW}не удалось определить${WHITE}."
-    fi
-    echo -e "Полный вывод может быть очень большим. Показать весь список?"
-    vertical_menu "current" 2 0 5 "Нет" "Да"
-    cr=$?
-    if (( cr != 1 )); then
-      echo "Вывод полного списка отменен."
-      wait_for_enter
-      return
+    printf '%s\n' "${MSG[cms_joomla.all_confirm]}"
+    vertical_menu current 2 0 5 "${MSG[common.no]}" "${MSG[common.yes]}" || choice=$?
+    if ((choice != 1)); then
+      printf '%s\n' "${MSG[cms_joomla.all_cancelled]}"
+      return 0
     fi
   fi
-
-  run_joomla_user_command "$user" user:list
-  wait_for_enter
+  run_joomla_cli "$user" user:list || joomla_command_failed user:list
 }
 
-show_joomla_users_head() {
-  local user="$1"
-  local label="$2"
-  local line_limit="$3"
-  local cr
+# В таблице Joomla одна запись начинается с ID. Заголовок и рамку не считаем.
+# Без ограничения выводим только членов группы Super Users.
+show_joomla_users_subset() {
+  local user="$1" limit="${2:-0}"
+  local -a status
 
-  (
-    cd "$joomla_path" &&
-      runuser -u "$user" -- "$php_bin" cli/joomla.php user:list | head -n "$line_limit"
-  )
-  cr=$?
-  if (( cr != 0 )); then
-    echo -e "Команда ${RED}user:list${WHITE} завершилась с ошибкой."
-  else
-    echo -e "Показано начало списка: ${GREEN}${label}${WHITE}."
+  run_joomla_cli "$user" user:list |
+    awk -v limit="$limit" '
+      function is_super_user(groups) {
+        # Groups — последний столбец. Имя пользователя может содержать Super Users.
+        sub(/[[:space:]]+$/, "", groups)
+        sub(/^.*[[:space:]][[:space:]]+/, "", groups)
+        return tolower(groups) ~ /(^|, *)super users(,|$)/
+      }
+      /^[[:space:]]*[0-9]+[[:space:]]/ {
+        rows++
+        if (limit ? rows <= limit : is_super_user($0)) {
+          if (!shown++) printf "%s", header
+          print
+        }
+        next
+      }
+      !rows { header = header $0 ORS; next }
+      /^[[:space:]-]+$/ && /-/ { footer = $0 }
+      END {
+        if (!shown) exit 1
+        if (footer) print footer
+      }
+    '
+  status=("${PIPESTATUS[@]}")
+  if ((status[0] != 0 || status[1] > 1)); then
+    joomla_command_failed user:list
+  elif ((limit)); then
+    printf -- "${MSG[cms_joomla.first_shown]}\n" "$GREEN$limit$WHITE"
+  elif ((status[1] == 1)); then
+    printf '%s\n' "${MSG[cms_joomla.no_super]}"
   fi
-  wait_for_enter
-}
-
-show_joomla_super_users() {
-  local user="$1"
-  local cr
-
-  (
-    set -o pipefail
-    cd "$joomla_path" &&
-      runuser -u "$user" -- "$php_bin" cli/joomla.php user:list |
-        awk '
-          function print_header() {
-            if (header_printed) {
-              return
-            }
-            for (i = 1; i <= header_count; i++) {
-              print header[i]
-            }
-            header_printed = 1
-          }
-
-          /^[[:space:]]*[0-9]+[[:space:]]/ {
-            in_data = 1
-            if (tolower($0) ~ /super users/) {
-              print_header()
-              print
-              found = 1
-            }
-            next
-          }
-
-          !in_data {
-            header[++header_count] = $0
-            next
-          }
-
-          found && $0 ~ /^[[:space:]-]+$/ {
-            footer = $0
-          }
-
-          END {
-            if (found && footer) {
-              print footer
-            }
-            exit found ? 0 : 1
-          }
-        '
-  )
-  cr=$?
-  if (( cr == 1 )); then
-    echo -e "Пользователи группы ${YELLOW}Super Users${WHITE} не найдены в выводе user:list."
-  elif (( cr != 0 )); then
-    echo -e "Команда ${RED}user:list${WHITE} завершилась с ошибкой."
-  fi
-  wait_for_enter
 }
 
 filter_joomla_users() {
-  local user="$1"
-  local pattern
-  local cr
+  local user="$1" pattern
+  local -a status
 
-  echo -e "Введите строку для фильтра user:list через ${GREEN}grep -i${WHITE} (пустая строка для выхода): ${GREEN}"
-  read -r -e pattern
-  echo -e -n "${WHITE}"
-  if [[ -z "$pattern" ]]; then
-    echo "Фильтр отменен."
-    wait_for_enter
-    return
+  printf -- "${MSG[cms_joomla.filter_prompt]}\n" "${GREEN}grep -i$WHITE"
+  if ! read -r -e pattern || [[ -z "$pattern" ]]; then
+    printf '%s\n' "${MSG[cms_joomla.filter_cancelled]}"
+    return 0
   fi
 
-  (
-    set -o pipefail
-    cd "$joomla_path" &&
-      runuser -u "$user" -- "$php_bin" cli/joomla.php user:list | grep -i -- "$pattern"
-  )
-  cr=$?
-  if (( cr == 1 )); then
-    echo -e "Совпадений по строке ${YELLOW}${pattern}${WHITE} не найдено."
-  elif (( cr != 0 )); then
-    echo -e "Команда ${RED}user:list${WHITE} завершилась с ошибкой."
+  run_joomla_cli "$user" user:list | grep -i -- "$pattern"
+  status=("${PIPESTATUS[@]}")
+  if ((status[1] > 1)); then
+    printf -- "${MSG[cms_joomla.filter_failed]}\n" "$YELLOW$pattern$WHITE"
+  elif ((status[0] != 0)); then
+    joomla_command_failed user:list
+  elif ((status[1] == 1)); then
+    printf -- "${MSG[cms_joomla.no_match]}\n" "$YELLOW$pattern$WHITE"
   fi
-  wait_for_enter
 }
 
 manage_joomla_users() {
-  local user
-  local user_count
-  local choice
-  local -a menu_items
-  local -a menu_actions
+  local user user_count choice action limit label
+  local -a menu_items menu_actions
 
+  rish_load_messages cms_joomla || return 1
   if ! user=$(get_site_user "$directory"); then
-    echo -e "Выбран ${RED}неверный${WHITE} каталог для сайта."
+    printf '%s\n' "${MSG[cms.invalid_directory]}"
     wait_for_enter
-    return
+    return 1
   fi
 
   while true; do
     clear
-    echo -e "Управление пользователями Joomla для сайта: ${GREEN}${site_name}${WHITE}"
-    echo -e "DocumentRoot сайта: ${GREEN}${site_path}${WHITE}"
-    if user_count=$(joomla_user_count); then
-      echo -e "Пользователей Joomla: ${GREEN}${user_count}${WHITE}"
-      if [[ "$user_count" =~ ^[0-9]+$ && "$user_count" -gt "$joomla_users_full_list_limit" ]]; then
-        echo -e "Полный список больше ${YELLOW}${joomla_users_full_list_limit}${WHITE}; перед выводом будет запрошено подтверждение."
+    printf -- "${MSG[cms_joomla.users_title]}\n" "$GREEN$site_name$WHITE"
+    printf '%s %s\n' "${MSG[site.public_folder]}" "$GREEN$site_path$WHITE"
+    if user_count=$(joomla_user_count) && [[ "$user_count" =~ ^[0-9]+$ ]]; then
+      printf -- "${MSG[cms_joomla.users_count]}\n" "$GREEN$user_count$WHITE"
+      if ((user_count > joomla_users_full_list_limit)); then
+        printf -- "${MSG[cms_joomla.users_limit]}\n" "$YELLOW$joomla_users_full_list_limit$WHITE"
       fi
     else
       user_count=""
-      echo -e "Пользователей Joomla: ${YELLOW}не удалось определить${WHITE}"
+      printf '%s\n' "${MSG[cms_joomla.count_unknown]}"
     fi
-    echo
-    echo "Выберите действие:"
+    printf '\n%s\n' "${MSG[common.choose_action]}"
 
-    menu_items=("Показать всех пользователей (user:list)")
-    menu_actions=("show_users")
-    if [[ "$user_count" =~ ^[0-9]+$ && "$user_count" -gt 500 ]]; then
-      menu_items+=("Показать первые 200 пользователей" "Показать первые 1000 пользователей")
-      menu_actions+=("show_head_200" "show_head_1000")
+    menu_items=("${MSG[cms_joomla.show_all]}")
+    menu_actions=(show_users)
+    if ((user_count > 500)); then
+      for limit in 200 1000; do
+        printf -v label -- "${MSG[cms_joomla.show_first]}" "$limit"
+        menu_items+=("$label")
+        menu_actions+=("show_head_$limit")
+      done
     fi
     menu_items+=(
-      "Показать Super User пользователей (user:list)"
-      "Показать отфильтрованный список пользователей"
-      "Добавить пользователя (user:add)"
-      "Сбросить пароль (user:reset-password)"
-      "Удалить пользователя (user:delete)"
-      "Добавить пользователя в группу (user:addtogroup)"
-      "Удалить пользователя из группы (user:removefromgroup)"
-      "Выйти"
+      "${MSG[cms_joomla.show_super]}"
+      "${MSG[cms_joomla.filter]}"
+      "${MSG[cms_joomla.add_user]}"
+      "${MSG[cms_joomla.reset_password]}"
+      "${MSG[cms_joomla.delete_user]}"
+      "${MSG[cms_joomla.add_to_group]}"
+      "${MSG[cms_joomla.remove_from_group]}"
+      "${MSG[common.exit]}"
     )
     menu_actions+=(
-      "show_super_users"
-      "filter_users"
-      "user:add"
-      "user:reset-password"
-      "user:delete"
-      "user:addtogroup"
-      "user:removefromgroup"
-      "back"
+      show_super_users filter_users user:add user:reset-password user:delete
+      user:addtogroup user:removefromgroup back
     )
 
-    vertical_menu "current" 2 0 45 "${menu_items[@]}"
-    choice=$?
-    if (( choice == 255 )) || [[ "${menu_actions[${choice}]}" == "back" ]]; then
-      return
-    fi
-
-    case "${menu_actions[${choice}]}" in
-      show_users)
-        show_joomla_users "$user" "$user_count"
-        ;;
-      show_head_200)
-        show_joomla_users_head "$user" "первые 200 пользователей" 220
-        ;;
-      show_head_1000)
-        show_joomla_users_head "$user" "первые 1000 пользователей" 1020
-        ;;
-      show_super_users)
-        show_joomla_super_users "$user"
-        ;;
-      filter_users)
-        filter_joomla_users "$user"
-        ;;
-      user:*)
-        run_joomla_user_command "$user" "${menu_actions[${choice}]}"
-        wait_for_enter
-        ;;
+    choice=0
+    vertical_menu current 2 0 45 "${menu_items[@]}" || choice=$?
+    action="${menu_actions[choice]:-back}"
+    case "$action" in
+      show_users) show_joomla_users "$user" "$user_count" ;;
+      show_head_*) show_joomla_users_subset "$user" "${action#show_head_}" ;;
+      show_super_users) show_joomla_users_subset "$user" ;;
+      filter_users) filter_joomla_users "$user" ;;
+      user:*) run_joomla_cli "$user" "$action" || joomla_command_failed "$action" ;;
+      *) return 0 ;;
     esac
+    wait_for_enter
   done
 }
 
@@ -1331,46 +1267,34 @@ audit_joomla_extensions() {
 }
 
 run_manual_joomla_cli_command() {
-  local user
-  local command_line
-  local full_command
-  local cron_command
+  local user command_line full_command cron_command
   local -a command_args
 
+  rish_load_messages cms_joomla || return 1
   if ! user=$(get_site_user "$directory"); then
-    echo -e "Выбран ${RED}неверный${WHITE} каталог для сайта."
+    printf '%s\n' "${MSG[cms.invalid_directory]}"
     wait_for_enter
-    return
+    return 1
   fi
 
-  run_joomla_user_command "$user" list
-
+  run_joomla_cli "$user" list || joomla_command_failed list
   while true; do
-    echo
-    echo 'Введите CLI команду Joomla без "php cli/joomla.php".'
-    echo -e "Например, для вывода списка пользователей введите: ${GREEN}user:list${WHITE}"
-    echo "Аргументы с пробелами в кавычках не поддерживаются."
-    echo
-    echo -e "Пустая строка - выход. Команда: ${GREEN}"
-    read -r -e command_line
-    echo -e -n "${WHITE}"
-    if [[ -z "$command_line" ]]; then
-      return
-    fi
-
+    printf -- "\n${MSG[cms_joomla.cli_help]}\n" "${GREEN}php cli/joomla.php$WHITE"
+    printf -- "${MSG[cms_joomla.cli_example]}\n" "${GREEN}user:list$WHITE"
+    printf '%s\n\n%s\n' "${MSG[cms_joomla.cli_quotes]}" "${MSG[cms_joomla.cli_prompt]}"
+    read -r -e command_line || return 0
     read -r -a command_args <<< "$command_line"
+    ((${#command_args[@]})) || return 0
+
     full_command="cd $(shell_quote_command "$joomla_path") && $(shell_quote_command runuser -u "$user" -- "$php_bin" cli/joomla.php "${command_args[@]}")"
     cron_command="cd $(shell_quote_command "$joomla_path") && $(shell_quote_command "$php_bin" cli/joomla.php "${command_args[@]}")"
     # CRON обрабатывает проценты до передачи команды оболочке.
     cron_command="${cron_command//%/\\%}"
     echo
-    run_joomla_user_command "$user" "${command_args[@]}"
-    echo
-    echo "Команда для запуска от root:"
-    echo "$full_command"
-    echo
-    echo "Команда для CRON пользователя ${user}:"
-    echo "$cron_command"
+    run_joomla_cli "$user" "${command_args[@]}" || joomla_command_failed "${command_args[0]}"
+    printf '\n%s\n%s\n\n' "${MSG[cms_joomla.cli_root]}" "$full_command"
+    printf -- "${MSG[cms_joomla.cli_cron]}\n" "$GREEN$user$WHITE"
+    printf '%s\n' "$cron_command"
   done
 }
 

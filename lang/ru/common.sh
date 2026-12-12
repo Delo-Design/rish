@@ -60,3 +60,6 @@ MSG[common.remove_directory]='Не удалось удалить каталог 
 
 MSG[common.edit]='Редактировать'
 MSG[common.delete]='Удалить'
+
+MSG[common.finish]='Завершить'
+MSG[common.command_failed]='Команда %s завершилась с ошибкой.'
