@@ -57,3 +57,6 @@ MSG[common.remove_linux]='Не удалось удалить учётную за
 MSG[common.remove_group]='Не удалось удалить группу %s.'
 MSG[common.remove_group_members]='Группа %s не удалена. В ней остались участники: %s.'
 MSG[common.remove_directory]='Не удалось удалить каталог %s.'
+
+MSG[common.edit]='Редактировать'
+MSG[common.delete]='Удалить'

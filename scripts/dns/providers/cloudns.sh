@@ -173,16 +173,18 @@ cloudns_api() {
   if ! status="$(jq -ser --arg endpoint "$endpoint" '
     select(length == 1) | .[0] |
     if type == "object" and .status == "Failed" then "Failed"
-    elif $endpoint != "dns/records" or . == [] or . == {} then ""
+    elif $endpoint != "dns/records" then
+      if type == "object" and .status == "Success" then "Success" else empty end
+    elif . == [] or . == {} then ""
     elif type == "object" and any(.[]; type == "object")
-      and all(.[] | objects; (.type | type == "string" and length > 0)
-        and (.host // "" | type == "string")) then ""
+      and all(.[] | objects; (.type | type == "string" and length > 0 and (test("[[:cntrl:]]") | not))
+        and (.host // "" | type == "string" and (test("[[:cntrl:]]") | not))) then ""
     else empty end' <<< "$response" 2>/dev/null)"; then
     DNS_PROVIDER_ERROR="api_error"
     if [[ "$endpoint" == dns/records ]]; then
       printf -- "${MSG[dns.records_invalid]}\n" ClouDNS >&2
     else
-      printf '%s\n' "${MSG[selectel_auth.unknown_response]}" >&2
+      printf -- "${MSG[dns.write_unconfirmed]}\n" ClouDNS >&2
     fi
     return 1
   fi
@@ -276,13 +278,13 @@ cloudns_records_json() {
   return "$status"
 }
 
-provider_list_records() {
-  local zone_id="$1"
+# Одинаковое представление значений для меню и для поиска ID по содержимому.
+cloudns_record_rows() {
   local zone_name="${DNS_ZONE_NAME:-${DNS_DOMAIN%.}}"
   local records_json
 
   records_json="$(cloudns_records_json "$zone_name")" || return 1
-  jq -r --arg zone "$(dns_fqdn "$zone_name")" '
+  jq -c --arg zone "$(dns_fqdn "$zone_name")" '
     def fqdn($host):
       if $host == "" or $host == "@" then $zone
       elif ($host | endswith(".")) then $host
@@ -314,156 +316,81 @@ provider_list_records() {
       | select(.type != "")
       | select(.type != "SOA")
     ]
-    | group_by(.name + "\u0000" + .type)
-    | .[]
-    | "\(.[0].type)\t\(.[0].ttl)\t\(.[0].name)\t\([.[].record] | tojson)\t\([.[].id] | tojson)"
   ' <<< "$records_json"
 }
 
+provider_list_records() {
+  local rows
+  rows="$(cloudns_record_rows)" || return 1
+  # У ClouDNS TTL может отличаться у записей с одинаковыми именем и типом.
+  jq -r '
+    group_by(.name, .type, .ttl)
+    | .[]
+    | "\(.[0].type)\t\(.[0].ttl)\t\(.[0].name)\t\([.[].record] | tojson)\t\([.[].id] | tojson)"
+  ' <<< "$rows"
+}
+
 cloudns_host_from_name() {
-  local name="$1"
-  local zone_name="${DNS_ZONE_NAME:-${DNS_DOMAIN%.}}"
-  local zone_fqdn
+  local name="${1%.}"
+  local zone_name="${DNS_ZONE_NAME:-$DNS_DOMAIN}"
 
-  zone_fqdn="$(dns_fqdn "$zone_name")"
-  if [[ "$name" == "$zone_fqdn" || "${name%.}" == "$zone_name" ]]; then
-    return
+  zone_name="${zone_name%.}"
+  [[ "${name,,}" != "${zone_name,,}" ]] || return 0
+  if [[ "${name,,}" == *".${zone_name,,}" ]]; then
+    name="${name:0:${#name}-${#zone_name}-1}"
   fi
-
-  name="${name%.}"
-  printf '%s' "${name%."$zone_name"}"
+  printf '%s' "$name"
 }
 
-cloudns_split_record() {
-  local type="$1"
-  local record="$2"
-  local priority=""
-
-  if [[ "$type" == "MX" && "$record" == *" "* ]]; then
-    priority="${record%% *}"
-    record="${record#* }"
-  fi
-
-  printf '%s\t%s\n' "$record" "$priority"
-}
-
-cloudns_add_single_record() {
-  local name="$1"
-  local type="$2"
-  local ttl="$3"
-  local record="$4"
-  local host
-  local record_value
-  local priority
-  local weight=""
-  local port=""
-  local algorithm=""
-  local fp_type=""
-  local caa_flag=""
-  local caa_type=""
-  local caa_value=""
-  local split
+cloudns_write_record() {
+  local name="$1" type="$2" ttl="$3" record="$4" record_id="${5:-}"
+  local endpoint host priority="" weight="" port="" algorithm="" fp_type=""
+  local caa_flag="" caa_type="" caa_value=""
   local -a params
 
   host="$(cloudns_host_from_name "$name")"
-  split="$(cloudns_split_record "$type" "$record")"
-  record_value="${split%%$'\t'*}"
-  priority="${split#*$'\t'}"
+  params=("domain-name=${DNS_ZONE_NAME:-${DNS_DOMAIN%.}}")
+  if [[ -n "$record_id" ]]; then
+    endpoint="dns/mod-record"
+    params+=("record-id=$record_id")
+  else
+    endpoint="dns/add-record"
+    params+=("record-type=$type")
+  fi
 
+  # TXT передаём целиком, в том числе табуляции и переводы строк.
   case "$type" in
+    MX)
+      if [[ "$record" =~ ^([0-9]+)[[:space:]]+(.+)$ ]]; then
+        priority="${BASH_REMATCH[1]}"
+        record="${BASH_REMATCH[2]}"
+      fi
+      ;;
     SRV)
-      read -r priority weight port record_value <<< "$record"
+      read -r priority weight port record <<< "$record"
       ;;
     SSHFP)
-      read -r algorithm fp_type record_value <<< "$record"
+      read -r algorithm fp_type record <<< "$record"
       ;;
     CAA)
       read -r caa_flag caa_type caa_value <<< "$record"
       caa_value="${caa_value#\"}"
       caa_value="${caa_value%\"}"
-      record_value="$caa_value"
+      record="$caa_value"
       ;;
   esac
 
-  params=(
-    "domain-name=${DNS_ZONE_NAME:-${DNS_DOMAIN%.}}"
-    "record-type=${type}"
-    "host=${host}"
-    "record=${record_value}"
-    "ttl=${ttl}"
-  )
-  if [[ -n "$priority" && "$priority" != "$record_value" ]]; then
-    params+=("priority=${priority}")
-  fi
-  [[ -z "$weight" ]] || params+=("weight=${weight}")
-  [[ -z "$port" ]] || params+=("port=${port}")
-  [[ -z "$algorithm" ]] || params+=("algorithm=${algorithm}")
-  [[ -z "$fp_type" ]] || params+=("fp_type=${fp_type}")
-  [[ -z "$caa_flag" ]] || params+=("caa_flag=${caa_flag}")
-  [[ -z "$caa_type" ]] || params+=("caa_type=${caa_type}")
-  [[ -z "$caa_value" ]] || params+=("caa_value=${caa_value}")
+  params+=("host=$host" "record=$record" "ttl=$ttl")
+  [[ -z "$priority" ]] || params+=("priority=$priority")
+  [[ -z "$weight" ]] || params+=("weight=$weight")
+  [[ -z "$port" ]] || params+=("port=$port")
+  [[ -z "$algorithm" ]] || params+=("algorithm=$algorithm")
+  [[ -z "$fp_type" ]] || params+=("fp_type=$fp_type")
+  [[ -z "$caa_flag" ]] || params+=("caa_flag=$caa_flag")
+  [[ -z "$caa_type" ]] || params+=("caa_type=$caa_type")
+  [[ -z "$caa_value" ]] || params+=("caa_value=$caa_value")
 
-  cloudns_api "dns/add-record" "${params[@]}" >/dev/null
-}
-
-cloudns_modify_single_record() {
-  local record_id="$1"
-  local name="$2"
-  local type="$3"
-  local ttl="$4"
-  local record="$5"
-  local host
-  local record_value
-  local priority
-  local weight=""
-  local port=""
-  local algorithm=""
-  local fp_type=""
-  local caa_flag=""
-  local caa_type=""
-  local caa_value=""
-  local split
-  local -a params
-
-  host="$(cloudns_host_from_name "$name")"
-  split="$(cloudns_split_record "$type" "$record")"
-  record_value="${split%%$'\t'*}"
-  priority="${split#*$'\t'}"
-
-  case "$type" in
-    SRV)
-      read -r priority weight port record_value <<< "$record"
-      ;;
-    SSHFP)
-      read -r algorithm fp_type record_value <<< "$record"
-      ;;
-    CAA)
-      read -r caa_flag caa_type caa_value <<< "$record"
-      caa_value="${caa_value#\"}"
-      caa_value="${caa_value%\"}"
-      record_value="$caa_value"
-      ;;
-  esac
-
-  params=(
-    "domain-name=${DNS_ZONE_NAME:-${DNS_DOMAIN%.}}"
-    "record-id=${record_id}"
-    "host=${host}"
-    "record=${record_value}"
-    "ttl=${ttl}"
-  )
-  if [[ -n "$priority" && "$priority" != "$record_value" ]]; then
-    params+=("priority=${priority}")
-  fi
-  [[ -z "$weight" ]] || params+=("weight=${weight}")
-  [[ -z "$port" ]] || params+=("port=${port}")
-  [[ -z "$algorithm" ]] || params+=("algorithm=${algorithm}")
-  [[ -z "$fp_type" ]] || params+=("fp_type=${fp_type}")
-  [[ -z "$caa_flag" ]] || params+=("caa_flag=${caa_flag}")
-  [[ -z "$caa_type" ]] || params+=("caa_type=${caa_type}")
-  [[ -z "$caa_value" ]] || params+=("caa_value=${caa_value}")
-
-  cloudns_api "dns/mod-record" "${params[@]}" >/dev/null
+  cloudns_api "$endpoint" "${params[@]}" >/dev/null
 }
 
 provider_create_record() {
@@ -474,10 +401,15 @@ provider_create_record() {
   local records_json="$5"
   local record
 
-  while IFS= read -r record; do
+  if ! jq -e 'type == "array" and all(.[]; type == "string" and index("\u0000") == null)' \
+    <<< "$records_json" >/dev/null 2>&1; then
+    printf -- "${MSG[dns.values_invalid]}\n" "${YELLOW}$type $name${WHITE}" >&2
+    return 1
+  fi
+  while IFS= read -r -d '' record; do
     [[ -n "$record" || "$type" == "TXT" ]] || continue
-    cloudns_add_single_record "$name" "$type" "$ttl" "$record" || return 1
-  done < <(jq -r '.[]' <<< "$records_json")
+    cloudns_write_record "$name" "$type" "$ttl" "$record" || return 1
+  done < <(jq -j '.[] | ., "\u0000"' <<< "$records_json")
 }
 
 provider_add_record_value() {
@@ -487,62 +419,17 @@ provider_add_record_value() {
   local ttl="$4"
   local value="$5"
 
-  cloudns_add_single_record "$name" "$type" "$ttl" "$value"
+  cloudns_write_record "$name" "$type" "$ttl" "$value"
 }
 
 cloudns_find_record_ids() {
-  local name="$1"
-  local type="$2"
-  local zone_name="${DNS_ZONE_NAME:-${DNS_DOMAIN%.}}"
-  local records_json
+  local name="$1" type="$2" rows
 
-  records_json="$(cloudns_records_json "$zone_name")" || return 1
-  jq -r --arg zone "$(dns_fqdn "$zone_name")" --arg name "$name" --arg type "$type" '
-    def fqdn($host):
-      if $host == "" or $host == "@" then $zone
-      elif ($host | endswith(".")) then $host
-      else "\($host).\($zone)"
-      end;
-
-    to_entries[]
-    | select(.value | type == "object")
-    | select((.value.type | ascii_upcase) == $type and fqdn(.value.host // "@") == $name)
-    | (.value.id // .key)
-  ' <<< "$records_json"
-}
-
-cloudns_find_record_id() {
-  local name="$1"
-  local type="$2"
-  local value="$3"
-  local zone_name="${DNS_ZONE_NAME:-${DNS_DOMAIN%.}}"
-  local records_json
-
-  records_json="$(cloudns_records_json "$zone_name")" || return 1
-  jq -r --arg zone "$(dns_fqdn "$zone_name")" --arg name "$name" --arg type "$type" --arg value "$value" '
-    def fqdn($host):
-      if $host == "" or $host == "@" then $zone
-      elif ($host | endswith(".")) then $host
-      else "\($host).\($zone)"
-      end;
-    def user_record:
-      if .type == "SRV" and ((.priority // "") | tostring) != "" and ((.weight // "") | tostring) != "" and ((.port // "") | tostring) != "" then
-        "\((.priority // "") | tostring) \((.weight // "") | tostring) \((.port // "") | tostring) \(.record // "")"
-      elif .type == "SSHFP" and ((.algorithm // "") | tostring) != "" and ((.fp_type // "") | tostring) != "" then
-        "\((.algorithm // "") | tostring) \((.fp_type // "") | tostring) \(.record // "")"
-      elif .type == "CAA" and ((.caa_flag // "") | tostring) != "" and ((.caa_type // "") | tostring) != "" then
-        "\((.caa_flag // "") | tostring) \((.caa_type // "") | tostring) \((.caa_value // .record // "") | tojson)"
-      elif .type == "MX" and ((.priority // "") | tostring) != "" and ((.record // "") | test("^[0-9]+[[:space:]]") | not) then
-        "\((.priority // "") | tostring) \(.record // "")"
-      else
-        (.record // "")
-      end;
-
-    to_entries[]
-    | select(.value | type == "object")
-    | select((.value.type | ascii_upcase) == $type and fqdn(.value.host // "@") == $name and (.value | .type = (.type | ascii_upcase) | user_record) == $value)
-    | (.value.id // .key)
-  ' <<< "$records_json" | head -n 1
+  rows="$(cloudns_record_rows)" || return 1
+  jq -r --arg name "${name,,}" --arg type "$type" --arg value "${3:-}" --argjson count "$#" '
+    map(select(.type == $type and (.name | ascii_downcase) == $name))
+    | if $count == 3 then first(.[] | select(.record == $value) | .id) else .[].id end
+  ' <<< "$rows"
 }
 
 provider_delete_rrset() {
@@ -569,7 +456,7 @@ provider_delete_rrset() {
 
   if ((found == 0)); then
     DNS_PROVIDER_ERROR="record_not_found"
-    echo -e "Запись ${YELLOW}${type} ${name}${WHITE} не найдена." >&2
+    printf -- "${MSG[dns.record_not_found]}\n" "${YELLOW}$type $name${WHITE}" >&2
     return 1
   fi
 }
@@ -595,15 +482,15 @@ provider_update_record_value() {
   local record_id="${7:-}"
 
   if [[ -z "$record_id" ]]; then
-    record_id="$(cloudns_find_record_id "$name" "$type" "$old_value")" || return 1
+    record_id="$(cloudns_find_record_ids "$name" "$type" "$old_value")" || return 1
   fi
   if [[ -z "$record_id" ]]; then
     DNS_PROVIDER_ERROR="record_not_found"
-    echo -e "Значение ${YELLOW}${old_value}${WHITE} в ${YELLOW}${type} ${name}${WHITE} не найдено." >&2
+    printf -- "${MSG[dns.value_not_found]}\n" "${YELLOW}${old_value}${WHITE}" "${YELLOW}$type $name${WHITE}" >&2
     return 1
   fi
 
-  cloudns_modify_single_record "$record_id" "$name" "$type" "$ttl" "$new_value"
+  cloudns_write_record "$name" "$type" "$ttl" "$new_value" "$record_id"
 }
 
 provider_delete_record_value() {
@@ -614,11 +501,11 @@ provider_delete_record_value() {
   local record_id="${5:-}"
 
   if [[ -z "$record_id" ]]; then
-    record_id="$(cloudns_find_record_id "$name" "$type" "$value")" || return 1
+    record_id="$(cloudns_find_record_ids "$name" "$type" "$value")" || return 1
   fi
   if [[ -z "$record_id" ]]; then
     DNS_PROVIDER_ERROR="record_not_found"
-    echo -e "Значение ${YELLOW}${value}${WHITE} в ${YELLOW}${type} ${name}${WHITE} не найдено." >&2
+    printf -- "${MSG[dns.value_not_found]}\n" "${YELLOW}${value}${WHITE}" "${YELLOW}$type $name${WHITE}" >&2
     return 1
   fi
 

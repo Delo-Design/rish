@@ -917,6 +917,17 @@ selectel_api() {
     return 1
   fi
 
+  # DELETE может вернуть пустое тело. Для остальных ответов не выдаём
+  # страницу ошибки или JSON с полем error за успешное изменение записи.
+  if [[ "$method" != GET && "$path" == /zones/*/rrset* && -s "$response_file" ]] &&
+    ! jq -se 'length == 1 and (.[0] | type == "object" and (.error | not))' "$response_file" >/dev/null 2>&1; then
+    DNS_PROVIDER_ERROR="api_error"
+    printf -- "${MSG[dns.write_unconfirmed]}\n" Selectel >&2
+    selectel_print_api_error_body "$response_file"
+    rm -f "$response_file"
+    return 1
+  fi
+
   cat "$response_file"
   rm -f "$response_file"
 }
@@ -960,12 +971,13 @@ provider_find_zone() {
 }
 
 selectel_list_records_json() {
-  local zone_id="$1"
-  local rrsets_json
-  local rrsets_count
+  local zone_id="$1" name="${2:-}" type="${3:-}"
+  local rrsets_json rrsets_count
 
   rrsets_json="$(selectel_api GET "/zones/${zone_id}/rrset?limit=1000&sort_by=name.ascend&sort_by=type.ascend")" || return 1
-  rrsets_count="$(jq -r 'select(.result | type == "array") | .count // (.result | length)' <<< "$rrsets_json" 2>/dev/null)"
+  rrsets_count="$(jq -sr '
+    select(length == 1) | .[0] | select(.result | type == "array")
+    | .count // (.result | length)' <<< "$rrsets_json" 2>/dev/null)"
   [[ "$rrsets_count" =~ ^[0-9]+$ ]] || {
     printf -- "${MSG[dns.records_invalid]}\n" Selectel >&2
     return 1
@@ -974,15 +986,10 @@ selectel_list_records_json() {
     printf -- "${MSG[dns_selectel.records_limit]}\n" "${YELLOW}1000${WHITE}" >&2
     return 1
   fi
-  printf '%s' "$rrsets_json"
-}
 
-provider_list_records() {
-  local zone_id="$1"
-  local rrsets_json
-
-  rrsets_json="$(selectel_list_records_json "$zone_id")" || return 1
-  jq -r '
+  # Сохраняем исходную позицию каждой видимой записи в группе, включая
+  # пропуски на месте отключённых записей. Раскодируем TXT только для меню.
+  jq -c --arg name "${name,,}" --arg type "$type" '
     def user_content($record_type):
       . as $content
       | if $record_type == "TXT" and startswith("\"") and endswith("\"") then
@@ -993,64 +1000,48 @@ provider_list_records() {
 
     .result[]
     | select(.type != "SOA")
-    | .type as $record_type
-    | "\(.type)\t\(.ttl | tostring)\t\(.name)\t\([.records[]? | select(.disabled != true) | (.content | user_content($record_type))] | tojson)"
-  ' <<< "$rrsets_json"
+    | if (.name | test("^$|[[:cntrl:]]")) or (.type | test("^$|[[:cntrl:]]"))
+        or (.ttl | tostring | test("^[0-9]+$") | not)
+        or (.records | type != "array") or any(.records[]; .content | type != "string")
+      then error("rrset") else . end
+    | select($name == "" or ((.name | ascii_downcase) == $name and .type == $type))
+    | .type as $type
+    | .active = [.records | to_entries[]
+        | select(.value.disabled != true)
+        | {index: .key, value: (.value.content | user_content($type))}]
+  ' <<< "$rrsets_json" 2>/dev/null || {
+    printf -- "${MSG[dns.records_invalid]}\n" Selectel >&2
+    return 1
+  }
+}
+
+provider_list_records() {
+  local rows
+  rows="$(selectel_list_records_json "$1")" || return 1
+  jq -r '
+    "\(.type)\t\(.ttl)\t\(.name)\t\([.active[].value] | tojson)\t\([.active[].index] | tojson)"
+  ' <<< "$rows"
 }
 
 selectel_get_rrset_json() {
-  local zone_id="$1"
-  local name="$2"
-  local type="$3"
-  local rrsets_json
-
-  rrsets_json="$(selectel_list_records_json "$zone_id")" || return 1
-  jq -c --arg name "$name" --arg type "$type" '
-    .result[]
-    | select(.name == $name and .type == $type)
-  ' <<< "$rrsets_json" | head -n 1
-}
-
-selectel_user_records_json() {
-  local rrset_json="$1"
-
-  jq -c '
-    def user_content($record_type):
-      . as $content
-      | if $record_type == "TXT" and startswith("\"") and endswith("\"") then
-          try ($content | gsub("\"[[:space:]]+\""; "") | fromjson) catch $content
-        else
-          $content
-        end;
-
-    .type as $record_type
-    | [.records[]? | select(.disabled != true) | (.content | user_content($record_type))]
-  ' <<< "$rrset_json"
+  local zone_id="$1" name="$2" type="$3" action="${4:-}" rrset
+  rrset="$(selectel_list_records_json "$zone_id" "$name" "$type")" || return 1
+  if [[ -z "$rrset" ]]; then
+    [[ "$action" != add ]] || return 0
+    printf -- "${MSG[dns.record_not_found]}\n" "${YELLOW}$type $name${WHITE}" >&2
+    return 1
+  fi
+  if ! jq -se 'length == 1 and (.[0].id // "" | tostring | test("^[a-zA-Z0-9_-]+$"))' <<< "$rrset" >/dev/null; then
+    printf -- "${MSG[dns.ids_invalid]}\n" "${YELLOW}$type $name${WHITE}" >&2
+    return 1
+  fi
+  printf '%s' "$rrset"
 }
 
 selectel_find_rrset_id() {
-  local zone_id="$1"
-  local name="$2"
-  local type="$3"
-  local rrsets_json
-  local rrset_id
-
-  rrsets_json="$(selectel_list_records_json "$zone_id")" || return 1
-  rrset_id="$(
-    jq -r --arg name "$name" --arg type "$type" '
-      .result[]
-      | select(.name == $name and .type == $type)
-      | .id // empty
-    ' <<< "$rrsets_json" | head -n 1
-  )"
-
-  if [[ -z "$rrset_id" ]]; then
-    DNS_PROVIDER_ERROR="record_not_found"
-    echo -e "Запись ${YELLOW}${type} ${name}${WHITE} не найдена." >&2
-    return 1
-  fi
-
-  printf '%s' "$rrset_id"
+  local rrset
+  rrset="$(selectel_get_rrset_json "$1" "$2" "$3")" || return 1
+  jq -r '.id' <<< "$rrset"
 }
 
 selectel_record_body() {
@@ -1059,11 +1050,10 @@ selectel_record_body() {
   local ttl="$3"
   local records_json="$4"
 
-  jq -n \
+  jq -c \
     --arg name "$name" \
     --arg type "$type" \
     --argjson ttl "$ttl" \
-    --argjson records "$records_json" \
     '
     def txt_content:
       reduce (explode[]) as $codepoint (
@@ -1086,12 +1076,11 @@ selectel_record_body() {
       name: $name,
       type: $type,
       ttl: $ttl,
-      records: (
-        $records
-        | map(if $type == "TXT" then txt_content else . end)
-        | map({content: ., disabled: false})
-      )
-    }'
+      records: map(
+        if type == "object" then {content, disabled: (.disabled // false)}
+        else {content: (if $type == "TXT" then txt_content else . end), disabled: false}
+        end)
+    }' <<< "$records_json"
 }
 
 provider_create_record() {
@@ -1106,35 +1095,55 @@ provider_create_record() {
   selectel_api POST "/zones/${zone_id}/rrset" "$body" >/dev/null
 }
 
-provider_add_record_value() {
-  local zone_id="$1"
-  local name="$2"
-  local type="$3"
-  local ttl="$4"
-  local value="$5"
-  local rrset_json
-  local rrset_id
-  local records_json
-  local body
+# Selectel принимает группу целиком. Меняем только выбранный элемент,
+# остальные передаём в исходном виде, включая отключённые значения и части TXT.
+selectel_change_record_value() {
+  local action="$1" zone_id="$2" name="$3" type="$4" old_value="$5" new_value="$6" ttl="$7" ref="${8:-}"
+  local rrset rrset_id index=0 records_json body
 
-  rrset_json="$(selectel_get_rrset_json "$zone_id" "$name" "$type")" || return 1
-  if [[ -z "$rrset_json" ]]; then
-    records_json="$(jq -cn --arg value "$value" '[$value]')" || return 1
+  rrset="$(selectel_get_rrset_json "$zone_id" "$name" "$type" "$action")" || return 1
+  if [[ -z "$rrset" ]]; then
+    records_json="$(jq -cn --arg value "$new_value" '[$value]')" || return 1
     provider_create_record "$zone_id" "$name" "$type" "$ttl" "$records_json"
     return
   fi
 
-  rrset_id="$(jq -r '.id' <<< "$rrset_json")"
-  ttl="$(jq -r '.ttl' <<< "$rrset_json")"
-  records_json="$(
-    selectel_user_records_json "$rrset_json" |
-      jq -c --arg value "$value" '
-        (. + [$value]) as $items
-        | reduce $items[] as $item ([]; if index($item) then . else . + [$item] end)
-      '
-  )" || return 1
+  rrset_id="$(jq -r '.id' <<< "$rrset")" || return 1
+  if [[ "$action" != update ]]; then
+    ttl="$(jq -r '.ttl' <<< "$rrset")" || return 1
+  fi
+  if [[ "$action" == add ]]; then
+    # Повторный импорт значения оставляет группу без изменений.
+    if jq -e --arg value "$new_value" 'any(.active[]; .value == $value)' <<< "$rrset" >/dev/null; then
+      return 0
+    fi
+  else
+    index="$(jq -r --arg value "$old_value" --arg ref "$ref" '
+      first(.active[] | select(.value == $value and ($ref == "" or (.index | tostring) == $ref)) | .index)
+    ' <<< "$rrset")" || return 1
+    if [[ -z "$index" ]]; then
+      DNS_PROVIDER_ERROR="record_not_found"
+      printf -- "${MSG[dns.value_not_found]}\n" "${YELLOW}${old_value}${WHITE}" "${YELLOW}$type $name${WHITE}" >&2
+      return 1
+    fi
+  fi
+  records_json="$(jq -c --arg action "$action" --argjson index "$index" --arg value "$new_value" '
+    .records
+    | if $action == "add" then . + [$value]
+      elif $action == "delete" then del(.[$index])
+      else .[$index] = $value end
+  ' <<< "$rrset")" || return 1
+  if [[ "$records_json" == "[]" ]]; then
+    selectel_api DELETE "/zones/${zone_id}/rrset/${rrset_id}" >/dev/null
+    return
+  fi
+
   body="$(selectel_record_body "$name" "$type" "$ttl" "$records_json")" || return 1
   selectel_api PATCH "/zones/${zone_id}/rrset/${rrset_id}" "$body" >/dev/null
+}
+
+provider_add_record_value() {
+  selectel_change_record_value add "$1" "$2" "$3" "" "$5" "$4"
 }
 
 provider_update_rrset() {
@@ -1152,38 +1161,7 @@ provider_update_rrset() {
 }
 
 provider_update_record_value() {
-  local zone_id="$1"
-  local name="$2"
-  local type="$3"
-  local old_value="$4"
-  local new_value="$5"
-  local ttl="$6"
-  local rrset_json
-  local rrset_id
-  local records_json
-  local body
-
-  rrset_json="$(selectel_get_rrset_json "$zone_id" "$name" "$type")" || return 1
-  if [[ -z "$rrset_json" ]]; then
-    DNS_PROVIDER_ERROR="record_not_found"
-    echo -e "Запись ${YELLOW}${type} ${name}${WHITE} не найдена." >&2
-    return 1
-  fi
-
-  rrset_id="$(jq -r '.id' <<< "$rrset_json")"
-  records_json="$(
-    selectel_user_records_json "$rrset_json" |
-      jq -c --arg old_value "$old_value" --arg new_value "$new_value" '
-        if index($old_value) == null then empty else map(if . == $old_value then $new_value else . end) end
-      '
-  )" || return 1
-  if [[ -z "$records_json" ]]; then
-    DNS_PROVIDER_ERROR="record_not_found"
-    echo -e "Значение ${YELLOW}${old_value}${WHITE} в ${YELLOW}${type} ${name}${WHITE} не найдено." >&2
-    return 1
-  fi
-  body="$(selectel_record_body "$name" "$type" "$ttl" "$records_json")" || return 1
-  selectel_api PATCH "/zones/${zone_id}/rrset/${rrset_id}" "$body" >/dev/null
+  selectel_change_record_value update "$@"
 }
 
 provider_delete_rrset() {
@@ -1197,41 +1175,5 @@ provider_delete_rrset() {
 }
 
 provider_delete_record_value() {
-  local zone_id="$1"
-  local name="$2"
-  local type="$3"
-  local value="$4"
-  local rrset_json
-  local rrset_id
-  local ttl
-  local records_json
-  local body
-
-  rrset_json="$(selectel_get_rrset_json "$zone_id" "$name" "$type")" || return 1
-  if [[ -z "$rrset_json" ]]; then
-    DNS_PROVIDER_ERROR="record_not_found"
-    echo -e "Запись ${YELLOW}${type} ${name}${WHITE} не найдена." >&2
-    return 1
-  fi
-
-  rrset_id="$(jq -r '.id' <<< "$rrset_json")"
-  ttl="$(jq -r '.ttl' <<< "$rrset_json")"
-  records_json="$(
-    selectel_user_records_json "$rrset_json" |
-      jq -c --arg value "$value" '
-        if index($value) == null then empty else map(select(. != $value)) end
-      '
-  )" || return 1
-  if [[ -z "$records_json" ]]; then
-    DNS_PROVIDER_ERROR="record_not_found"
-    echo -e "Значение ${YELLOW}${value}${WHITE} в ${YELLOW}${type} ${name}${WHITE} не найдено." >&2
-    return 1
-  fi
-  if [[ "$(jq 'length' <<< "$records_json")" -eq 0 ]]; then
-    selectel_api DELETE "/zones/${zone_id}/rrset/${rrset_id}" >/dev/null
-    return
-  fi
-
-  body="$(selectel_record_body "$name" "$type" "$ttl" "$records_json")" || return 1
-  selectel_api PATCH "/zones/${zone_id}/rrset/${rrset_id}" "$body" >/dev/null
+  selectel_change_record_value delete "$1" "$2" "$3" "$4" "" "" "${5:-}"
 }

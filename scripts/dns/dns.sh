@@ -605,46 +605,44 @@ dns_names_equal() {
 }
 
 show_self_cname_error() {
-  local name="$1"
-  local value="$2"
-
-  echo "Имя и значение CNAME указывают на один домен."
-  echo
-  echo -e "Имя записи: ${YELLOW}${name}${WHITE}"
-  echo -e "Значение записи: ${YELLOW}${value}${WHITE}"
-  echo
-  echo "CNAME должен указывать на другой домен."
+  printf '%s\n\n' "${MSG[dns_records.self_cname]}"
+  printf '%s: %s\n' "${MSG[dns_records.record_name]}" "$YELLOW$1$WHITE" \
+    "${MSG[dns_records.record_value]}" "$YELLOW$2$WHITE"
+  printf '\n%s\n' "${MSG[dns_records.cname_hint]}"
 }
 
 show_short_name_expansion() {
-  local label="$1"
-  local input="$2"
-  local normalized="$3"
+  local type="$1" input="$2" normalized="$3"
   local zone_name="${DNS_ZONE_NAME:-$DNS_DOMAIN}"
+  local prompt="${MSG[dns_records.short_target]}"
 
-  echo
-  echo -e "Введено короткое имя${label:+ ${label}}: ${YELLOW}${input}${WHITE}"
-  echo
-  echo -e "В DNS короткие имена относятся к текущей зоне ${GREEN}${zone_name%.}${WHITE},"
-  echo -e "поэтому будет использовано полное имя: ${GREEN}${normalized}${WHITE}"
+  if [[ "$type" == MX ]]; then prompt="${MSG[dns_records.short_mx]}"; fi
+  printf -- "\n$prompt\n\n" "$YELLOW$input$WHITE"
+  printf -- "${MSG[dns_records.short_zone]}\n" "$GREEN${zone_name%.}$WHITE"
+  printf -- "${MSG[dns_records.full_name]}\n\n" "$GREEN$normalized$WHITE"
 }
 
 show_record_name_expansion() {
-  local input="$1"
-  local normalized="$2"
+  printf -- "\n${MSG[dns_records.relative_name]}\n\n" "$YELLOW$1$WHITE"
+  printf -- "${MSG[dns_records.relative_site]}\n" "$GREEN${DNS_DOMAIN%.}$WHITE"
+  printf -- "${MSG[dns_records.full_name]}\n" "$GREEN$2$WHITE"
+}
 
-  echo
-  echo -e "Введено относительное имя записи: ${YELLOW}${input}${WHITE}"
-  echo
-  echo -e "Имена записей без завершающей точки относятся к сайту ${GREEN}${DNS_DOMAIN%.}${WHITE},"
-  echo -e "поэтому будет использовано полное имя: ${GREEN}${normalized}${WHITE}"
+# Подстановка команды отбрасывает завершающие переводы строк TXT.
+dns_read_record_value() {
+  local index="$1" value_index="$2"
+  ((value_index >= 0)) || return 1
+  IFS= read -r -d '' "$3" < <(
+    jq -j --argjson index "$value_index" '.[$index] | select(. != null) | tostring, "\u0000"' \
+      <<< "${DNS_RECORD_VALUES[$index]}"
+  )
 }
 
 record_value_label() {
-  local value="${1//[[:cntrl:]]/ }"
+  local value="${1//[[:cntrl:]]/ }" limit="${DNS_RECORD_VALUE_WIDTH:-72}"
 
-  if ((${#value} > 72)); then
-    printf '%s...' "${value:0:69}"
+  if ((${#value} > limit)); then
+    printf '%s...' "${value:0:limit-3}"
   else
     printf '%s' "$value"
   fi
@@ -663,29 +661,41 @@ record_menu_row_label() {
   printf "%-${DNS_RECORD_TYPE_WIDTH}s │ %${DNS_RECORD_NAME_WIDTH}s │ %s" "$type" "$name" "$(record_value_label "$value")"
 }
 
-has_cname_conflict() {
-  local name="$1"
-  local type="$2"
-  local mode="${3:-create}"
-  local i
-  local existing_type
-  local existing_name
+dns_check_record() {
+  local name="$1" type="$2" value="$3" mode="$4" i existing_type
 
-  load_records_cache || return 2
+  if [[ -z "$value" ]]; then
+    printf '%s\n' "${MSG[dns_records.missing_value]}" >&2
+    return 1
+  fi
+  if [[ "$type" == CNAME ]] && dns_names_equal "$name" "$value"; then
+    show_self_cname_error "$name" "$value" >&2
+    return 1
+  fi
+  if ! load_records_cache; then
+    printf '%s\n' "${MSG[dns_records.check_failed]}" >&2
+    return 1
+  fi
 
   for i in "${!DNS_RECORD_TYPES[@]}"; do
+    dns_names_equal "${DNS_RECORD_NAMES[$i]}" "$name" || continue
     existing_type="${DNS_RECORD_TYPES[$i]}"
-    existing_name="${DNS_RECORD_NAMES[$i]}"
-    dns_names_equal "$existing_name" "$name" || continue
-    if [[ "$mode" == "update" && "$existing_type" == "$type" ]]; then
-      continue
+    if [[ "$existing_type" == "$type" ]]; then
+      [[ "$mode" != update ]] || continue
+      if jq -e --arg value "$value" 'index($value) != null' <<< "${DNS_RECORD_VALUES[$i]}" >/dev/null; then
+        printf -- "${MSG[dns_records.duplicate]}\n" "$YELLOW$type $name$WHITE" >&2
+        return 1
+      fi
+      if [[ "$DNS_PROVIDER" == selectel && "$type" != CNAME && "$5" != "${DNS_RECORD_TTLS[$i]}" ]]; then
+        printf -- "${MSG[dns_selectel.keep_ttl]}\n" "$YELLOW${DNS_RECORD_TTLS[$i]}$WHITE"
+      fi
     fi
-    if [[ "$type" == "CNAME" || "$existing_type" == "CNAME" ]]; then
-      return 0
+    if [[ "$type" == CNAME || "$existing_type" == CNAME ]]; then
+      printf -- "${MSG[dns_records.conflict]}\n" "$YELLOW$name$WHITE" >&2
+      return 1
     fi
   done
-
-  return 1
+  return 0
 }
 
 find_best_dns_zone() {
@@ -1084,7 +1094,8 @@ load_records_cache() {
   local i
   local first_value
   local value_index
-  local records_invalid=0
+  local records_invalid=0 value_count
+  local size columns DNS_RECORD_VALUE_WIDTH=72
 
   records_tmp="$(mktemp)" || return 1
   if ! provider_list_records "$DNS_ZONE_ID" > "$records_tmp"; then
@@ -1095,12 +1106,18 @@ load_records_cache() {
   while IFS=$'\t' read -r type ttl name records_json refs_json; do
     [[ -n "$type" ]] || continue
     refs_json="${refs_json:-[]}"
-    if ! jq -e 'type == "array"' <<< "$records_json" >/dev/null 2>&1; then
+    # NUL разделяет значения при чтении в Bash. Внутри TXT он сместил бы индексы и ID.
+    if ! value_count="$(jq -er '
+      select(type == "array" and all(.[]; type == "string" and index("\u0000") == null)) | length
+    ' <<< "$records_json" 2>/dev/null)"; then
       printf -- "${MSG[dns.values_invalid]}\n" "${YELLOW}$type $name${WHITE}" >&2
       records_invalid=1
       break
     fi
-    if ! jq -e 'type == "array"' <<< "$refs_json" >/dev/null 2>&1; then
+    if ! jq -e --argjson count "$value_count" '
+      type == "array" and length == $count and all(.[]; type == "number" or
+        (type == "string" and length > 0 and (test("[[:cntrl:]]") | not)))
+    ' <<< "$refs_json" >/dev/null 2>&1; then
       printf -- "${MSG[dns.ids_invalid]}\n" "${YELLOW}$type $name${WHITE}" >&2
       records_invalid=1
       break
@@ -1124,6 +1141,15 @@ load_records_cache() {
     DNS_RECORD_NAME_WIDTH=8
   elif ((DNS_RECORD_NAME_WIDTH > 32)); then
     DNS_RECORD_NAME_WIDTH=32
+  fi
+
+  size="$(stty size 2>/dev/null)" || size=""
+  columns="${size#* }"
+  if [[ "$columns" =~ ^[1-9][0-9]*$ ]]; then
+    # Две разделительные колонки, отступ и рамка vertical_menu.
+    DNS_RECORD_VALUE_WIDTH=$((columns - DNS_RECORD_TYPE_WIDTH - DNS_RECORD_NAME_WIDTH - 14))
+    if ((DNS_RECORD_VALUE_WIDTH > 72)); then DNS_RECORD_VALUE_WIDTH=72; fi
+    if ((DNS_RECORD_VALUE_WIDTH < 4)); then DNS_RECORD_VALUE_WIDTH=4; fi
   fi
 
   for i in "${!DNS_RECORD_TYPES[@]}"; do
@@ -1166,316 +1192,224 @@ invalidate_records_cache() {
 }
 
 choose_record_type() {
-  local choice
+  local choice=0
   local -a types=(A AAAA CNAME MX TXT)
 
-  echo "Выберите тип записи:"
-  vertical_menu "current" 2 0 10 "${types[@]}" "Отмена"
-  choice=$?
-  if ((choice == 255 || choice == ${#types[@]})); then
-    return 1
-  fi
-
+  printf '%s\n' "${MSG[dns_records.choose_type]}"
+  vertical_menu current 2 0 10 "${types[@]}" "${MSG[common.cancel]}" || choice=$?
+  ((choice < ${#types[@]})) || return 1
   printf '\033[1A\033[2K'
-  SELECTED_RECORD_TYPE="${types[$choice]}"
+  SELECTED_RECORD_TYPE="${types[choice]}"
 }
 
 read_record_value() {
-  local type="$1"
-  local result_var="$2"
-  local current="${3:-}"
-  local priority="10"
-  local server=""
-  local input_value
-  local original_value
+  local type="$1" result_var="$2" current="${3:-}" priority=10 target="" input_value
 
-  RECORD_VALUE_NAME_EXPANDED=false
-
-  if [[ "$type" == "MX" ]]; then
+  if [[ "$type" == MX ]]; then
     if [[ "$current" =~ ^([0-9]+)[[:space:]]+(.+)$ ]]; then
       priority="${BASH_REMATCH[1]}"
-      server="${BASH_REMATCH[2]}"
+      target="${BASH_REMATCH[2]}"
     else
-      server="$current"
+      target="$current"
     fi
-
-    rish_read_input priority "Приоритет MX: " "$priority"
-    rish_read_input server "Сервер MX: " "$server"
-    if [[ ! "$priority" =~ ^[0-9]+$ ]]; then
-      echo -e "Приоритет MX должен быть числом." >&2
+    rish_read_input priority "${MSG[dns_records.mx_priority]}" "$priority"
+    rish_read_input input_value "${MSG[dns_records.mx_server]}" "$target"
+    if [[ ! "$priority" =~ ^0*([0-9]{1,5})$ ]] || ((10#${BASH_REMATCH[1]} > 65535)); then
+      printf '%s\n' "${MSG[dns_records.invalid_priority]}" >&2
       return 1
     fi
-    if [[ -z "$server" ]]; then
-      echo -e "Не задан сервер MX." >&2
+    priority=$((10#${BASH_REMATCH[1]}))
+    if [[ -z "$input_value" ]]; then
+      printf '%s\n' "${MSG[dns_records.missing_server]}" >&2
       return 1
     fi
-    original_value="$server"
-    server="$(normalize_record_target_name "$server")"
-    if [[ "$original_value" != "@" && "$original_value" != *"."* ]]; then
-      show_short_name_expansion "сервера" "$original_value" "$server"
-      RECORD_VALUE_NAME_EXPANDED=true
-    fi
-
-    printf -v "$result_var" '%s %s' "$priority" "$server"
-    return
+  elif [[ "$type" == TXT ]]; then
+    # В TXT начальные и конечные пробелы входят в значение.
+    IFS= rish_read_input input_value "${MSG[dns_records.record_value]}: " "$current"
+  else
+    rish_read_input input_value "${MSG[dns_records.record_value]}: " "$current"
   fi
 
-  rish_read_input input_value "Значение записи: " "$current"
-  if [[ "$type" == "CNAME" && -n "$input_value" ]]; then
-    original_value="$input_value"
-    input_value="$(normalize_record_target_name "$input_value")"
-    if [[ "$original_value" != "@" && "$original_value" != *"."* ]]; then
-      show_short_name_expansion "" "$original_value" "$input_value"
-      RECORD_VALUE_NAME_EXPANDED=true
+  if [[ -n "$input_value" && ( "$type" == CNAME || "$type" == MX ) ]]; then
+    target="$(normalize_record_target_name "$input_value")"
+    if [[ "$input_value" != "@" && "$input_value" != *"."* ]]; then
+      show_short_name_expansion "$type" "$input_value" "$target"
     fi
+    input_value="$target"
+    if [[ "$type" == MX ]]; then input_value="$priority $target"; fi
   fi
   printf -v "$result_var" '%s' "$input_value"
 }
 
+dns_read_ttl() {
+  local input
+  rish_read_input input "TTL: " "$2"
+  if [[ ! "$input" =~ ^0*([0-9]{1,10})$ ]] || ((10#${BASH_REMATCH[1]} > 2147483647)); then
+    printf '%s\n' "${MSG[dns_records.invalid_ttl]}" >&2
+    return 1
+  fi
+  printf -v "$1" '%d' "$((10#${BASH_REMATCH[1]}))"
+}
+
 create_record() {
-  local type
-  local name_input
-  local name
-  local default_value=""
-  local value
-  local ttl
-  local ttl_prompt="TTL: "
+  local type name_input name default_value="" value ttl
 
   clear
-  echo -e "Создание DNS-записи для ${GREEN}${DNS_DOMAIN}${WHITE}"
-  choose_record_type || return
+  printf -- "${MSG[dns_records.create]}\n" "$GREEN$DNS_DOMAIN$WHITE"
+  choose_record_type || return 0
   type="$SELECTED_RECORD_TYPE"
-  echo -e "Тип записи: ${GREEN}${type}${WHITE}"
+  printf '%s: %s\n' "${MSG[dns_records.record_type]}" "$GREEN$type$WHITE"
 
-  rish_read_input name_input "Имя записи (@, www, selector._domainkey или полное имя): " "@"
+  rish_read_input name_input "${MSG[dns_records.input_name]}" "@"
   name_input="${name_input:-@}"
   if [[ "$name_input" == *"@"* && "$name_input" != "@" ]]; then
-    echo -e "Некорректное имя DNS-записи: ${YELLOW}${name_input}${WHITE}"
-    echo
-    echo -e "${YELLOW}@${WHITE} означает сам домен ${GREEN}${DNS_DOMAIN%.}${WHITE} и не является частью имени."
-    echo -e "Укажите либо ${YELLOW}@${WHITE}, либо имя без ${YELLOW}@${WHITE}, например ${GREEN}${name_input//@/}${WHITE}."
+    printf -- "${MSG[dns_records.bad_name]}\n\n" "$YELLOW$name_input$WHITE" >&2
+    printf -- "${MSG[dns_records.at_hint]}\n" "$YELLOW@$WHITE" "$GREEN${DNS_DOMAIN%.}$WHITE" >&2
     wait_for_enter
     return
   fi
   name="$(normalize_record_name "$name_input" "$DNS_DOMAIN")"
   if ! record_name_in_selected_zone "$name"; then
-    echo -e "Имя DNS-записи ${YELLOW}${name}${WHITE} находится вне выбранной зоны ${GREEN}${DNS_ZONE_NAME%.}${WHITE}." >&2
-    echo "Укажите относительное имя без завершающей точки либо полное имя внутри выбранной зоны." >&2
+    printf -- "${MSG[dns_records.outside_zone]}\n" "$YELLOW$name$WHITE" "$GREEN${DNS_ZONE_NAME%.}$WHITE" >&2
+    printf '%s\n' "${MSG[dns_records.zone_hint]}" >&2
     wait_for_enter
     return
   fi
   if [[ "$name_input" != "@" && "$name_input" != *"." ]] && ! dns_names_equal "$name" "$(dns_fqdn "$name_input")"; then
     show_record_name_expansion "$name_input" "$name"
   fi
-  if [[ "$type" == "A" ]]; then
-    if ! default_value="$(server_ipv4)" || [[ ! "$default_value" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-      default_value=""
-    fi
+  if [[ "$type" == A ]]; then
+    default_value="$(server_ipv4)" || default_value=""
+    [[ "$default_value" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || default_value=""
   fi
-  read_record_value "$type" value "$default_value" || {
-    wait_for_enter
-    return
-  }
-  if [[ "$RECORD_VALUE_NAME_EXPANDED" == true ]]; then
-    ttl_prompt=$'\nTTL: '
-  fi
-  rish_read_input ttl "$ttl_prompt" "${DNS_DEFAULT_TTL:-3600}"
 
-  if [[ ! "$ttl" =~ ^[0-9]+$ ]]; then
-    echo -e "TTL должен быть числом." >&2
+  if ! read_record_value "$type" value "$default_value" ||
+    ! dns_read_ttl ttl "${DNS_DEFAULT_TTL:-3600}" ||
+    ! dns_check_record "$name" "$type" "$value" create "$ttl"; then
     wait_for_enter
     return
   fi
-  if [[ -z "$value" ]]; then
-    echo -e "Не задано значение записи." >&2
-    wait_for_enter
-    return
-  fi
-  if [[ "$type" == "CNAME" ]] && dns_names_equal "$name" "$value"; then
-    show_self_cname_error "$name" "$value" >&2
-    wait_for_enter
-    return
-  fi
-  has_cname_conflict "$name" "$type" "create"
-  case $? in
-    0)
-      echo -e "Конфликт CNAME: на имени ${YELLOW}${name}${WHITE} уже есть несовместимая запись." >&2
-      wait_for_enter
-      return
-      ;;
-    2)
-      echo -e "Не удалось проверить конфликт CNAME: DNS-записи не загружены." >&2
-      wait_for_enter
-      return
-      ;;
-  esac
-
   if provider_add_record_value "$DNS_ZONE_ID" "$name" "$type" "$ttl" "$value"; then
-    invalidate_records_cache
-    echo -e "Запись ${GREEN}${type} ${name}${WHITE} создана."
+    printf -- "${MSG[dns_records.created]}\n" "$GREEN$type ${name%.}$WHITE"
   else
-    echo >&2
-    echo -e "Не удалось создать запись." >&2
+    printf '\n%s\n' "${MSG[dns_records.create_failed]}" >&2
   fi
+  # При обрыве связи провайдер мог применить изменение до потери ответа.
+  invalidate_records_cache
+  wait_for_enter
+}
+
+dns_update_record() {
+  local name="$1" type="$2" old_value="$3" new_value="$4" ttl="$5" value_ref="$6"
+  if provider_update_record_value "$DNS_ZONE_ID" "$name" "$type" "$old_value" "$new_value" "$ttl" "$value_ref"; then
+    printf -- "${MSG[dns_records.updated]}\n" "$GREEN$type ${name%.}$WHITE"
+  else
+    printf '\n%s\n' "${MSG[dns_records.update_failed]}" >&2
+  fi
+  invalidate_records_cache
   wait_for_enter
 }
 
 edit_record() {
-  local index="$1"
-  local value_index="$2"
-  local value_ref="$3"
-  local type="${DNS_RECORD_TYPES[$index]}"
-  local name="${DNS_RECORD_NAMES[$index]}"
-  local ttl="${DNS_RECORD_TTLS[$index]}"
-  local current_value
-  local new_value
-  local new_ttl
-  local ttl_prompt="TTL: "
+  local index="$1" current_value="$2" value_ref="$3"
+  local type="${DNS_RECORD_TYPES[$index]}" name="${DNS_RECORD_NAMES[$index]}" new_value new_ttl
 
-  current_value="$(jq -r --argjson index "$value_index" '.[$index]' <<< "${DNS_RECORD_VALUES[$index]}")"
   clear
-  echo "Редактирование DNS-записи"
-  echo
-  echo -e "Тип записи: ${GREEN}${type}${WHITE}"
-  echo -e "Имя записи: ${GREEN}${name}${WHITE}"
-  read_record_value "$type" new_value "$current_value" || {
-    wait_for_enter
-    return
-  }
-  if [[ "$RECORD_VALUE_NAME_EXPANDED" == true ]]; then
-    ttl_prompt=$'\nTTL: '
+  printf '%s\n\n' "${MSG[dns_records.edit]}"
+  printf '%s: %s\n' "${MSG[dns_records.record_type]}" "$GREEN$type$WHITE" \
+    "${MSG[dns_records.record_name]}" "$GREEN$name$WHITE"
+  if [[ "$DNS_PROVIDER" == selectel ]]; then
+    printf '%s\n' "${MSG[dns_selectel.shared_ttl]}"
   fi
-  rish_read_input new_ttl "$ttl_prompt" "$ttl"
-
-  if [[ ! "$new_ttl" =~ ^[0-9]+$ ]]; then
-    echo -e "TTL должен быть числом." >&2
+  if ! read_record_value "$type" new_value "$current_value" ||
+    ! dns_read_ttl new_ttl "${DNS_RECORD_TTLS[$index]}" ||
+    ! dns_check_record "$name" "$type" "$new_value" update "$new_ttl"; then
     wait_for_enter
     return
   fi
-  if [[ -z "$new_value" ]]; then
-    echo -e "Не задано значение записи." >&2
-    wait_for_enter
-    return
-  fi
-  if [[ "$type" == "CNAME" ]] && dns_names_equal "$name" "$new_value"; then
-    show_self_cname_error "$name" "$new_value" >&2
-    wait_for_enter
-    return
-  fi
-  has_cname_conflict "$name" "$type" "update"
-  case $? in
-    0)
-      echo -e "Конфликт CNAME: на имени ${YELLOW}${name}${WHITE} уже есть несовместимая запись." >&2
-      wait_for_enter
-      return
-      ;;
-    2)
-      echo -e "Не удалось проверить конфликт CNAME: DNS-записи не загружены." >&2
-      wait_for_enter
-      return
-      ;;
-  esac
-
-  if provider_update_record_value "$DNS_ZONE_ID" "$name" "$type" "$current_value" "$new_value" "$new_ttl" "$value_ref"; then
-    invalidate_records_cache
-    echo -e "Запись ${GREEN}${type} ${name}${WHITE} обновлена."
-  else
-    echo >&2
-    echo -e "Не удалось обновить запись." >&2
-  fi
-  wait_for_enter
+  dns_update_record "$name" "$type" "$current_value" "$new_value" "$new_ttl" "$value_ref"
 }
 
 set_a_record_to_server_ip() {
-  local index="$1"
-  local value_index="$2"
-  local value_ref="$3"
-  local ip_address="${4:-}"
-  local name="${DNS_RECORD_NAMES[$index]}"
-  local ttl="${DNS_RECORD_TTLS[$index]}"
-  local current_value
-  local choice
-
-  current_value="$(jq -r --argjson index "$value_index" '.[$index]' <<< "${DNS_RECORD_VALUES[$index]}")"
-  if [[ -z "$ip_address" ]]; then
-    ip_address="$(server_ipv4)"
-  fi
-
+  local index="$1" current_value="$2" value_ref="$3" ip_address="$4" choice=0
   clear
   if [[ ! "$ip_address" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-    echo -e "Не удалось определить IPv4-адрес сервера." >&2
+    printf '%s\n' "${MSG[dns_records.no_ipv4]}" >&2
     wait_for_enter
     return
   fi
   if ipv4_is_private "$ip_address"; then
-    echo -e "Определен непубличный IPv4-адрес: ${YELLOW}${ip_address}${WHITE}." >&2
-    vertical_menu "current" 2 0 12 "Отмена" "Установить"
-    choice=$?
+    printf -- "${MSG[dns_records.private_ip]}\n" "$YELLOW$ip_address$WHITE" >&2
+    vertical_menu current 2 0 12 "${MSG[common.cancel]}" "${MSG[common.apply]}" || choice=$?
     if ((choice != 1)); then
-      echo "Запись не изменена."
+      printf '%s\n' "${MSG[dns_records.unchanged]}"
       wait_for_enter
       return
     fi
   fi
 
-  echo -e "IPv4 сервера: ${GREEN}${ip_address}${WHITE}"
-  if provider_update_record_value "$DNS_ZONE_ID" "$name" "A" "$current_value" "$ip_address" "$ttl" "$value_ref"; then
-    invalidate_records_cache
-    echo -e "Запись ${GREEN}A ${name}${WHITE} обновлена."
-  else
-    echo >&2
-    echo -e "Не удалось обновить запись." >&2
-  fi
-  wait_for_enter
+  printf -- "${MSG[dns_records.ipv4]}\n" "$GREEN$ip_address$WHITE"
+  dns_update_record "${DNS_RECORD_NAMES[$index]}" A "$current_value" "$ip_address" "${DNS_RECORD_TTLS[$index]}" "$value_ref"
 }
 
 delete_record() {
-  local index="$1"
-  local value_index="$2"
-  local value_ref="$3"
-  local type="${DNS_RECORD_TYPES[$index]}"
-  local name="${DNS_RECORD_NAMES[$index]}"
-  local value
-  local choice
+  local index="$1" value="$2" value_ref="$3" choice=0
+  local type="${DNS_RECORD_TYPES[$index]}" name="${DNS_RECORD_NAMES[$index]}"
 
-  value="$(jq -r --argjson index "$value_index" '.[$index]' <<< "${DNS_RECORD_VALUES[$index]}")"
   clear
-  echo -e "${RED}Удаление${WHITE} DNS-записи"
-  echo
-  echo -e "Тип записи: ${YELLOW}${type}${WHITE}"
-  echo -e "Имя записи: ${YELLOW}${name}${WHITE}"
-  echo -e "Значение записи: ${YELLOW}${value}${WHITE}"
-  echo
-  echo -e "${RED}Удалить${WHITE} запись?"
-  vertical_menu "current" 2 0 5 "Нет" "Да"
-  choice=$?
+  printf '%s\n\n' "${MSG[dns_records.delete]}"
+  printf '%s: %s\n' "${MSG[dns_records.record_type]}" "$YELLOW$type$WHITE" \
+    "${MSG[dns_records.record_name]}" "$YELLOW$name$WHITE" \
+    "${MSG[dns_records.record_value]}" "$YELLOW$value$WHITE"
+  printf '\n%s\n' "${MSG[dns_records.confirm_delete]}"
+  vertical_menu current 2 0 5 "${MSG[common.no]}" "${MSG[common.yes]}" || choice=$?
   if ((choice != 1)); then
-    echo "Запись не удалена."
+    printf '%s\n' "${MSG[dns_records.not_deleted]}"
     wait_for_enter
     return
   fi
 
   if provider_delete_record_value "$DNS_ZONE_ID" "$name" "$type" "$value" "$value_ref"; then
-    invalidate_records_cache
-    echo "DNS-запись удалена."
+    if ((DNS_MENU_DEFAULT_INDEX == ${#DNS_RECORD_LABELS[@]})); then
+      DNS_MENU_DEFAULT_INDEX=$((DNS_MENU_DEFAULT_INDEX - 1))
+    fi
+    printf '%s\n' "${MSG[dns_records.deleted]}"
   else
-    echo >&2
-    echo -e "Не удалось удалить запись." >&2
+    printf '\n%s\n' "${MSG[dns_records.delete_failed]}" >&2
   fi
+  invalidate_records_cache
   wait_for_enter
 }
 
 normalize_public_dns_txt_value() {
-  local value="$1"
-  local token
-  local result=""
-  local -a tokens=()
+  local input="$1" i char digits quoted=0
+  local -n txt_ref="$2"
 
-  mapfile -t tokens < <(zonefile_tokenize "$value")
-  for token in "${tokens[@]}"; do
-    result+="$(zonefile_unquote_token "$token")"
+  # dig разделяет строки TXT кавычками и выводит непечатаемые байты как \DDD.
+  # Пробелы внутри кавычек и конечный перевод строки входят в значение.
+  txt_ref=""
+  for ((i = 0; i < ${#input}; i++)); do
+    char="${input:i:1}"
+    case "$char" in
+      '"') quoted=$((1 - quoted)); continue ;;
+      [[:space:]]) ((quoted)) || continue ;;
+      \\)
+        i=$((i + 1))
+        digits="${input:i:3}"
+        if [[ "$digits" =~ ^[0-9]{3}$ ]]; then
+          ((10#$digits > 0 && 10#$digits < 256)) || return 1
+          printf -v char '\\%03o' "$((10#$digits))"
+          printf -v char '%b' "$char"
+          i=$((i + 2))
+        else
+          char="${input:i:1}"
+          [[ -n "$char" ]] || return 1
+        fi
+        ;;
+    esac
+    txt_ref+="$char"
   done
-  printf '%s' "$result"
+  ((quoted == 0))
 }
 
 normalize_ipv6_address() {
@@ -1566,23 +1500,23 @@ normalize_dns_value_for_comparison() {
   local target
   local params
 
-  value="${value#"${value%%[![:space:]]*}"}"
-  value="${value%"${value##*[![:space:]]}"}"
+  if [[ "$type" != TXT ]]; then
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+  fi
   case "$type" in
     AAAA)
-      normalize_ipv6_address "$value"
+      value="$(normalize_ipv6_address "$value")"
       ;;
     ALIAS | CNAME | DNAME | NS | PTR)
       value="${value%.}"
-      printf '%s' "${value,,}"
+      value="${value,,}"
       ;;
     MX)
       if [[ "$value" =~ ^([^[:space:]]+)[[:space:]]+(.+)$ ]]; then
         first="${BASH_REMATCH[1]}"
         target="${BASH_REMATCH[2]%.}"
-        printf '%s %s' "$first" "${target,,}"
-      else
-        printf '%s' "$value"
+        value="$first ${target,,}"
       fi
       ;;
     SRV)
@@ -1591,9 +1525,7 @@ normalize_dns_value_for_comparison() {
         second="${BASH_REMATCH[2]}"
         third="${BASH_REMATCH[3]}"
         target="${BASH_REMATCH[4]%.}"
-        printf '%s %s %s %s' "$first" "$second" "$third" "${target,,}"
-      else
-        printf '%s' "$value"
+        value="$first $second $third ${target,,}"
       fi
       ;;
     HTTPS | SVCB)
@@ -1601,15 +1533,11 @@ normalize_dns_value_for_comparison() {
         first="${BASH_REMATCH[1]}"
         target="${BASH_REMATCH[2]%.}"
         params="${BASH_REMATCH[3]}"
-        printf '%s %s%s' "$first" "${target,,}" "$params"
-      else
-        printf '%s' "$value"
+        value="$first ${target,,}$params"
       fi
       ;;
-    *)
-      printf '%s' "$value"
-      ;;
   esac
+  printf -v "$3" '%s' "$value"
 }
 
 get_public_dns_record_answers() {
@@ -1659,8 +1587,13 @@ get_public_dns_record_answers() {
 
   while read -r owner ttl dns_class answer_type value; do
     [[ "$dns_class" == "IN" && "$answer_type" == "$type" ]] || continue
+    # В ответ после CNAME могут попасть записи целевого домена.
+    dns_names_equal "${owner%.}" "${name%.}" || continue
     if [[ "$type" == "TXT" ]]; then
-      value="$(normalize_public_dns_txt_value "$value")"
+      normalize_public_dns_txt_value "$value" value || {
+        PUBLIC_DNS_QUERY_STATUS="INVALID_TXT"
+        return 4
+      }
     fi
     values_ref+=("$value")
     ttls_ref+=("$ttl")
@@ -1675,19 +1608,18 @@ query_public_dns_resolver_to_file() {
   local resolver="$3"
   local output_file="$4"
   local tmp_file="${output_file}.tmp"
-  local result
+  local result=0
   local i
   local -a values=()
   local -a ttls=()
 
-  get_public_dns_record_answers "$name" "$type" values ttls "$resolver"
-  result=$?
+  get_public_dns_record_answers "$name" "$type" values ttls "$resolver" || result=$?
   {
-    printf '%s\0%s\0' "$result" "${PUBLIC_DNS_QUERY_STATUS:-TRANSPORT}"
+    printf '%s\0%s\0' "$result" "${PUBLIC_DNS_QUERY_STATUS:-TRANSPORT}" || return 1
     for i in "${!values[@]}"; do
-      printf '%s\0%s\0' "${ttls[$i]}" "${values[$i]}"
+      printf '%s\0%s\0' "${ttls[$i]}" "${values[$i]}" || return 1
     done
-  } > "$tmp_file"
+  } > "$tmp_file" || return 1
   mv "$tmp_file" "$output_file"
 }
 
@@ -1701,7 +1633,7 @@ wrap_dns_info_content() {
   # Each row carries its caption, value, color and optional priority.
   for ((index = 0; index < ${#fields_ref[@]}; index += 4)); do
     label="${fields_ref[index]}"
-    value="${fields_ref[index+1]}"
+    value="${fields_ref[index+1]//[[:cntrl:]]/ }"
     color="${fields_ref[index+2]}"
     priority="${fields_ref[index+3]}"
     if ((compact > 0)) && [[ -z "$label" ]]; then
@@ -1749,7 +1681,7 @@ build_multi_resolver_public_content() {
   local states_var="$6"
   local -n public_content_ref="$result_var"
   local -n states_ref="$states_var"
-  local -a labels=("Системный DNS" "Google" "Quad9 Secure")
+  local -a labels=("${MSG[dns_records.system_dns]}" "Google" "Quad9 Secure")
   local -a details=()
   local -a data=()
   local -a display_indices=()
@@ -1784,18 +1716,18 @@ build_multi_resolver_public_content() {
   local summary
   local summary_color="$YELLOW"
 
-  normalized_selected="$(normalize_dns_value_for_comparison "$type" "$selected_value")"
+  normalize_dns_value_for_comparison "$type" "$selected_value" normalized_selected
   for i in "${!labels[@]}"; do
     answer_count=0
     resolver_color="$YELLOW"
     case "${states_ref[$i]}" in
       pending)
         pending=$((pending + 1))
-        resolver_status="проверяем..."
+        resolver_status="${MSG[dns_records.checking]}"
         ;;
       timeout)
         unavailable=$((unavailable + 1))
-        resolver_status="нет ответа"
+        resolver_status="${MSG[dns_records.no_response]}"
         resolver_color="$RED"
         ;;
       unsupported)
@@ -1809,13 +1741,13 @@ build_multi_resolver_public_content() {
         case "$result" in
           2)
             unavailable=$((unavailable + 1))
-            resolver_status="нет ответа"
+            resolver_status="${MSG[dns_records.no_response]}"
             resolver_color="$RED"
             ;;
           4)
             available=$((available + 1))
             dns_errors=$((dns_errors + 1))
-            resolver_status="ошибка ${data[1]:-UNKNOWN}"
+            printf -v resolver_status -- "${MSG[dns_records.dns_error]}" "${data[1]:-UNKNOWN}"
             resolver_color="$RED"
             ;;
           5)
@@ -1825,13 +1757,13 @@ build_multi_resolver_public_content() {
           1)
             available=$((available + 1))
             checked=$((checked + 1))
-            resolver_status="ответов нет"
+            resolver_status="${MSG[dns_records.no_answers]}"
             ;;
           3)
             available=$((available + 1))
             checked=$((checked + 1))
             nxdomain=$((nxdomain + 1))
-            resolver_status="имя не существует"
+            resolver_status="${MSG[dns_records.nxdomain]}"
             resolver_color="$RED"
             ;;
           *)
@@ -1843,7 +1775,7 @@ build_multi_resolver_public_content() {
             answer_count=$(((${#data[@]} - 2) / 2))
             for ((data_index = 2; data_index + 1 < ${#data[@]}; data_index += 2)); do
               value="${data[$((data_index + 1))]}"
-              normalized_public="$(normalize_dns_value_for_comparison "$type" "$value")"
+              normalize_dns_value_for_comparison "$type" "$value" normalized_public
               if [[ "$normalized_public" == "$normalized_selected" ]]; then
                 value_found=1
                 display_index="$data_index"
@@ -1866,13 +1798,13 @@ build_multi_resolver_public_content() {
             fi
             if ((value_found)); then
               matched=$((matched + 1))
-              resolver_status="видна"
+              resolver_status="${MSG[dns_records.visible]}"
               resolver_color="$GREEN"
             else
-              resolver_status="не совпадает"
+              resolver_status="${MSG[dns_records.mismatch]}"
             fi
             if ((answer_count > 1)); then
-              resolver_status+=", записей: ${answer_count}"
+              printf -v resolver_status -- "${MSG[dns_records.with_count]}" "$resolver_status" "$answer_count"
             fi
             ;;
         esac
@@ -1886,7 +1818,7 @@ build_multi_resolver_public_content() {
     ttl="${data[2]}"
     details+=("TTL" "$ttl" "$YELLOW" "")
     if ((answer_count == 1)); then
-      value_label="Значение"
+      value_label="${MSG[dns_records.value]}"
       value_max_length=$((DNS_RECORD_INFO_RIGHT_WIDTH - ${#value_label} - 2))
       value="$(truncate_dns_info_value "${data[3]}" "$value_max_length")"
       details+=("$value_label" "$value" "$GREEN" "")
@@ -1894,7 +1826,7 @@ build_multi_resolver_public_content() {
       display_number=1
       priority=""
       for data_index in "${display_indices[@]}"; do
-        value_label="Значение ${display_number}"
+        printf -v value_label -- "${MSG[dns_records.numbered_value]}" "$display_number"
         value_max_length=$((DNS_RECORD_INFO_RIGHT_WIDTH - ${#value_label} - 2))
         display_value="$(truncate_dns_info_value "${data[$((data_index + 1))]}" "$value_max_length")"
         details+=("$value_label" "$display_value" "$GREEN" "$priority")
@@ -1903,40 +1835,44 @@ build_multi_resolver_public_content() {
       done
       displayed_count=${#display_indices[@]}
       if ((answer_count > displayed_count)); then
-        details+=("Ещё записей" "$((answer_count - displayed_count))" "$YELLOW" extra)
+        details+=("${MSG[dns_records.more_records]}" "$((answer_count - displayed_count))" "$YELLOW" extra)
       fi
     fi
   done
 
   if ((unsupported == ${#labels[@]})); then
-    summary="проверка типа ${type} не поддерживается"
+    printf -v summary -- "${MSG[dns_records.unsupported]}" "$type"
   elif ((pending > 0)); then
-    summary="проверяем..."
+    summary="${MSG[dns_records.checking]}"
   elif ((available == 0)); then
-    summary="нет доступных резолверов"
+    summary="${MSG[dns_records.unavailable]}"
     summary_color="$RED"
   elif ((nxdomain == available)); then
-    summary="имя отсутствует в публичном DNS"
+    summary="${MSG[dns_records.name_missing]}"
     summary_color="$RED"
   elif ((matched == 0 && dns_errors == 0)); then
-    summary="выбранное значение не найдено"
+    summary="${MSG[dns_records.value_missing]}"
     summary_color="$RED"
   elif ((matched == 0)); then
-    summary="значение не подтверждено доступными DNS"
+    summary="${MSG[dns_records.unconfirmed]}"
     summary_color="$RED"
   elif ((matched == checked && dns_errors == 0)); then
-    summary="значение подтверждено всеми доступными DNS"
+    summary="${MSG[dns_records.confirmed]}"
     summary_color="$GREEN"
   else
-    summary="значение совпадает у ${matched} из ${checked} проверенных"
+    printf -v summary -- "${MSG[dns_records.partial]}" "$matched" "$checked"
   fi
 
-  public_content_ref=("Тип" "$type" "$GREEN" "" "Имя" "$name" "$GREEN" "" "Итог" "$summary" "$summary_color" "")
+  public_content_ref=(
+    "${MSG[dns_records.type]}" "$type" "$GREEN" ""
+    "${MSG[dns_records.name]}" "$name" "$GREEN" ""
+    "${MSG[dns_records.summary]}" "$summary" "$summary_color" ""
+  )
   if ((unavailable > 0)); then
-    public_content_ref+=("Без ответа" "$unavailable" "$YELLOW" "")
+    public_content_ref+=("${MSG[dns_records.timeouts]}" "$unavailable" "$YELLOW" "")
   fi
   if ((dns_errors > 0)); then
-    public_content_ref+=("DNS-ошибок" "$dns_errors" "$RED" "")
+    public_content_ref+=("${MSG[dns_records.errors]}" "$dns_errors" "$RED" "")
   fi
   public_content_ref+=("" "" "" "" "${details[@]}")
 }
@@ -2029,7 +1965,7 @@ handle_dns_record_info_signal() {
 
   cleanup_dns_record_info_queries
   restore_dns_record_info_traps
-  kill -s "$signal" "$$"
+  kill -s "$signal" "${BASHPID:-$$}"
 
   # Если предыдущий обработчик вернул управление или игнорирует сигнал,
   # продолжаем работу со своими обработчиками.
@@ -2063,18 +1999,23 @@ print_record_info_boxes() {
   local right_box_min_width="$DNS_RECORD_INFO_RIGHT_WIDTH"
   local stacked=0
 
-  wrap_dns_info_content "$left_var" "$left_box_min_width" left_content left_colored
-  wrap_dns_info_content "$right_var" "$right_box_min_width" right_content right_colored
-
-  DNS_INFO_BOX_MIN_WIDTH="$left_box_min_width"
-  build_dns_info_box_lines left_lines "Запись у провайдера" "${left_content[@]}"
-  DNS_INFO_BOX_MIN_WIDTH="$right_box_min_width"
-  build_dns_info_box_lines right_lines "Запись в публичном DNS" "${right_content[@]}"
-
   if terminal_size="$(stty size 2>/dev/null)"; then
     terminal_lines="${terminal_size% *}"
     terminal_columns="${terminal_size#* }"
   fi
+  if [[ "$terminal_columns" =~ ^[0-9]+$ ]] && ((terminal_columns >= 30)); then
+    # При вертикальном размещении оставляем место для рамки и отступа.
+    ((left_box_min_width + 5 <= terminal_columns)) || left_box_min_width=$((terminal_columns - 5))
+    ((right_box_min_width + 5 <= terminal_columns)) || right_box_min_width=$((terminal_columns - 5))
+  fi
+  wrap_dns_info_content "$left_var" "$left_box_min_width" left_content left_colored
+  wrap_dns_info_content "$right_var" "$right_box_min_width" right_content right_colored
+
+  DNS_INFO_BOX_MIN_WIDTH="$left_box_min_width"
+  build_dns_info_box_lines left_lines "${MSG[dns_records.provider_title]}" "${left_content[@]}"
+  DNS_INFO_BOX_MIN_WIDTH="$right_box_min_width"
+  build_dns_info_box_lines right_lines "${MSG[dns_records.public_title]}" "${right_content[@]}"
+
   needed_columns=$((1 + ${#left_lines[0]} + 2 + ${#right_lines[0]}))
   if [[ "$terminal_columns" =~ ^[0-9]+$ ]] && ((terminal_columns > 0 && needed_columns > terminal_columns)); then
     stacked=1
@@ -2097,7 +2038,7 @@ print_record_info_boxes() {
       wrap_dns_info_content "$right_var" "$right_box_min_width" right_content right_colored 2
     fi
     DNS_INFO_BOX_MIN_WIDTH="$right_box_min_width"
-    build_dns_info_box_lines right_lines "Запись в публичном DNS" "${right_content[@]}"
+    build_dns_info_box_lines right_lines "${MSG[dns_records.public_title]}" "${right_content[@]}"
   fi
 
   if ((!stacked)); then
@@ -2106,9 +2047,9 @@ print_record_info_boxes() {
     while ((${#left_content[@]} < rows)); do left_content+=(""); done
     while ((${#right_content[@]} < rows)); do right_content+=(""); done
     DNS_INFO_BOX_MIN_WIDTH="$left_box_min_width"
-    build_dns_info_box_lines left_lines "Запись у провайдера" "${left_content[@]}"
+    build_dns_info_box_lines left_lines "${MSG[dns_records.provider_title]}" "${left_content[@]}"
     DNS_INFO_BOX_MIN_WIDTH="$right_box_min_width"
-    build_dns_info_box_lines right_lines "Запись в публичном DNS" "${right_content[@]}"
+    build_dns_info_box_lines right_lines "${MSG[dns_records.public_title]}" "${right_content[@]}"
   fi
 
   for i in "${!left_colored[@]}"; do
@@ -2123,15 +2064,15 @@ print_record_info_boxes() {
 
   if ((stacked)); then
     DNS_RECORD_INFO_RENDERED_ROWS=$((${#left_lines[@]} + 1 + ${#right_lines[@]}))
-    printf ' %b\n' "${left_lines[@]}"
+    printf ' %s\n' "${left_lines[@]}"
     echo
-    printf ' %b\n' "${right_lines[@]}"
+    printf ' %s\n' "${right_lines[@]}"
     return
   fi
 
   DNS_RECORD_INFO_RENDERED_ROWS=$((rows + 2))
   for i in "${!left_lines[@]}"; do
-    printf ' %b  %b\n' "${left_lines[$i]}" "${right_lines[$i]}"
+    printf ' %s  %s\n' "${left_lines[$i]}" "${right_lines[$i]}"
   done
 }
 
@@ -2141,15 +2082,12 @@ show_full_dns_record_for_copy() {
   local ttl="$3"
   local value="$4"
 
-  echo
-  echo "Полная DNS-запись"
-  echo "Выделите имя или значение мышью и скопируйте в буфер обмена."
-  echo
-  printf 'Тип: %b%s%b\n' "$GREEN" "$type" "$WHITE"
-  printf 'TTL: %b%s%b\n\n' "$YELLOW" "$ttl" "$WHITE"
-  printf 'Имя записи:\n%b%s%b\n\n' "$GREEN" "$name" "$WHITE"
-  printf 'Значение записи:\n%b%s%b\n\n' "$YELLOW" "$value" "$WHITE"
-  vertical_menu "current" 2 0 5 nomouse "Нажмите Enter"
+  printf '\n%s\n%s\n\n' "${MSG[dns_records.full]}" "${MSG[dns_records.copy_hint]}"
+  printf '%s: %s\n' "${MSG[dns_records.type]}" "$GREEN$type$WHITE"
+  printf 'TTL: %s\n\n' "$YELLOW$ttl$WHITE"
+  printf '%s:\n%s\n\n' "${MSG[dns_records.record_name]}" "$GREEN$name$WHITE"
+  printf '%s:\n%s\n\n' "${MSG[dns_records.record_value]}" "$YELLOW$value$WHITE"
+  vertical_menu current 2 0 5 nomouse "${MSG[common.press_enter]}" || :
 }
 
 show_record_info() {
@@ -2165,7 +2103,7 @@ show_record_info() {
   local now_ms
   local pending
   local changed
-  local choice
+  local choice=0
   local old_rendered_rows=0
   local i
   local -a resolver_addresses=("" "8.8.8.8" "9.9.9.9")
@@ -2174,14 +2112,28 @@ show_record_info() {
   local -a provider_content=()
   local -a public_content=()
 
-  value="$(jq -r --argjson index "$value_index" '.[$index]' <<< "${DNS_RECORD_VALUES[$index]}")"
+  if ((value_index < 0)); then
+    value="${MSG[dns.empty]}"
+  elif ! dns_read_record_value "$index" "$value_index" value; then
+    printf -- "${MSG[dns.values_invalid]}\n" "$YELLOW$type $name$WHITE" >&2
+    wait_for_enter
+    return
+  fi
   display_name="$(truncate_dns_info_value "$name" 44)"
   provider_content=(
-    "Тип" "$type" "$GREEN" ""
-    "Имя" "$name" "$GREEN" ""
+    "${MSG[dns_records.type]}" "$type" "$GREEN" ""
+    "${MSG[dns_records.name]}" "$name" "$GREEN" ""
     "TTL" "${DNS_RECORD_TTLS[$index]}" "$YELLOW" ""
-    "Значение" "$value" "$YELLOW" ""
+    "${MSG[dns_records.value]}" "$value" "$YELLOW" ""
   )
+
+  if ((value_index < 0)); then
+    clear
+    public_content=("${MSG[dns_records.summary]}" "${MSG[dns.empty]}" "$YELLOW" "")
+    print_record_info_boxes provider_content public_content
+    wait_for_enter
+    return
+  fi
 
   install_dns_record_info_traps
 
@@ -2254,8 +2206,7 @@ show_record_info() {
 
   cleanup_dns_record_info_queries
   restore_dns_record_info_traps
-  vertical_menu "current" 2 0 30 "Нажмите Enter" "Показать запись для копирования в буфер обмена"
-  choice=$?
+  vertical_menu current 2 0 30 "${MSG[common.press_enter]}" "${MSG[dns_records.copy]}" || choice=$?
   if ((choice == 1)); then
     show_full_dns_record_for_copy "$type" "$name" "${DNS_RECORD_TTLS[$index]}" "$value"
   fi
@@ -2278,112 +2229,57 @@ draw_dns_action_connector() {
 }
 
 record_actions_menu() {
-  local index="$1"
-  local value_index="$2"
-  local value_ref="$3"
-  local type="${DNS_RECORD_TYPES[$index]}"
-  local choice
-  local action_menu_y
-  local server_ip
-  local has_server_ip=0
-  local can_edit=1
-  local can_delete=1
+  local index="$1" value_index="$2" value_ref="$3" choice=0
+  local type="${DNS_RECORD_TYPES[$index]}" server_ip="" label value
+  local menu_x="$LAST_DNS_MENU_ACTION_X" width=20 size columns
+  local -a labels=() actions=(info)
 
-  if [[ "$type" == "NS" || "$type" == "SOA" ]]; then
-    can_edit=0
-    can_delete=0
-  elif declare -F provider_import_type_supported >/dev/null && ! provider_import_type_supported "$type"; then
-    can_edit=0
-  fi
-
-  while true; do
-    server_ip=""
-    has_server_ip=0
-    if [[ "$type" == "A" ]]; then
-      server_ip="$(server_ipv4)"
-      if [[ "$server_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        has_server_ip=1
+  printf -v label -- "${MSG[dns_records.info]}" "${DNS_RECORD_TTLS[$index]}"
+  labels+=("$label")
+  if ((value_index >= 0)) && [[ "$type" != NS && "$type" != SOA ]]; then
+    if ! declare -F provider_import_type_supported >/dev/null || provider_import_type_supported "$type"; then
+      if [[ "$type" == A ]] && server_ip="$(server_ipv4)" && [[ "$server_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        printf -v label -- "${MSG[dns_records.set_ip]}" "$server_ip"
+        labels+=("$label")
+        actions+=(set_ip)
       fi
+      labels+=("${MSG[common.edit]}")
+      actions+=(edit)
     fi
+    labels+=("${MSG[common.delete]}")
+    actions+=(delete)
+  fi
+  labels+=("${MSG[common.back]}")
 
-    action_menu_y=$((LAST_DNS_SELECTED_ROW - 1))
-    draw_dns_action_connector
-    if [[ "$type" == "A" && "$has_server_ip" -eq 1 && "$can_edit" -eq 1 ]]; then
-      vertical_menu "$action_menu_y" "$LAST_DNS_MENU_ACTION_X" 0 24 "Инфо: TTL ${DNS_RECORD_TTLS[$index]}" "Установить ${server_ip}" "Редактировать" "Удалить" "Назад"
-    elif ((can_edit)); then
-      vertical_menu "$action_menu_y" "$LAST_DNS_MENU_ACTION_X" 0 20 "Инфо: TTL ${DNS_RECORD_TTLS[$index]}" "Редактировать" "Удалить" "Назад"
-    elif ((can_delete)); then
-      vertical_menu "$action_menu_y" "$LAST_DNS_MENU_ACTION_X" 0 20 "Инфо: TTL ${DNS_RECORD_TTLS[$index]}" "Удалить" "Назад"
-    else
-      vertical_menu "$action_menu_y" "$LAST_DNS_MENU_ACTION_X" 0 20 "Инфо: TTL ${DNS_RECORD_TTLS[$index]}" "Назад"
-    fi
-    choice=$?
-    if [[ "$type" == "A" && "$has_server_ip" -eq 1 && "$can_edit" -eq 1 ]]; then
-      case "$choice" in
-        0)
-          show_record_info "$index" "$value_index"
-          return
-          ;;
-        1)
-          set_a_record_to_server_ip "$index" "$value_index" "$value_ref" "$server_ip"
-          return
-          ;;
-        2)
-          edit_record "$index" "$value_index" "$value_ref"
-          return
-          ;;
-        3)
-          delete_record "$index" "$value_index" "$value_ref"
-          return
-          ;;
-        4 | 255)
-          return
-          ;;
-      esac
-    elif ((can_edit)); then
-      case "$choice" in
-        0)
-          show_record_info "$index" "$value_index"
-          return
-          ;;
-        1)
-          edit_record "$index" "$value_index" "$value_ref"
-          return
-          ;;
-        2)
-          delete_record "$index" "$value_index" "$value_ref"
-          return
-          ;;
-        3 | 255)
-          return
-          ;;
-      esac
-    elif ((can_delete)); then
-      case "$choice" in
-        0)
-          show_record_info "$index" "$value_index"
-          return
-          ;;
-        1)
-          delete_record "$index" "$value_index" "$value_ref"
-          return
-          ;;
-        2 | 255)
-          return
-          ;;
-      esac
-    else
-      case "$choice" in
-        0)
-          show_record_info "$index" "$value_index"
-          return
-          ;;
-        1 | 255)
-          return
-          ;;
-      esac
-    fi
+  # Если справа от списка места нет, открываем меню поверх правой части списка.
+  for label in "${labels[@]}"; do
+    if ((${#label} > width)); then width=${#label}; fi
   done
+  size="$(stty size 2>/dev/null)" || size=""
+  columns="${size#* }"
+  if [[ "$columns" =~ ^[1-9][0-9]*$ ]] && ((menu_x + width + 6 > columns)); then
+    menu_x=$((columns - width - 6))
+    if ((menu_x < 1)); then menu_x=1; fi
+  else
+    draw_dns_action_connector
+  fi
+  vertical_menu "$((LAST_DNS_SELECTED_ROW - 1))" "$menu_x" 0 "$width" "${labels[@]}" || choice=$?
+  ((choice < ${#actions[@]})) || return 0
+  if [[ "${actions[choice]}" == info ]]; then
+    show_record_info "$index" "$value_index"
+    return
+  fi
+  if ! dns_read_record_value "$index" "$value_index" value; then
+    printf -- "${MSG[dns.values_invalid]}\n" "$YELLOW$type ${DNS_RECORD_NAMES[$index]}$WHITE" >&2
+    invalidate_records_cache
+    wait_for_enter
+    return
+  fi
+  case "${actions[choice]}" in
+    set_ip) set_a_record_to_server_ip "$index" "$value" "$value_ref" "$server_ip" ;;
+    edit) edit_record "$index" "$value" "$value_ref" ;;
+    delete) delete_record "$index" "$value" "$value_ref" ;;
+  esac
 }
 
 import_zone_file_menu() {
@@ -2983,6 +2879,9 @@ dns_domain_menu() {
       return 0
     fi
     DNS_MENU_DEFAULT_INDEX="$choice"
+    if ((choice <= row_count)); then
+      rish_load_messages dns_records || return 1
+    fi
     if ((choice == 0)); then
       create_record
     elif ((choice <= row_count)); then

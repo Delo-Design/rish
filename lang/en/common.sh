@@ -57,3 +57,6 @@ MSG[common.remove_linux]='Could not remove Linux account %s.'
 MSG[common.remove_group]='Could not remove group %s.'
 MSG[common.remove_group_members]='Group %s still has members and was kept: %s.'
 MSG[common.remove_directory]='Could not remove directory %s.'
+
+MSG[common.edit]='Edit'
+MSG[common.delete]='Delete'

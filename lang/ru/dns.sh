@@ -63,3 +63,7 @@ MSG[dns.mc_path]='Управление DNS доступно из каталог�
 MSG[dns.invalid_site]='Имя выбранной папки %s не похоже на домен.'
 MSG[dns.not_site]='Папка %s не является созданным сайтом RISH.'
 MSG[dns.invalid_domain]='Некорректное имя домена %s.'
+
+MSG[dns.record_not_found]='Запись %s не найдена.'
+MSG[dns.value_not_found]='Значение %s в записи %s не найдено.'
+MSG[dns.write_unconfirmed]='Провайдер %s не подтвердил изменение DNS-записи.'

@@ -63,3 +63,7 @@ MSG[dns.mc_path]='Open DNS management from %s.'
 MSG[dns.invalid_site]='The selected folder name %s is not a valid domain.'
 MSG[dns.not_site]='Folder %s is not a RISH site.'
 MSG[dns.invalid_domain]='Invalid domain name %s.'
+
+MSG[dns.record_not_found]='Record %s was not found.'
+MSG[dns.value_not_found]='Value %s was not found in record %s.'
+MSG[dns.write_unconfirmed]='%s did not confirm the DNS record change.'
