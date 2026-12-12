@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-YELLOW='\033[0;33m'
-WHITE='\033[0m'
-
 RISH_HOME="${RISH_HOME:-/root/rish}"
+RISH_LANG=ru
+if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+  source "$RISH_HOME/rish_config.sh" || exit 1
+fi
+source "$RISH_HOME/windows.sh" || exit 1
+source "$RISH_HOME/scripts/i18n.sh" || exit 1
+rish_load_messages common || exit 1
+rish_load_messages joomla_extensions || exit 1
 
-source "${RISH_HOME}/windows.sh"
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+YELLOW=$'\033[0;33m'
+WHITE=$'\033[0m'
 
 SITE_PATH="${1:-}"
 SITE_NAME="${2:-}"
@@ -17,24 +23,29 @@ SITE_USER="${5:-}"
 CAN_CHECK_UPDATES=0
 
 wait_for_enter() {
-  vertical_menu "current" 2 0 5 nomouse "Нажмите Enter"
+  LC_ALL=C.UTF-8 vertical_menu current 2 0 5 nomouse "${MSG[common.press_enter]}" || :
 }
 
 wait_for_audit_action() {
-  local -a items=("Вернуться")
+  local -a items=("${MSG[common.back]}")
 
   if ((CAN_CHECK_UPDATES)); then
-    items+=("Проверить обновления расширений")
+    items+=("${MSG[joomla_extensions.check_updates]}")
   fi
-  items+=("Отфильтровать по строке")
+  items+=("${MSG[joomla_extensions.filter]}")
 
-  vertical_menu "current" 2 0 35 nomouse "${items[@]}"
+  LC_ALL=C.UTF-8 vertical_menu current 2 0 35 nomouse "${items[@]}"
 }
 
 fail() {
-  echo -e "$1"
+  printf -- "$1\n" "${@:2}" >&2
   wait_for_enter
   exit 1
+}
+
+print_site_info() {
+  printf -- "${MSG[common.site]}\n" "$GREEN${SITE_NAME:-$SITE_PATH}$WHITE"
+  printf 'Joomla: %s\n' "$GREEN$JOOMLA_VERSION$WHITE"
 }
 
 php_config_value() {
@@ -57,34 +68,43 @@ joomla_major_to_baseline() {
   esac
 }
 
-client_label() {
-  case "$1" in
-    0) printf '%s' "site" ;;
-    1) printf '%s' "administrator" ;;
-    2) printf '%s' "api" ;;
-    *) printf '%s' "client-$1" ;;
-  esac
-}
-
+# Для фильтра сохраняем и исходное обозначение Joomla, и видимый перевод.
 extension_group() {
-  local type="$1"
-  local folder="$2"
-  local client_id="$3"
+  local type="$1" folder="$2" client_id="$3" client label
 
+  raw_group="$type"
   case "$type" in
+    component) group="${MSG[joomla_extensions.component]}" ;;
+    file) group="${MSG[joomla_extensions.file]}" ;;
+    library) group="${MSG[joomla_extensions.library]}" ;;
+    package) group="${MSG[joomla_extensions.package]}" ;;
     plugin)
-      printf '%s/%s' "$type" "$folder"
+      raw_group="plugin/$folder"
+      group="${MSG[joomla_extensions.plugin]}/$folder"
       ;;
     module | template)
-      printf '%s/%s' "$type" "$(client_label "$client_id")"
+      if [[ "$type" == module ]]; then
+        group="${MSG[joomla_extensions.module]}"
+      else
+        group="${MSG[joomla_extensions.template]}"
+      fi
+      case "$client_id" in
+        0) client=site; label="${MSG[joomla_extensions.site]}" ;;
+        1) client=administrator; label="${MSG[joomla_extensions.administrator]}" ;;
+        2) client=installation; label="${MSG[joomla_extensions.installation]}" ;;
+        3) client=api; label=API ;;
+        4) client=cli; label=CLI ;;
+        *) client="client-$client_id"; label="$client" ;;
+      esac
+      raw_group="$type/$client"
+      group="$group/$label"
       ;;
-    *)
-      printf '%s' "$type"
-      ;;
+    *) group="$type" ;;
   esac
 }
 
 truncate_cell() {
+  local LC_ALL=C.UTF-8
   local value="$1"
   local width="$2"
 
@@ -95,59 +115,92 @@ truncate_cell() {
   fi
 }
 
-TABLE_TOP="┌─────┬──────────────────┬──────────────────────────────┬──────────────────────────────┬────────────┬─────────────────────┬───┐"
-TABLE_HEADER="├─────┼──────────────────┼──────────────────────────────┼──────────────────────────────┼────────────┼─────────────────────┼───┤"
-TABLE_BOTTOM="└─────┴──────────────────┴──────────────────────────────┴──────────────────────────────┴────────────┴─────────────────────┴───┘"
+table_border() {
+  local left="$1" separator="$2" right="$3" width line
+  for width in "${table_widths[@]}"; do
+    printf -v line '%*s' "$((width + 2))" ''
+    printf '%s%s' "$left" "${line// /─}"
+    left="$separator"
+  done
+  printf '%s\n' "$right"
+}
 
 print_row() {
-  local number="$1"
-  local type="$2"
-  local element="$3"
-  local name="$4"
-  local version="$5"
-  local date="$6"
-  local status="$7"
-  local highlight="${8:-0}"
+  # Считаем символы, а не байты, даже при системной локали C.
+  local LC_ALL=C.UTF-8
+  local highlight="$1" column=0 width value color reset
+  shift
+  for value in "$@"; do
+    width="${table_widths[column]}"
+    color=""
+    reset=""
+    if ((highlight && column >= 1 && column <= 3)); then
+      color="$YELLOW"
+      reset="$WHITE"
+    elif [[ "$value" == "✓" || "$value" == "×" ]] && ((column == 6)); then
+      color="$RED"
+      [[ "$value" == "✓" ]] && color="$GREEN"
+      reset="$WHITE"
+    fi
+    if ((${#value} > width)); then
+      value="${value:0:width-3}..."
+    fi
+    if ((column == 0)); then
+      printf '│ %*s ' "$width" "$value"
+    else
+      printf '│ %s%s%s%*s ' "$color" "$value" "$reset" "$((width - ${#value}))" ''
+    fi
+    column=$((column + 1))
+  done
+  printf '│\n'
+}
 
-  number="$(truncate_cell "$number" 3)"
-  type="$(truncate_cell "$type" 16)"
-  element="$(truncate_cell "$element" 28)"
-  name="$(truncate_cell "$name" 28)"
-  version="$(truncate_cell "$version" 10)"
-  date="$(truncate_cell "$date" 19)"
+table_header() {
+  local columns=127 space width
+  local -a labels=("#" "${MSG[common.type]}" "${MSG[joomla_extensions.element]}" "${MSG[common.name]}")
 
-  printf '│ %3s │ ' "$number"
-  print_text_cell "$type" 16 "$highlight"
-  printf ' │ '
-  print_text_cell "$element" 28 "$highlight"
-  printf ' │ '
-  print_text_cell "$name" 28 "$highlight"
-  printf ' │ '
-  print_text_cell "$version" 10 0
-  printf ' │ '
-  print_text_cell "$date" 19 0
-  printf ' │ %b │\n' "$status"
+  if [[ -t 0 ]]; then
+    read -r _ columns < <(stty size 2>/dev/null)
+    [[ "$columns" =~ ^[1-9][0-9]*$ ]] || columns=127
+  fi
+  # На узком экране сокращаем значения, но фильтр ищет по полному тексту.
+  if [[ "$1" == updates ]]; then
+    labels+=("${MSG[common.installed]}" "${MSG[common.available]}")
+    table_widths=(3 22 0 0 11 10)
+  else
+    labels+=("${MSG[common.version]}" "${MSG[common.date]}" "${MSG[joomla_extensions.status_column]}")
+    table_widths=(3 22 0 0 10 19 1)
+    if ((columns < 100)); then
+      table_widths[4]=8
+      table_widths[5]=10
+    fi
+  fi
+  if ((columns < 100)); then
+    table_widths[1]=13
+  fi
+  space=$((columns - 1))
+  for width in "${table_widths[@]}"; do
+    space=$((space - width - 3))
+  done
+  ((space < 16)) && space=16
+  ((space > 50)) && space=50
+  table_widths[2]=$(((space + 1) / 2))
+  table_widths[3]=$((space / 2))
+  table_border '┌' '┬' '┐'
+  print_row 0 "${labels[@]}"
+  table_border '├' '┼' '┤'
 }
 
 print_audit_rows() {
+  local LC_ALL=C.UTF-8
   local filter="${1:-}"
   local filter_lower="${filter,,}"
-  local row
-  local group
-  local element
-  local name
-  local version
-  local date
-  local status
-  local highlight
-  local searchable
+  local row group element name version date status highlight searchable
+  local -a table_widths
 
   display_found=0
   display_unwanted_found=0
-
-  echo "$TABLE_TOP"
-  print_row "#" "Type" "Element" "Name" "Version" "Date" "S"
-  echo "$TABLE_HEADER"
+  table_header audit
   for row in "${AUDIT_ROWS[@]}"; do
     IFS=$'\037' read -r group element name version date status highlight searchable <<< "$row"
     if [[ -n "$filter_lower" && "${searchable,,}" != *"$filter_lower"* ]]; then
@@ -155,82 +208,43 @@ print_audit_rows() {
     fi
     display_found=$((display_found + 1))
     ((highlight)) && display_unwanted_found=1
-    print_row "$display_found" "$group" "$element" "$name" "$version" "$date" "$status" "$highlight"
+    print_row "$highlight" "$display_found" "$group" "$element" "$name" "$version" "$date" "$status"
   done
-  echo "$TABLE_BOTTOM"
+  table_border '└' '┴' '┘'
 }
 
 print_audit_footer() {
   local filter="${1:-}"
 
+  echo
   if ((display_unwanted_found)); then
-    echo
-    echo -e "${YELLOW}Жёлтым${WHITE} выделены расширения из списка нежелательных."
+    printf -- "${MSG[joomla_extensions.unwanted]}\n" "$YELLOW${MSG[joomla_extensions.yellow]}$WHITE"
   fi
-
   if ((display_found == 0)); then
     if [[ -n "$filter" ]]; then
-      echo -e "Совпадений по строке ${YELLOW}${filter}${WHITE} не найдено."
+      printf -- "${MSG[common.no_match]}\n" "$YELLOW$filter$WHITE"
     else
-      echo -e "${GREEN}Нестандартные расширения не найдены.${WHITE}"
+      printf '%s\n' "${MSG[joomla_extensions.empty]}"
     fi
   elif [[ -n "$filter" ]]; then
-    echo
-    echo -e "Найдено совпадений: ${YELLOW}${display_found}${WHITE}"
+    printf -- "${MSG[common.matches]}\n" "$YELLOW$display_found$WHITE"
   else
-    echo
-    echo -e "Найдено нестандартных расширений: ${YELLOW}${display_found}${WHITE}"
+    printf -- "${MSG[joomla_extensions.count]}\n" "$YELLOW$display_found$WHITE"
   fi
 }
 
 filter_audit_rows() {
-  local pattern
+  local LC_ALL=C.UTF-8 pattern
 
-  echo -e "Введите строку для фильтра расширений (пустая строка для выхода): ${GREEN}"
-  read -r -e pattern
-  echo -e -n "${WHITE}"
-  if [[ -z "$pattern" ]]; then
-    echo "Фильтр отменен."
-    return
+  printf '%s\n' "${MSG[joomla_extensions.filter_prompt]}"
+  if ! IFS= read -r -e pattern || [[ -z "$pattern" ]]; then
+    printf '%s\n' "${MSG[common.filter_cancelled]}"
+    return 0
   fi
 
-  echo
-  echo -e "Фильтр расширений по строке: ${GREEN}${pattern}${WHITE}"
-  echo
+  printf -- "\n${MSG[joomla_extensions.filter_value]}\n\n" "$GREEN$pattern$WHITE"
   print_audit_rows "$pattern"
   print_audit_footer "$pattern"
-}
-
-UPDATE_TABLE_TOP="┌─────┬──────────────────┬──────────────────────────────┬──────────────────────────────┬────────────┬────────────┐"
-UPDATE_TABLE_HEADER="├─────┼──────────────────┼──────────────────────────────┼──────────────────────────────┼────────────┼────────────┤"
-UPDATE_TABLE_BOTTOM="└─────┴──────────────────┴──────────────────────────────┴──────────────────────────────┴────────────┴────────────┘"
-
-print_update_row() {
-  local number="$1"
-  local type="$2"
-  local element="$3"
-  local name="$4"
-  local installed="$5"
-  local available="$6"
-
-  number="$(truncate_cell "$number" 3)"
-  type="$(truncate_cell "$type" 16)"
-  element="$(truncate_cell "$element" 28)"
-  name="$(truncate_cell "$name" 28)"
-  installed="$(truncate_cell "$installed" 10)"
-  available="$(truncate_cell "$available" 10)"
-
-  printf '│ %3s │ ' "$number"
-  print_text_cell "$type" 16 0
-  printf ' │ '
-  print_text_cell "$element" 28 0
-  printf ' │ '
-  print_text_cell "$name" 28 0
-  printf ' │ '
-  print_text_cell "$installed" 10 0
-  printf ' │ '
-  print_text_cell "$available" 10 0
-  printf ' │\n'
 }
 
 show_extension_updates() {
@@ -264,7 +278,9 @@ show_extension_updates() {
   local manifest_cache
   local available
   local installed
-  local group
+  local group raw_group
+  local timeout_seconds=120
+  local -a table_widths
   local found=0
   local updates_table
   local update_sites_table
@@ -276,16 +292,12 @@ show_extension_updates() {
   local -a progress_rows=()
   local -a update_rows=()
 
-  echo
-  echo "Проверка обновлений расширений Joomla"
-  echo
-  echo -e "Сайт: ${GREEN}${SITE_NAME:-${SITE_PATH}}${WHITE}"
-  echo -e "Joomla: ${GREEN}${JOOMLA_VERSION}${WHITE}"
-  echo "Проверяем серверы обновлений..."
-  echo
+  printf '\n%s\n\n' "${MSG[joomla_extensions.updates_title]}"
+  print_site_info
+  printf '%s\n\n' "${MSG[joomla_extensions.checking]}"
 
   if ! command -v flock > /dev/null 2>&1; then
-    echo -e "Не удалось запустить проверку: команда ${RED}flock не найдена${WHITE}."
+    printf -- "${MSG[common.command_missing]}\n" "${RED}flock$WHITE"
     wait_for_enter
     return
   fi
@@ -294,13 +306,13 @@ show_extension_updates() {
   lock_key="${lock_key%% *}"
   lock_file="/run/lock/rish-joomla-update-${lock_key}.lock"
   if ! exec {update_lock_fd}> "$lock_file"; then
-    echo -e "Не удалось ${RED}создать блокировку${WHITE} проверки обновлений."
+    printf '%s\n' "${MSG[joomla_extensions.lock_failed]}"
     wait_for_enter
     return
   fi
   chmod 600 "$lock_file"
   if ! flock -n "$update_lock_fd"; then
-    echo -e "Для этого сайта уже выполняется ${YELLOW}проверка обновлений${WHITE}."
+    printf '%s\n' "${MSG[joomla_extensions.already_running]}"
     exec {update_lock_fd}>&-
     wait_for_enter
     return
@@ -319,7 +331,7 @@ show_extension_updates() {
     fi
     for site_id in "${progress_rows[@]}"; do
       if [[ ! "$site_id" =~ ^[0-9]+$ ]]; then
-        tracking_error="MariaDB вернула некорректный update_site_id: ${site_id}"
+        printf -v tracking_error -- "${MSG[joomla_extensions.invalid_id]}" "$site_id"
         can_track_progress=0
         break
       fi
@@ -340,7 +352,7 @@ show_extension_updates() {
   trap 'check_interrupted=143; [[ -z "$cli_pid" ]] || kill -TERM "$cli_pid" 2>/dev/null' TERM
   (
     cd "$SITE_PATH" || exit 1
-    exec timeout --kill-after=5s 120s runuser -u "$SITE_USER" -- \
+    exec timeout --kill-after=5s "${timeout_seconds}s" runuser -u "$SITE_USER" -- \
       "$PHP_BIN" cli/joomla.php update:extensions:check
   ) > "$CLI_OUTPUT_FILE" 2>&1 &
   cli_pid=$!
@@ -385,12 +397,12 @@ ORDER BY last_check_timestamp, update_site_id;
         for progress_row in "${progress_rows[@]}"; do
           IFS=$'\037' read -r site_id site_checked site_name <<< "$progress_row"
           if [[ ! "$site_id" =~ ^[0-9]+$ ]]; then
-            tracking_error="MariaDB вернула некорректный update_site_id: ${site_id}"
+            printf -v tracking_error -- "${MSG[joomla_extensions.invalid_id]}" "$site_id"
             can_track_progress=0
             break
           fi
           if [[ "$site_checked" != 0 && "$site_checked" != 1 ]]; then
-            tracking_error="MariaDB вернула некорректный статус проверки сервера ${site_id}: ${site_checked}"
+            printf -v tracking_error -- "${MSG[joomla_extensions.invalid_status]}" "$site_id" "$site_checked"
             can_track_progress=0
             break
           fi
@@ -412,7 +424,7 @@ ORDER BY last_check_timestamp, update_site_id;
           site_name="$(truncate_cell "$site_name" 60)"
           reported_sites["$site_id"]=1
           completed_sites="${#reported_sites[@]}"
-          printf '\033[2K\r[%s/%s] Обработан: %s\n' \
+          printf -- "\033[2K\r${MSG[joomla_extensions.checked]}\n" \
             "$completed_sites" "$total_sites" "$site_name"
         done
       fi
@@ -425,9 +437,9 @@ ORDER BY last_check_timestamp, update_site_id;
       tracking_error="$(printf '%s' "$tracking_error" | LC_ALL=C tr -d '\000-\037\177')"
       tracking_error="$(truncate_cell "$tracking_error" 140)"
       printf '\033[2K\r'
-      echo -e "${YELLOW}Названия серверов обновлений недоступны; проверка продолжается без них.${WHITE}"
+      printf '%s\n' "${MSG[joomla_extensions.progress_unavailable]}"
       if [[ -n "$tracking_error" ]]; then
-        echo "MariaDB: ${tracking_error}"
+        printf 'MariaDB: %s\n' "$tracking_error"
       fi
       echo
       tracking_warning_shown=1
@@ -437,10 +449,10 @@ ORDER BY last_check_timestamp, update_site_id;
     ((cli_running)) || break
 
     if ((can_track_progress)); then
-      printf '\033[2K\rОбработано серверов: %s из %s | %s сек.' \
+      printf -- "\033[2K\r${MSG[joomla_extensions.progress]}" \
         "$completed_sites" "$total_sites" "$elapsed"
     else
-      printf '\033[2K\rПроверка выполняется | %s сек.' "$elapsed"
+      printf -- "\033[2K\r${MSG[joomla_extensions.running]}" "$elapsed"
     fi
     sleep 1
   done
@@ -461,22 +473,20 @@ ORDER BY last_check_timestamp, update_site_id;
   if ((check_interrupted == 129 || check_interrupted == 131 || check_interrupted == 143)); then
     exit "$check_interrupted"
   elif ((check_interrupted)); then
-    echo -e "Проверка обновлений ${YELLOW}прервана${WHITE}."
+    printf '%s\n' "${MSG[joomla_extensions.interrupted]}"
     wait_for_enter
     return
   elif ((cli_status == 0 && can_track_progress)); then
-    echo "Обработано серверов: ${completed_sites} из ${total_sites} | ${elapsed} сек."
-    echo
+    printf -- "${MSG[joomla_extensions.progress]}\n\n" "$completed_sites" "$total_sites" "$elapsed"
   elif ((cli_status == 0)); then
-    echo "Проверка серверов завершена | ${elapsed} сек."
-    echo
+    printf -- "${MSG[joomla_extensions.finished]}\n\n" "$elapsed"
   fi
 
   if ((cli_status != 0)); then
     if ((cli_status == 124 || cli_status == 137)); then
-      echo -e "Проверка обновлений ${RED}превысила лимит 120 секунд и была остановлена${WHITE}."
+      printf -- "${MSG[joomla_extensions.timeout]}\n" "$RED$timeout_seconds$WHITE"
     else
-      echo -e "Не удалось ${RED}проверить обновления расширений Joomla${WHITE}."
+      printf '%s\n' "${MSG[joomla_extensions.check_failed]}"
     fi
     if [[ -n "$cli_output" ]]; then
       echo
@@ -503,7 +513,7 @@ FROM \`${updates_table}\` AS u
 INNER JOIN \`${EXTENSIONS_TABLE}\` AS e ON e.extension_id = u.extension_id
 INNER JOIN \`${update_sites_table}\` AS us
   ON us.update_site_id = u.update_site_id AND us.enabled = 1
-WHERE e.type <> 'language'
+WHERE e.state = 0 AND e.type <> 'language'
   AND NOT (e.type = 'package' AND e.element REGEXP '^pkg_[a-z]{2,3}-[A-Z]{2}$')
 ORDER BY e.type, e.folder, e.element, e.client_id;
 "
@@ -512,7 +522,7 @@ ORDER BY e.type, e.folder, e.element, e.client_id;
     mariadb --defaults-extra-file="$TMP_DEFAULTS" --batch --raw --skip-column-names \
       "$DB_NAME" -e "$update_query" 2>&1
   ); then
-    echo -e "Проверка Joomla завершена, но ${RED}не удалось прочитать найденные обновления${WHITE}."
+    printf '%s\n' "${MSG[joomla_extensions.read_updates_failed]}"
     if [[ -n "$query_output" ]]; then
       echo
       printf '%s\n' "$query_output"
@@ -525,13 +535,8 @@ ORDER BY e.type, e.folder, e.element, e.client_id;
     mapfile -t update_rows <<< "$query_output"
   fi
 
-  echo -e "Проверка обновлений ${GREEN}завершена${WHITE}."
-  echo
-  echo "Доступные обновления нестандартных расширений"
-  echo
-  echo "$UPDATE_TABLE_TOP"
-  print_update_row "#" "Type" "Element" "Name" "Installed" "Available"
-  echo "$UPDATE_TABLE_HEADER"
+  printf '%s\n\n%s\n\n' "${MSG[joomla_extensions.updates_complete]}" "${MSG[joomla_extensions.available_title]}"
+  table_header updates
 
   for row in "${update_rows[@]}"; do
     IFS=$'\037' read -r key type folder element client_id name manifest_cache available <<< "$row"
@@ -541,18 +546,18 @@ ORDER BY e.type, e.folder, e.element, e.client_id;
     fi
 
     found=$((found + 1))
-    group="$(extension_group "$type" "$folder" "$client_id")"
+    extension_group "$type" "$folder" "$client_id"
     installed="$(manifest_field "$manifest_cache" "version")"
     [[ -n "$available" ]] || available="-"
-    print_update_row "$found" "$group" "$element" "$name" "$installed" "$available"
+    print_row 0 "$found" "$group" "$element" "$name" "$installed" "$available"
   done
 
-  echo "$UPDATE_TABLE_BOTTOM"
+  table_border '└' '┴' '┘'
   echo
   if ((found == 0)); then
-    echo -e "${GREEN}Joomla не обнаружила доступных обновлений нестандартных расширений.${WHITE}"
+    printf '%s\n' "${MSG[joomla_extensions.no_updates]}"
   else
-    echo -e "Найдено доступных обновлений: ${YELLOW}${found}${WHITE}"
+    printf -- "${MSG[joomla_extensions.updates_count]}\n" "$YELLOW$found$WHITE"
   fi
 }
 
@@ -560,11 +565,11 @@ audit_action_menu() {
   local choice
 
   while true; do
-    wait_for_audit_action
-    choice=$?
+    choice=0
+    wait_for_audit_action || choice=$?
     case "$choice" in
       0 | 255)
-        return
+        return 0
         ;;
     esac
 
@@ -577,22 +582,6 @@ audit_action_menu() {
       filter_audit_rows
     fi
   done
-}
-
-print_text_cell() {
-  local value="$1"
-  local width="$2"
-  local highlight="$3"
-  local padding=$((width - ${#value}))
-
-  if ((highlight)); then
-    printf '%b%s%b' "$YELLOW" "$value" "$WHITE"
-  else
-    printf '%s' "$value"
-  fi
-  if ((padding > 0)); then
-    printf '%*s' "$padding" ''
-  fi
 }
 
 manifest_field() {
@@ -617,13 +606,13 @@ sql_escape_identifier() {
   printf '%s' "$value"
 }
 
-[[ -n "$SITE_PATH" ]] || fail "${RED}Не указан путь к Joomla.${WHITE}"
-[[ -d "$SITE_PATH" ]] || fail "Папка Joomla не найдена: ${RED}${SITE_PATH}${WHITE}"
+[[ -n "$SITE_PATH" ]] || fail "${MSG[joomla_extensions.path_required]}"
+[[ -d "$SITE_PATH" ]] || fail "${MSG[joomla_extensions.path_missing]}" "$RED$SITE_PATH$WHITE"
 
 CONFIG_FILE="${SITE_PATH}/configuration.php"
 VERSION_FILE="${SITE_PATH}/administrator/manifests/files/joomla.xml"
-[[ -f "$CONFIG_FILE" ]] || fail "Файл Joomla configuration.php не найден: ${RED}${CONFIG_FILE}${WHITE}"
-[[ -f "$VERSION_FILE" ]] || fail "Файл версии Joomla не найден: ${RED}${VERSION_FILE}${WHITE}"
+[[ -f "$CONFIG_FILE" ]] || fail "${MSG[common.file_missing]}" "$RED$CONFIG_FILE$WHITE"
+[[ -f "$VERSION_FILE" ]] || fail "${MSG[common.file_missing]}" "$RED$VERSION_FILE$WHITE"
 
 if [[ -z "$JOOMLA_VERSION" ]]; then
   JOOMLA_VERSION=$(
@@ -631,7 +620,7 @@ if [[ -z "$JOOMLA_VERSION" ]]; then
       head -n 1
   )
 fi
-[[ -n "$JOOMLA_VERSION" ]] || fail "${RED}Не удалось определить версию Joomla.${WHITE}"
+[[ -n "$JOOMLA_VERSION" ]] || fail "${MSG[joomla_extensions.version_unknown]}"
 
 if [[ "${JOOMLA_VERSION%%.*}" =~ ^[0-9]+$ ]] &&
   ((10#${JOOMLA_VERSION%%.*} >= 4)) &&
@@ -643,13 +632,13 @@ if [[ "${JOOMLA_VERSION%%.*}" =~ ^[0-9]+$ ]] &&
 fi
 
 BASELINE_VERSION="$(joomla_major_to_baseline "$JOOMLA_VERSION")" ||
-  fail "Для Joomla ${RED}${JOOMLA_VERSION}${WHITE} нет baseline расширений."
+  fail "${MSG[joomla_extensions.unsupported]}" "$RED$JOOMLA_VERSION$WHITE"
 BASELINE_FILE="${RISH_HOME}/templates/extensions-joomla-${BASELINE_VERSION}.json"
 UNWANTED_FILE="${RISH_HOME}/templates/extensions-joomla-unwanted.json"
-[[ -f "$BASELINE_FILE" ]] || fail "Baseline не найден: ${RED}${BASELINE_FILE}${WHITE}"
+[[ -f "$BASELINE_FILE" ]] || fail "${MSG[common.file_missing]}" "$RED$BASELINE_FILE$WHITE"
 
-command -v jq >/dev/null 2>&1 || fail "${RED}jq не найден.${WHITE} Невозможно прочитать baseline JSON."
-command -v mariadb >/dev/null 2>&1 || fail "${RED}mariadb не найден.${WHITE} Невозможно прочитать список расширений."
+command -v jq >/dev/null 2>&1 || fail "${MSG[common.command_missing]}" "${RED}jq$WHITE"
+command -v mariadb >/dev/null 2>&1 || fail "${MSG[common.command_missing]}" "${RED}mariadb$WHITE"
 
 DB_NAME="$(php_config_value "db" "$CONFIG_FILE")"
 DB_USER="$(php_config_value "user" "$CONFIG_FILE")"
@@ -657,21 +646,33 @@ DB_PASS="$(php_config_value "password" "$CONFIG_FILE")"
 DB_HOST="$(php_config_value "host" "$CONFIG_FILE")"
 DB_PREFIX="$(php_config_value "dbprefix" "$CONFIG_FILE")"
 
-[[ -n "$DB_NAME" ]] || fail "${RED}Не удалось прочитать имя базы данных из configuration.php.${WHITE}"
-[[ -n "$DB_USER" ]] || fail "${RED}Не удалось прочитать пользователя базы данных из configuration.php.${WHITE}"
+[[ -n "$DB_NAME" ]] || fail "${MSG[joomla_extensions.db_unknown]}"
+[[ -n "$DB_USER" ]] || fail "${MSG[joomla_extensions.user_unknown]}"
 [[ -n "$DB_HOST" ]] || DB_HOST="localhost"
-[[ "$DB_PREFIX" =~ ^[A-Za-z0-9_]+$ ]] || fail "Некорректный dbprefix Joomla: ${RED}${DB_PREFIX}${WHITE}"
+[[ "$DB_PREFIX" =~ ^[A-Za-z0-9_]+$ ]] || fail "${MSG[joomla_extensions.invalid_prefix]}" "$RED$DB_PREFIX$WHITE"
 
+# При ошибке jq нельзя считать все штатные расширения сторонними.
+core_keys="$(jq -er '
+  .extensions | select(type == "array" and length > 0)
+  | select(all(.[]; .key | type == "string" and test("^[^|]+[|][^|]*[|][^|]+[|][0-9]+$")))
+  | .[].key
+' "$BASELINE_FILE" 2>/dev/null)" || fail "${MSG[joomla_extensions.invalid_baseline]}" "$RED$BASELINE_FILE$WHITE"
 declare -A CORE_EXTENSIONS=()
 while IFS= read -r key; do
-  [[ -n "$key" ]] && CORE_EXTENSIONS["$key"]=1
-done < <(jq -r '.extensions[].key' "$BASELINE_FILE")
+  CORE_EXTENSIONS["$key"]=1
+done <<< "$core_keys"
 
 UNWANTED_RULES=()
 if [[ -f "$UNWANTED_FILE" ]]; then
-  while IFS=$'\t' read -r match value; do
-    [[ -n "$match" && -n "$value" ]] && UNWANTED_RULES+=("${match}"$'\t'"${value}")
-  done < <(jq -r '.extensions[] | [.match, .value] | @tsv' "$UNWANTED_FILE")
+  rules="$(jq -er '
+    .extensions | select(type == "array")
+    | select(all(.[]; (.match | IN("element", "element_contains", "name", "name_contains")) and
+                      (.value | type == "string" and length > 0)))
+    | map([.match, .value] | @tsv) | join("\n")
+  ' "$UNWANTED_FILE" 2>/dev/null)" || fail "${MSG[joomla_extensions.invalid_rules]}" "$RED$UNWANTED_FILE$WHITE"
+  if [[ -n "$rules" ]]; then
+    mapfile -t UNWANTED_RULES <<< "$rules"
+  fi
 fi
 
 is_unwanted_extension() {
@@ -705,10 +706,10 @@ is_unwanted_extension() {
 }
 
 TMP_DEFAULTS="$(mktemp /tmp/rish-joomla-audit.XXXXXX)" ||
-  fail "${RED}Не удалось создать временный файл для подключения к БД.${WHITE}"
+  fail "${MSG[joomla_extensions.defaults_failed]}"
 CLI_OUTPUT_FILE="$(mktemp /tmp/rish-joomla-update.XXXXXX)" || {
   rm -f "$TMP_DEFAULTS"
-  fail "${RED}Не удалось создать временный файл для вывода проверки обновлений.${WHITE}"
+  fail "${MSG[joomla_extensions.output_failed]}"
 }
 trap 'rm -f "$TMP_DEFAULTS" "$CLI_OUTPUT_FILE"' EXIT
 chmod 600 "$TMP_DEFAULTS" "$CLI_OUTPUT_FILE"
@@ -717,7 +718,7 @@ chmod 600 "$TMP_DEFAULTS" "$CLI_OUTPUT_FILE"
   echo "user=${DB_USER}"
   echo "password=${DB_PASS}"
   echo "host=${DB_HOST}"
-} > "$TMP_DEFAULTS"
+} > "$TMP_DEFAULTS" || fail "${MSG[joomla_extensions.defaults_failed]}"
 
 EXTENSIONS_TABLE="$(sql_escape_identifier "${DB_PREFIX}extensions")"
 QUERY="
@@ -733,25 +734,22 @@ SELECT
     CHAR(31), manifest_cache
   ) AS row_data
 FROM \`${EXTENSIONS_TABLE}\`
-WHERE type <> 'language'
+WHERE state = 0 AND type <> 'language'
   AND NOT (type = 'package' AND element REGEXP '^pkg_[a-z]{2,3}-[A-Z]{2}$')
 ORDER BY type, folder, element, client_id;
 "
 
-mapfile -t EXTENSION_ROWS < <(
+if ! extension_output=$(
   mariadb --defaults-extra-file="$TMP_DEFAULTS" --batch --raw --skip-column-names "$DB_NAME" -e "$QUERY" 2>/dev/null
-)
-if ((${#EXTENSION_ROWS[@]} == 0)); then
-  fail "${RED}Не удалось получить список расширений Joomla из базы данных.${WHITE}"
+) || [[ -z "$extension_output" ]]; then
+  fail "${MSG[joomla_extensions.load_failed]}"
 fi
+mapfile -t EXTENSION_ROWS <<< "$extension_output"
 
-echo "Список расширений, не входящих в стандартную поставку Joomla"
-echo
-echo -e "Сайт: ${GREEN}${SITE_NAME:-${SITE_PATH}}${WHITE}"
-echo -e "Joomla: ${GREEN}${JOOMLA_VERSION}${WHITE}"
-echo -e "Эталон для проверки: ${GREEN}Joomla ${BASELINE_VERSION}${WHITE} ($(basename "$BASELINE_FILE"))"
-echo -e "Status: ${GREEN}✓${WHITE} enabled, ${RED}×${WHITE} disabled"
-echo
+printf '%s\n\n' "${MSG[joomla_extensions.title]}"
+print_site_info
+printf -- "${MSG[joomla_extensions.baseline]}\n" "$GREEN$BASELINE_VERSION$WHITE" "${BASELINE_FILE##*/}"
+printf -- "${MSG[joomla_extensions.status]}\n\n" "${GREEN}✓$WHITE" "${RED}×$WHITE"
 
 AUDIT_ROWS=()
 for row in "${EXTENSION_ROWS[@]}"; do
@@ -763,16 +761,17 @@ for row in "${EXTENSION_ROWS[@]}"; do
     continue
   fi
 
-  group="$(extension_group "$type" "$folder" "$client_id")"
-  status="${RED}×${WHITE}"
-  [[ "$enabled" == "1" ]] && status="${GREEN}✓${WHITE}"
+  extension_group "$type" "$folder" "$client_id"
+  status="×"
+  [[ "$enabled" == "1" ]] && status="✓"
   version="$(manifest_field "$manifest_cache" "version")"
   date="$(manifest_field "$manifest_cache" "creationDate")"
   highlight=0
   if is_unwanted_extension "$element" "$name"; then
     highlight=1
   fi
-  searchable="${group} ${element} ${name} ${version} ${date}"
+  searchable="$raw_group $element $name $version $date"
+  [[ "$raw_group" == "$group" ]] || searchable+=" $group $element $name $version $date"
   AUDIT_ROWS+=("${group}"$'\037'"${element}"$'\037'"${name}"$'\037'"${version}"$'\037'"${date}"$'\037'"${status}"$'\037'"${highlight}"$'\037'"${searchable}")
 done
 
