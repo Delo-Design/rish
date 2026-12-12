@@ -147,3 +147,9 @@ MSG[archive.cron_usage]='Использование: bash %s --restore-cron <и�
 
 MSG[archive.remote_files]='Выберите копию с файлами сайта. Отдельный дамп SQL не подходит для восстановления сайта.'
 MSG[archive.remote_checking]='Проверяем список частей копии %s…'
+
+MSG[archive.public_key]='Публичный ключ — %s'
+MSG[archive.ssh_passphrase]='Если ключ защищён паролем, %s запросит его после вставки.'
+MSG[archive.key_required]='Для восстановления зашифрованных копий понадобятся файл приватного ключа и пароль к нему.'
+MSG[archive.key_check]='Проверяем защищённый приватный ключ.'
+MSG[archive.key_save_failed]='Не удалось сохранить защищённый ключ в %s.'

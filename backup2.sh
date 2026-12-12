@@ -105,6 +105,7 @@ backup_object_type_label() {
         folder) type_name="${MSG[common.folder_label]}" ;;
         db) type_name="${MSG[common.database_label]}" ;;
         cron) type_name="CRON" ;;
+        object) type_name="${MSG[backup.table.object]}" ;;
         *) type_name="$1" ;;
     esac
     printf -v "$2" '%s' "$type_name"
@@ -2507,21 +2508,56 @@ clear_menu_rect() {
     done
 }
 
-backup_crypto_menu_height() {
-    local terminal_size lines height
+backup_crypto_select() {
+    local result_var="$1" initial="$2" position="$3" width="$4"
+    shift 4
+    local selected terminal_size height columns i
+    local -a items=("$@")
 
-    if ! terminal_size="$(stty size 2>/dev/null)"; then
-        printf '20'
-        return
-    fi
-    lines="${terminal_size% *}"
-    if [[ ! "$lines" =~ ^[0-9]+$ ]]; then
-        printf '20'
-        return
-    fi
-    height=$((lines - 9))
+    terminal_size="$(stty size 2>/dev/null)" || terminal_size="29 80"
+    read -r height columns <<< "$terminal_size"
+    height=$((height - 9))
     ((height < 5)) && height=5
-    printf '%s' "$height"
+    ((columns < 12)) && columns=80
+    ((width > columns - 8)) && width=$((columns - 8))
+    for i in "${!items[@]}"; do
+        if ((${#items[i]} > columns - 8)); then
+            items[i]="${items[i]:0:columns-9}…"
+        fi
+    done
+
+    if (($# > 250)); then
+        choose_backup_menu_item selected "${items[@]}" || return 1
+    else
+        if [[ "$position" == current_noclear ]]; then
+            items+=("${MSG[common.back]}")
+        else
+            items+=("${MSG[common.cancel]}")
+        fi
+        vertical_menu "$position" 2 "$height" "$width" "default=$initial" "${items[@]}"
+        selected=$?
+        ((selected < $#)) || return 1
+    fi
+    printf -v "$result_var" '%d' "$selected"
+}
+
+# printf измеряет ширину %s в байтах. Считаем отступы по числу символов.
+backup_crypto_row() {
+    local target="$2" target_width="$3" details="$4" details_width="$5" status="$6"
+    local columns="$7" available
+    # Не даём длинному имени скрыть владельца и состояние остальных объектов.
+    available=$((columns - 12 - ${#status}))
+    if ((target_width + details_width > available)); then
+        details_width=${#details}
+        target_width=$((available - details_width))
+        ((target_width < 8)) && target_width=8
+        if ((${#target} > target_width)); then
+            target="${target:0:target_width-1}…"
+        fi
+    fi
+    printf -v "$1" '%s%*s  %s%*s  %s' \
+        "$target" "$((target_width - ${#target}))" "" \
+        "$details" "$((details_width - ${#details}))" "" "$status"
 }
 
 backup_list_set_archive_policy() {
@@ -2656,7 +2692,7 @@ backup_list_apply_archive_policy_scope() {
 }
 
 backup_crypto_wait() {
-    vertical_menu "current" 2 0 5 "$@" "Нажмите Enter"
+    vertical_menu "current" 2 0 5 "$@" "${MSG[common.press_enter]}"
 }
 
 backup_crypto_apply_policy() {
@@ -2667,8 +2703,7 @@ backup_crypto_apply_policy() {
         return 0
     fi
     clear
-    echo -e "Не удалось ${LRED}обновить настройку шифрования${WHITE}."
-    echo -e "Проверьте файл ${YELLOW}${backupall2}${WHITE} и права на его каталог."
+    printf -- "${MSG[backup.crypto.save_failed]}\n" "$YELLOW$backupall2$WHITE"
     backup_crypto_wait
     return 1
 }
@@ -2677,7 +2712,7 @@ backup_crypto_apply_policy_scope() {
     local scope="$1"
     local user="$2"
     local new_policy="$3"
-    local change_report counts changed_count replaced_count title warning changed_object
+    local change_report counts changed_count replaced_count title warning changed_object type_label
     local -a change_lines=() changed_objects=()
 
     change_report="$(backup_list_describe_archive_policy_scope_changes "$scope" "$user" "$new_policy")" || change_report=""
@@ -2689,98 +2724,96 @@ backup_crypto_apply_policy_scope() {
     IFS=';' read -r changed_count replaced_count <<< "$counts"
     if [[ ! "$changed_count" =~ ^[0-9]+$ || ! "$replaced_count" =~ ^[0-9]+$ ]]; then
         clear
-        echo -e "Не удалось ${LRED}прочитать список объектов${WHITE}."
-        echo -e "Проверьте файл ${YELLOW}${backupall2}${WHITE}."
+        printf -- "${MSG[backup.list.invalid]}\n" "$YELLOW$backupall2$WHITE"
         backup_crypto_wait
         return 1
     fi
     if ((changed_count == 0)); then
         clear
-        echo "Все подходящие объекты уже используют эти публичные ключи."
-        echo "Строки с archive=no оставлены без изменений."
+        printf '%s\n' "${MSG[backup.crypto.already]}" "${MSG[backup.crypto.skip_disabled]}"
         backup_crypto_wait
         return 0
     fi
 
     if ((replaced_count > 0)); then
-        if [[ "$scope" == "user" ]]; then
-            title="Замена публичных ключей у объектов пользователя ${GREEN}${user}${WHITE}"
-            warning="Будут заменены существующие публичные ключи у объектов: ${YELLOW}${replaced_count}${WHITE}."
+        if [[ "$scope" == user ]]; then
+            printf -v title -- "${MSG[backup.crypto.replace_user]}" "$GREEN$user$WHITE"
         else
-            title="Замена публичных ключей у объектов ${GREEN}всего сервера${WHITE}"
-            warning="Будут заменены существующие публичные ключи у объектов: ${YELLOW}${replaced_count}${WHITE}.\nКомпрометация любого соответствующего ${YELLOW}приватного ключа${WHITE} откроет доступ к новым бэкапам всех изменённых объектов."
+            title="${MSG[backup.crypto.replace_server]}"
         fi
-        warning+="\nВсего будут изменены настройки объектов: ${YELLOW}${changed_count}${WHITE}."
-        warning+="\nСтроки с archive=no останутся без изменений."
-        warning+="\nСуществующие архивы не изменятся: для них могут потребоваться прежние приватные ключи."
-
-        if ! backup_crypto_confirm "$title" "$warning" "Заменить ключи"; then
+        printf -v warning -- "${MSG[backup.crypto.replaced]}\n${MSG[backup.crypto.total]}" \
+            "$YELLOW$replaced_count$WHITE" "$YELLOW$changed_count$WHITE"
+        if [[ "$scope" == server ]]; then
+            warning+=$'\n'"${MSG[backup.crypto.risk]}"
+        fi
+        warning+=$'\n'"${MSG[backup.crypto.skip_disabled]}"$'\n'"${MSG[backup.crypto.old_keys]}"
+        if ! backup_crypto_confirm "$title" "$warning" "${MSG[backup.crypto.replace]}"; then
             return 0
         fi
     fi
     if backup_list_apply_archive_policy_scope "$scope" "$user" "$new_policy"; then
         clear
-        echo "Публичные ключи назначены объектам:"
-        echo
+        printf '%s\n\n' "${MSG[backup.crypto.assigned]}"
         for changed_object in "${changed_objects[@]}"; do
-            printf '  %b%s%b\n' "$GREEN" "$changed_object" "$WHITE"
+            # В отчёте тип хранится кодом в конце строки «объект (пользователь, тип)».
+            type_label="${changed_object##*, }"
+            backup_object_type_label "${type_label%)}" type_label
+            printf '  %s%s, %s)%s\n' "$GREEN" "${changed_object%, *}" "$type_label" "$WHITE"
         done
-        echo
-        echo -e "Всего изменено: ${GREEN}${changed_count}${WHITE}."
+        printf -- "\n${MSG[backup.crypto.changed]}\n" "$GREEN$changed_count$WHITE"
         backup_crypto_wait nomouse
         return 0
     fi
 
     clear
-    echo -e "Не удалось ${LRED}обновить настройки шифрования${WHITE}."
-    echo -e "Проверьте файл ${YELLOW}${backupall2}${WHITE} и права на его каталог."
+    printf -- "${MSG[backup.crypto.save_failed]}\n" "$YELLOW$backupall2$WHITE"
     backup_crypto_wait
     return 1
 }
 
+backup_crypto_status() {
+    local mode="$1" key_type
+    shift
+    case "$mode" in
+        plain) printf '%s' "${MSG[backup.crypto.plain]}" ;;
+        disabled) printf '%s' "${MSG[backup.crypto.disabled]}" ;;
+        crypto)
+            if [[ "$1" == ssh-* ]]; then key_type=SSH; else key_type=age; fi
+            if (($# == 1)); then
+                printf -- "${MSG[backup.crypto.encrypted]}" "$key_type"
+            else
+                if [[ ( "$1" == ssh-* && "$2" != ssh-* ) || ( "$1" != ssh-* && "$2" == ssh-* ) ]]; then
+                    key_type="age + SSH"
+                fi
+                printf -- "${MSG[backup.crypto.encrypted_pair]}" "$key_type"
+            fi
+            ;;
+        *) printf '%s' "${MSG[backup.crypto.invalid]}" ;;
+    esac
+}
+
 backup_crypto_show_info() {
-    local user="$1"
-    local target="$2"
-    local type="$3"
-    local policy="$4"
-    local recipient
-    local index=0
+    local user="$1" target="$2" type="$3" mode="$4"
+    local recipient key_type status color="$GREEN" key_label="${MSG[backup.crypto.primary]}"
+    shift 4
+    status="$(backup_crypto_status "$mode" "$@")"
+    case "$mode" in
+        plain|disabled) color="$YELLOW" ;;
+        invalid) color="$LRED" ;;
+    esac
 
     clear
-    echo -e "Объект: ${GREEN}${target}${WHITE}"
-    echo -e "Пользователь: ${YELLOW}${user}${WHITE}"
-    echo -e "Тип: ${YELLOW}${type}${WHITE}"
-    echo
-
-    if ! backup_parse_archive_policy "$policy"; then
-        echo -e "Состояние: ${LRED}ошибка настройки${WHITE}"
+    printf '%s — %s\n' "${MSG[backup.table.object]}" "$GREEN$target$WHITE" \
+        "${MSG[common.user_label]}" "$YELLOW$user$WHITE" "${MSG[common.type]}" "$YELLOW$type$WHITE" \
+        "${MSG[common.status]}" "$color$status$WHITE"
+    if [[ "$mode" == invalid ]]; then
         printf -- "${MSG[common.reason]}\n" "$BACKUP_ARCHIVE_POLICY_ERROR"
-    elif [[ "$BACKUP_ARCHIVE_MODE" == "plain" ]]; then
-        echo -e "Состояние: резервные копии создаются ${YELLOW}без шифрования${WHITE}."
-    elif [[ "$BACKUP_ARCHIVE_MODE" == "disabled" ]]; then
-        echo -e "Состояние: резервное копирование ${YELLOW}отключено${WHITE}."
-    elif ! backup_validate_age_recipients; then
-        echo -e "Состояние: ${LRED}ошибка настройки${WHITE}"
-        printf -- "${MSG[common.reason]}\n" "$BACKUP_ARCHIVE_POLICY_ERROR"
-    else
-        echo -e "Состояние: шифрование ${GREEN}включено${WHITE}."
-        echo -e "Публичных ключей: ${YELLOW}${#BACKUP_AGE_RECIPIENTS[@]}${WHITE}"
+    elif [[ "$mode" == crypto ]]; then
         echo
-        for recipient in "${BACKUP_AGE_RECIPIENTS[@]}"; do
-            index=$((index + 1))
-            if ((index == 1)); then
-                if [[ "$recipient" == ssh-* ]]; then
-                    echo -e "Основной публичный SSH-ключ: ${GREEN}${recipient}${WHITE}"
-                else
-                    echo -e "Основной публичный ключ age: ${GREEN}${recipient}${WHITE}"
-                fi
-            else
-                if [[ "$recipient" == ssh-* ]]; then
-                    echo -e "Запасной публичный SSH-ключ: ${GREEN}${recipient}${WHITE}"
-                else
-                    echo -e "Запасной публичный ключ age: ${GREEN}${recipient}${WHITE}"
-                fi
-            fi
+        for recipient in "$@"; do
+            if [[ "$recipient" == ssh-* ]]; then key_type=SSH; else key_type=age; fi
+            printf -- "$key_label\n" "$key_type" "$GREEN$recipient$WHITE"
+            key_label="${MSG[backup.crypto.spare]}"
         done
     fi
     echo
@@ -2788,17 +2821,12 @@ backup_crypto_show_info() {
 }
 
 backup_crypto_confirm() {
-    local title="$1"
-    local warning="$2"
-    local confirm_label="$3"
+    local title="$1" warning="$2" confirm_label="$3"
     local choice
 
     clear
-    echo -e "$title"
-    echo
-    [[ -z "$warning" ]] || echo -e "$warning"
-    echo
-    vertical_menu "current" 2 0 48 "Отмена" "$confirm_label"
+    printf '%s\n\n%s\n\n' "$title" "$warning"
+    vertical_menu "current" 2 0 48 "${MSG[common.cancel]}" "$confirm_label"
     choice=$?
     [[ "$choice" -eq 1 ]]
 }
@@ -2811,22 +2839,23 @@ backup_crypto_generate_identity() {
     local temp_dir identity_file recipient_log recipient
     local challenge_file encrypted_challenge restored_challenge
     local verification_error verification_failure=""
-    local export_choice export_file export_name safe_user timestamp verification_identity
-    local line armor_complete=0 input_cancelled=0 typographic_dash=0
+    local export_choice export_file="" export_name safe_user timestamp verification_identity export_label
     local original_umask
 
     BACKUP_GENERATED_RECIPIENT=""
     if ! backup_crypto_available || ! backup_crypto_keygen_available; then
         clear
-        echo -e "Не найдены команды ${LRED}age${WHITE} и ${LRED}age-keygen${WHITE}."
+        backup_crypto_available || printf -- "${MSG[common.command_missing]}\n" age
+        backup_crypto_keygen_available || printf -- "${MSG[common.command_missing]}\n" age-keygen
         backup_crypto_wait
         return 1
     fi
 
     original_umask="$(umask)"
-    temp_dir="$(mktemp -d)" || return 1
-    if ! chmod 700 "$temp_dir"; then
-        rm -rf -- "$temp_dir"
+    if ! temp_dir="$(mktemp -d)" || ! chmod 700 "$temp_dir"; then
+        [[ -z "$temp_dir" ]] || rm -rf -- "$temp_dir"
+        printf '%s\n' "${MSG[common.temp_dir_failed]}"
+        backup_crypto_wait
         return 1
     fi
     backup_crypto_cleanup_identity_temp() {
@@ -2849,114 +2878,57 @@ backup_crypto_generate_identity() {
     verification_error="${temp_dir}/verification.error"
 
     clear
-    echo -e "Создание ключа шифрования для ${GREEN}${target}${WHITE}."
-    echo
-    echo "Сейчас age попросит пароль для защиты приватного ключа."
-    echo "Вводимый пароль не отображается на экране — это нормальное поведение age."
-    echo "Если оставить поле пустым и нажать Enter, age создаст пароль и покажет его один раз."
-    echo "Сохраните пароль отдельно от файла ключа."
-    echo
+    printf -- "${MSG[backup.crypto.generate]}\n\n" "$GREEN$target$WHITE"
+    printf '%s\n' "${MSG[backup.crypto.protect]}" "${MSG[common.passphrase_hidden]}"
+    printf -- "${MSG[backup.crypto.auto_password]}\n" Enter
+    printf '%s\n\n' "${MSG[backup.crypto.store_password]}"
 
     umask 077
     if ! (set -o pipefail; age-keygen 2> "$recipient_log" | age -p -a -o "$identity_file"); then
         backup_crypto_cleanup_identity_temp
-        echo -e "Не удалось ${LRED}создать защищённый ключ${WHITE}."
+        printf '%s\n' "${MSG[backup.crypto.generate_failed]}"
         backup_crypto_wait
         return 1
     fi
 
-    echo
-    echo "Если age создала пароль автоматически, скопируйте и сохраните его сейчас."
-    echo "Если вы ввели пароль самостоятельно, сохраните его в надёжном месте."
-    echo "RISH не хранит этот пароль и не сможет показать его повторно."
+    printf '\n%s\n' "${MSG[backup.crypto.save_password]}"
     backup_crypto_wait nomouse
 
     recipient="$(sed -n 's/^Public key: //p' "$recipient_log" | head -n 1)"
     if ! backup_parse_archive_policy "crypto:${recipient}" || ! backup_validate_age_recipients; then
         backup_crypto_cleanup_identity_temp
-        echo -e "Не удалось ${LRED}определить созданный публичный ключ${WHITE}."
+        printf '%s\n' "${MSG[backup.crypto.public_failed]}"
         backup_crypto_wait
         return 1
     fi
 
     clear
-    echo -e "Защищённый приватный ключ для ${GREEN}${target}${WHITE} создан."
-    echo -e "Публичный ключ шифрования: ${GREEN}${recipient}${WHITE}"
+    printf -- "${MSG[backup.crypto.created]}\n" "$GREEN$target$WHITE"
+    printf -- "${MSG[archive.public_key]}\n\n" "$GREEN$recipient$WHITE"
     safe_user="${user//[![:alnum:]._-]/_}"
     timestamp="$(date '+%Y%m%d-%H%M%S')"
     export_name="${safe_user}-age-identity-${timestamp}.age"
+    printf '%s\n' "${MSG[archive.key_required]}" "${MSG[backup.crypto.choose_export]}" "${MSG[backup.crypto.verify_before]}"
     echo
-    echo "Для восстановления зашифрованных бэкапов потребуется файл приватного ключа."
-    echo "Без этого файла и пароля к нему расшифровать архивы невозможно."
-    echo
-    echo "RISH не может сохранить файл прямо на вашем компьютере."
-    echo "Выберите, как получить защищённый паролем файл ключа."
-    echo "После сохранения ключ будет проверен, и только затем шифрование будет включено."
-    echo
-    vertical_menu "current" 2 0 50 \
-        "Сохранить на свой компьютер через буфер обмена" \
-        "Сохранить в /root для последующего скачивания" \
-        "Отмена — не включать шифрование"
+    printf -v export_label -- "${MSG[backup.crypto.on_server]}" /root
+    vertical_menu "current" 2 0 50 "${MSG[backup.crypto.clipboard]}" "$export_label" "${MSG[common.cancel]}"
     export_choice=$?
 
     case "$export_choice" in
         0)
             clear
-            echo -e "Защищённый ключ для ${GREEN}${target}${WHITE}:"
-            echo
+            printf -- "${MSG[backup.crypto.protected]}\n\n" "$GREEN$target$WHITE"
             cat "$identity_file"
-            echo
-            echo "Скопируйте защищённый ключ в буфер обмена и сохраните его"
-            echo -e "на своём компьютере в файл ${GREEN}${export_name}${WHITE}."
-            echo
-            echo "Скопируйте блок целиком, включая строки BEGIN и END."
-            echo "Последнюю строку END обязательно копируйте вместе с переводом строки!"
-            echo "После сохранения нажмите Enter — экран будет очищен."
+            printf -- "\n${MSG[backup.crypto.copy_block]}\n" "$GREEN$export_name$WHITE"
+            printf '%s\n' "${MSG[backup.crypto.copy_end]}"
+            printf -- "${MSG[backup.crypto.clear]}\n" Enter
             backup_crypto_wait nomouse
             clear
             verification_identity="${temp_dir}/copied-identity.age"
-            echo "Для проверки вставьте сохранённый защищённый блок обратно."
-            echo "Ввод завершится после строки END и перевода строки за ней."
-            echo "Для отмены нажмите Enter на пустой строке."
-            echo
-            : > "$verification_identity"
-            while IFS= read -r line; do
-                if [[ "$typographic_dash" -eq 1 ]]; then
-                    backup_crypto_line_is_key_end "$line" age && break
-                    [[ -z "$line" ]] && break
-                    continue
-                fi
-                if backup_crypto_has_typographic_dash "$line"; then
-                    typographic_dash=1
-                    backup_crypto_line_is_key_end "$line" age && break
-                    continue
-                fi
-                if [[ -z "$line" ]]; then
-                    input_cancelled=1
-                    break
-                fi
-                printf '%s\n' "$line" >> "$verification_identity"
-                if [[ "$line" == "-----END AGE ENCRYPTED FILE-----" ]]; then
-                    armor_complete=1
-                    break
-                fi
-            done
-            if [[ "$typographic_dash" -eq 1 ]]; then
+            printf '%s\n' "${MSG[backup.crypto.paste_back]}"
+            if ! backup_crypto_read_key age "$verification_identity"; then
                 backup_crypto_cleanup_identity_temp
-                backup_crypto_warn_typographic_dash
-                echo "Настройка не изменена."
-                backup_crypto_wait
-                return 1
-            fi
-            if [[ "$input_cancelled" -eq 1 ]]; then
-                backup_crypto_cleanup_identity_temp
-                echo -e "Проверка ключа ${YELLOW}отменена${WHITE}. Шифрование не включено."
-                backup_crypto_wait
-                return 1
-            fi
-            if [[ "$armor_complete" -ne 1 ]] || ! grep -Fqx -- "-----BEGIN AGE ENCRYPTED FILE-----" "$verification_identity"; then
-                backup_crypto_cleanup_identity_temp
-                echo -e "Защищённый ключ введён ${LRED}не полностью${WHITE}. Настройка не изменена."
+                printf '%s\n' "${MSG[backup.crypto.unchanged]}"
                 backup_crypto_wait
                 return 1
             fi
@@ -2965,13 +2937,12 @@ backup_crypto_generate_identity() {
             export_file="/root/${export_name}"
             if ! install -m 600 "$identity_file" "$export_file"; then
                 backup_crypto_cleanup_identity_temp
-                echo -e "Не удалось сохранить защищённый ключ в ${LRED}/root${WHITE}."
+                printf -- "${MSG[archive.key_save_failed]}\n" "$LRED/root$WHITE"
                 backup_crypto_wait
                 return 1
             fi
-            echo
-            echo -e "Ключ сохранён: ${GREEN}${export_file}${WHITE}"
-            echo "Скопируйте его с сервера и затем удалите серверную копию."
+            printf -- "\n${MSG[backup.crypto.saved]}\n" "$GREEN$export_file$WHITE"
+            printf '%s\n' "${MSG[backup.crypto.download]}"
             backup_crypto_wait
             verification_identity="$export_file"
             ;;
@@ -2981,44 +2952,43 @@ backup_crypto_generate_identity() {
             ;;
     esac
 
-    printf 'rish-age-key-check:%s:%s\n' "$target" "$RANDOM" > "$challenge_file"
-    if ! age -r "$recipient" -o "$encrypted_challenge" "$challenge_file"; then
+    if ! printf 'rish-age-key-check:%s:%s\n' "$target" "$RANDOM" > "$challenge_file" ||
+       ! age -r "$recipient" -o "$encrypted_challenge" "$challenge_file"; then
         backup_crypto_cleanup_identity_temp
-        echo -e "Не удалось выполнить ${LRED}проверочное шифрование${WHITE}."
+        printf '%s\n' "${MSG[backup.crypto.test_failed]}" "${MSG[backup.crypto.unchanged]}"
         backup_crypto_wait
         return 1
     fi
 
     clear
-    echo "Проверяем защищённый ключ."
-    echo "Повторно введите пароль, который указали при его создании."
-    echo "Вводимый пароль не отображается на экране."
+    printf '%s\n' "${MSG[archive.key_check]}" "${MSG[archive.password_prompt]}" "${MSG[common.passphrase_hidden]}"
     echo
-    verification_failure=""
     if ! age -d -i "$verification_identity" -o "$restored_challenge" "$encrypted_challenge" 2> "$verification_error"; then
         if grep -Fqi -- "incorrect passphrase" "$verification_error"; then
-            verification_failure="incorrect_passphrase"
+            verification_failure=incorrect_passphrase
         else
-            verification_failure="decrypt_failed"
+            verification_failure=decrypt_failed
         fi
     elif ! cmp -s "$challenge_file" "$restored_challenge"; then
-        verification_failure="mismatch"
+        verification_failure=mismatch
     fi
+    backup_crypto_cleanup_identity_temp
     if [[ -n "$verification_failure" ]]; then
-        backup_crypto_cleanup_identity_temp
-        if [[ "$verification_failure" == "incorrect_passphrase" ]]; then
-            echo -e "Введён ${LRED}неверный пароль${WHITE} приватного ключа. Настройка не изменена."
+        if [[ "$verification_failure" == incorrect_passphrase ]]; then
+            printf '%s\n' "${MSG[archive.bad_password]}"
         else
-            echo -e "Проверка ключа ${LRED}не пройдена${WHITE}. Настройка не изменена."
+            printf '%s\n' "${MSG[backup.crypto.verify_failed]}"
         fi
+        printf '%s\n' "${MSG[backup.crypto.unchanged]}"
         backup_crypto_wait
         return 1
     fi
-    rm -f -- "$verification_error"
 
-    backup_crypto_cleanup_identity_temp
     BACKUP_GENERATED_RECIPIENT="$recipient"
-    echo -e "Ключ для ${GREEN}${target}${WHITE} успешно проверен."
+    printf -- "${MSG[backup.crypto.verified]}\n" "$GREEN$target$WHITE"
+    if [[ -n "$export_file" ]]; then
+        printf '%s\n' "${MSG[backup.crypto.remove_copy]}"
+    fi
     return 0
 }
 
@@ -3027,10 +2997,11 @@ backup_crypto_read_recipient() {
     local recipient
 
     clear
-    echo "Введите существующий публичный ключ age (age1...):"
-    echo
-    read -r -e recipient
+    printf -- "${MSG[backup.crypto.enter_age]}\n" age1
+    printf -- "${MSG[common.blank_cancel]}\n\n" Enter
+    read -r -e recipient || return 1
     recipient="$(backup_crypto_trim "$recipient")"
+    [[ -n "$recipient" ]] || return 1
 
     if [[ ! "$recipient" =~ ^age1[023456789acdefghjklmnpqrstuvwxyz]+$ ]]; then
         echo
@@ -3051,17 +3022,15 @@ backup_crypto_read_recipient() {
 backup_crypto_choose_ssh_recipient() {
     local result_var="$1"
     local authorized_keys_file="/root/.ssh/authorized_keys"
-    local line key_type key_data comment recipient label choice menu_height
+    local line key_type key_data comment recipient label choice
     local -a recipients=() labels=()
     local -A seen=()
 
     clear
-    echo "Публичный SSH-ключ для шифрования бэкапов"
-    echo -e "Источник: ${GREEN}${authorized_keys_file}${WHITE}"
-    echo
+    printf '%s\n%s — %s\n\n' "${MSG[backup.crypto.ssh_title]}" "${MSG[common.source]}" "$GREEN$authorized_keys_file$WHITE"
 
     if [[ ! -f "$authorized_keys_file" ]]; then
-        echo -e "Файл ${YELLOW}${authorized_keys_file}${WHITE} не найден."
+        printf -- "${MSG[common.file_missing]}\n" "$YELLOW$authorized_keys_file$WHITE"
         backup_crypto_wait
         return 1
     fi
@@ -3089,176 +3058,83 @@ backup_crypto_choose_ssh_recipient() {
     done < "$authorized_keys_file"
 
     if ((${#recipients[@]} == 0)); then
-        echo "Поддерживаемые ключи ssh-ed25519 и ssh-rsa не найдены."
-        echo "Строки с параметрами перед ключом в этом меню не используются."
+        printf '%s\n' "${MSG[backup.crypto.no_ssh]}" "${MSG[backup.crypto.ssh_options]}"
         backup_crypto_wait
         return 1
     fi
 
-    echo "Выберите ключ. Приватная часть должна быть сохранена на вашем компьютере."
-    labels+=("Отмена")
-    menu_height="$(backup_crypto_menu_height)"
-    vertical_menu "current" 2 "$menu_height" 62 "${labels[@]}"
-    choice=$?
-    if ((choice == 255 || choice >= ${#recipients[@]})); then
-        return 1
-    fi
+    printf '%s\n' "${MSG[backup.crypto.choose_ssh]}"
+    backup_crypto_select choice 0 current 62 "${labels[@]}" || return 1
     printf -v "$result_var" '%s' "${recipients[$choice]}"
 }
 
 backup_crypto_verify_ssh_recipient_ownership() (
     local recipient="$1"
-    local temp_dir private_key_file line expected_end="" derived_public_key
-    local derived_type derived_data
-    local input_started=0 input_cancelled=0 invalid_format=0 key_complete=0 typographic_dash=0
+    local temp_dir private_key_file derived_public_key derived_type derived_data
 
     if ! command -v ssh-keygen >/dev/null 2>&1; then
         clear
-        echo -e "Не найдена команда ${LRED}ssh-keygen${WHITE}. Проверить SSH-ключ невозможно."
+        printf -- "${MSG[common.command_missing]}\n" ssh-keygen
         backup_crypto_wait
         return 1
     fi
 
-    temp_dir="$(mktemp -d /run/rish-ssh-key-check.XXXXXX)" || {
+    if ! temp_dir="$(mktemp -d /run/rish-ssh-key-check.XXXXXX)" || ! chmod 700 "$temp_dir"; then
+        [[ -z "$temp_dir" ]] || rm -rf -- "$temp_dir"
         clear
-        echo -e "Не удалось ${LRED}подготовить временный файл${WHITE} для проверки SSH-ключа."
-        backup_crypto_wait
-        return 1
-    }
-    if ! chmod 700 "$temp_dir"; then
-        rm -rf -- "$temp_dir"
-        clear
-        echo -e "Не удалось ${LRED}защитить временный файл${WHITE} для проверки SSH-ключа."
+        printf -- "${MSG[archive.key_dir_failed]}\n" /run
         backup_crypto_wait
         return 1
     fi
     trap 'rm -rf -- "$temp_dir"' EXIT
     umask 077
     private_key_file="${temp_dir}/private-ssh-key"
-    : > "$private_key_file"
 
     clear
-    echo "Подтверждение владения SSH-ключом"
-    echo -e "Выбранный публичный ключ: ${GREEN}$(backup_crypto_short_recipient "$recipient")${WHITE}"
-    echo
-    echo "Вставьте соответствующий приватный SSH-ключ целиком, начиная со строки BEGIN."
-    echo "Вставляемый блок не скрывается и будет виден на экране."
-    echo "Ввод завершится после строки END и перевода строки за ней."
-    echo "Если ключ защищён паролем, ssh-keygen попросит его после вставки."
-    echo "Для отмены нажмите Enter на пустой строке."
-    echo
-
-    while IFS= read -r line; do
-        if [[ "$typographic_dash" -eq 1 ]]; then
-            backup_crypto_line_is_key_end "$line" ssh && break
-            [[ -z "$line" ]] && break
-            continue
-        fi
-        if backup_crypto_has_typographic_dash "$line"; then
-            typographic_dash=1
-            backup_crypto_line_is_key_end "$line" ssh && break
-            continue
-        fi
-        if [[ -z "$line" ]]; then
-            if [[ "$input_started" -eq 0 ]]; then
-                input_cancelled=1
-            fi
-            break
-        fi
-        if [[ "$input_started" -eq 0 ]]; then
-            case "$line" in
-                "-----BEGIN OPENSSH PRIVATE KEY-----") expected_end="-----END OPENSSH PRIVATE KEY-----" ;;
-                "-----BEGIN RSA PRIVATE KEY-----") expected_end="-----END RSA PRIVATE KEY-----" ;;
-                "-----BEGIN PRIVATE KEY-----") expected_end="-----END PRIVATE KEY-----" ;;
-                "-----BEGIN ENCRYPTED PRIVATE KEY-----") expected_end="-----END ENCRYPTED PRIVATE KEY-----" ;;
-                *) invalid_format=1; break ;;
-            esac
-            input_started=1
-        fi
-        printf '%s\n' "$line" >> "$private_key_file"
-        if [[ "$line" == "$expected_end" ]]; then
-            key_complete=1
-            break
-        fi
-    done
-
-    if [[ "$typographic_dash" -eq 1 ]]; then
-        backup_crypto_warn_typographic_dash
-        echo "Настройка не изменена."
-        backup_crypto_wait
-        return 1
-    fi
-    if [[ "$input_cancelled" -eq 1 ]]; then
-        clear
-        echo -e "Проверка SSH-ключа ${YELLOW}отменена${WHITE}. Настройка не изменена."
-        backup_crypto_wait
-        return 1
-    fi
-    if [[ "$invalid_format" -eq 1 ]]; then
-        clear
-        echo -e "Вставленный текст ${LRED}не является${WHITE} приватным SSH-ключом."
-        echo "Настройка не изменена."
-        backup_crypto_wait
-        return 1
-    fi
-    if [[ "$key_complete" -ne 1 ]]; then
-        clear
-        echo -e "Приватный SSH-ключ вставлен ${LRED}не полностью${WHITE}."
-        echo "Настройка не изменена."
+    printf '%s\n' "${MSG[backup.crypto.ssh_verify]}"
+    printf -- "${MSG[archive.public_key]}\n\n" "$GREEN$(backup_crypto_short_recipient "$recipient")$WHITE"
+    printf -- "${MSG[archive.ssh_passphrase]}\n" ssh-keygen
+    if ! backup_crypto_read_key ssh "$private_key_file"; then
+        printf '%s\n' "${MSG[backup.crypto.unchanged]}"
         backup_crypto_wait
         return 1
     fi
 
-    echo
-    echo "Проверяем соответствие приватного и публичного SSH-ключей."
+    printf '\n%s\n' "${MSG[backup.crypto.ssh_check]}"
     if ! derived_public_key="$(LC_ALL=C ssh-keygen -y -f "$private_key_file")"; then
         clear
-        echo -e "Не удалось ${LRED}прочитать приватный SSH-ключ${WHITE}."
-        echo "Проверьте формат ключа и пароль. Настройка не изменена."
+        printf '%s\n' "${MSG[archive.ssh_prepare_failed]}" "${MSG[backup.crypto.unchanged]}"
         backup_crypto_wait
         return 1
     fi
     read -r derived_type derived_data _ <<< "$derived_public_key"
     if [[ "${derived_type} ${derived_data}" != "$recipient" ]]; then
         clear
-        echo -e "Приватный SSH-ключ ${LRED}не соответствует${WHITE} выбранному публичному ключу."
-        echo "Настройка не изменена."
+        printf '%s\n' "${MSG[backup.crypto.ssh_mismatch]}" "${MSG[backup.crypto.unchanged]}"
         backup_crypto_wait
         return 1
     fi
 
     clear
-    echo -e "Владение SSH-ключом ${GREEN}подтверждено${WHITE}."
+    printf '%s\n' "${MSG[backup.crypto.ssh_verified]}"
     return 0
 )
 
 backup_crypto_choose_recipient_index() {
-    local result_var="$1"
+    local result_var="$1" primary spare choice
     shift
-    local -a recipients=("$@") labels=()
-    local recipient choice index=0
 
-    if ((${#recipients[@]} == 1)); then
+    if (($# == 1)); then
         printf -v "$result_var" '0'
         return 0
     fi
     clear
-    echo "Выберите ключ:"
-    echo
-    for recipient in "${recipients[@]}"; do
-        if ((index == 0)); then
-            labels+=("Основной: $(backup_crypto_short_recipient "$recipient")")
-        else
-            labels+=("Запасной: $(backup_crypto_short_recipient "$recipient")")
-        fi
-        index=$((index + 1))
-    done
-    labels+=("Отмена")
-    vertical_menu "current" 2 0 42 "${labels[@]}"
+    printf '%s\n\n' "${MSG[backup.crypto.choose_key]}"
+    printf -v primary -- "${MSG[backup.crypto.choose_primary]}" "$(backup_crypto_short_recipient "$1")"
+    printf -v spare -- "${MSG[backup.crypto.choose_spare]}" "$(backup_crypto_short_recipient "$2")"
+    vertical_menu "current" 2 0 42 "$primary" "$spare" "${MSG[common.cancel]}"
     choice=$?
-    if ((choice == 255 || choice >= ${#recipients[@]})); then
-        return 1
-    fi
+    ((choice < $#)) || return 1
     printf -v "$result_var" '%s' "$choice"
 }
 
@@ -3282,11 +3158,11 @@ backup_crypto_choose_policy_from_site() {
     local current_user="$1"
     local current_target="$2"
     local user target type db _remote policy _exclude normalized_policy details key_label label
-    local choice index key_count set_number next_set_number=1 menu_height
-    local target_width=0 details_width=0
-    local -a labels=() source_users=() source_targets=() source_types=()
-    local -a source_policies=() source_key_labels=() source_set_numbers=()
-    local -A set_number_by_policy=() valid_policy_by_value=()
+    local choice index set_number next_set_number=1
+    local target_width=0 details_width=0 terminal_columns
+    local -a labels=() source_users=() source_targets=() source_details=()
+    local -a source_policies=() source_key_labels=()
+    local -A set_number_by_policy=()
 
     BACKUP_COPIED_POLICY=""
     BACKUP_COPIED_SOURCE=""
@@ -3294,73 +3170,54 @@ backup_crypto_choose_policy_from_site() {
     while IFS=';' read -r user target type db _remote policy _exclude || [[ -n "$user" ]]; do
         [[ -n "$user" && -n "$target" && "$user" != \#* ]] || continue
         type="$(backup_crypto_trim "$type")"
-        [[ "${type,,}" == "site" ]] || continue
+        [[ "${type,,}" == site ]] || continue
         [[ "$user" == "$current_user" && "$target" == "$current_target" ]] && continue
         backup_parse_archive_policy "$policy" || continue
-        [[ "$BACKUP_ARCHIVE_MODE" == "crypto" ]] || continue
+        [[ "$BACKUP_ARCHIVE_MODE" == crypto ]] || continue
 
         normalized_policy="$(backup_crypto_policy_value "${BACKUP_AGE_RECIPIENTS[@]}")"
-        if [[ -z "${valid_policy_by_value[$normalized_policy]+x}" ]]; then
+        if [[ -z "${set_number_by_policy[$normalized_policy]+x}" ]]; then
             if backup_validate_age_recipients; then
-                valid_policy_by_value["$normalized_policy"]=1
+                set_number_by_policy["$normalized_policy"]="$next_set_number"
+                next_set_number=$((next_set_number + 1))
             else
-                valid_policy_by_value["$normalized_policy"]=0
+                set_number_by_policy["$normalized_policy"]=0
             fi
         fi
-        [[ "${valid_policy_by_value[$normalized_policy]}" -eq 1 ]] || continue
-        if [[ -z "${set_number_by_policy[$normalized_policy]+x}" ]]; then
-            set_number_by_policy["$normalized_policy"]="$next_set_number"
-            next_set_number=$((next_set_number + 1))
-        fi
         set_number="${set_number_by_policy[$normalized_policy]}"
-        key_count="${#BACKUP_AGE_RECIPIENTS[@]}"
-        if ((key_count == 1)); then
-            key_label="1 ключ "
+        ((set_number > 0)) || continue
+        if ((${#BACKUP_AGE_RECIPIENTS[@]} == 1)); then
+            printf -v key_label -- "${MSG[backup.crypto.one_set]}" "$set_number"
         else
-            key_label="${key_count} ключа"
+            printf -v key_label -- "${MSG[backup.crypto.two_set]}" "$set_number"
         fi
-        details="(${user}, ${type})"
-
+        details="($user, ${MSG[common.site_label]})"
         source_users+=("$user")
         source_targets+=("$target")
-        source_types+=("$type")
+        source_details+=("$details")
         source_policies+=("$normalized_policy")
         source_key_labels+=("$key_label")
-        source_set_numbers+=("$set_number")
         ((${#target} > target_width)) && target_width=${#target}
         ((${#details} > details_width)) && details_width=${#details}
-        if ((${#source_targets[@]} >= 247)); then
-            break
-        fi
     done < "$backupall2"
 
     clear
-    echo "Скопировать публичные ключи с другого сайта"
-    echo
+    printf '%s\n\n' "${MSG[backup.crypto.copy]}"
     if ((${#source_targets[@]} == 0)); then
-        echo -e "В списке ${YELLOW}нет других сайтов${WHITE} с настроенным шифрованием."
+        printf '%s\n' "${MSG[backup.crypto.no_sites]}"
         backup_crypto_wait
         return 1
     fi
 
+    terminal_columns="$(tput cols 2>/dev/null)" || terminal_columns=80
     for index in "${!source_targets[@]}"; do
-        details="(${source_users[$index]}, ${source_types[$index]})"
-        printf -v label '%-*s  %-*s  %s · набор #%s' \
-            "$target_width" "${source_targets[$index]}" \
-            "$details_width" "$details" \
-            "${source_key_labels[$index]}" "${source_set_numbers[$index]}"
+        backup_crypto_row label "${source_targets[index]}" "$target_width" \
+            "${source_details[index]}" "$details_width" "${source_key_labels[index]}" "$terminal_columns"
         labels+=("$label")
     done
-    labels+=("Отмена")
 
-    echo "Выберите сайт-источник:"
-    menu_height="$(backup_crypto_menu_height)"
-    vertical_menu "current" 2 "$menu_height" 54 "${labels[@]}"
-    choice=$?
-    if ((choice == 255 || choice >= ${#source_targets[@]})); then
-        return 1
-    fi
-
+    printf '%s\n' "${MSG[backup.crypto.choose_site]}"
+    backup_crypto_select choice 0 current 54 "${labels[@]}" || return 1
     BACKUP_COPIED_POLICY="${source_policies[$choice]}"
     BACKUP_COPIED_SOURCE="${source_targets[$choice]} (${source_users[$choice]})"
     return 0
@@ -3376,62 +3233,74 @@ backup_crypto_object_actions() {
     local menu_right_x="$7"
     local action_x="$8"
     local mode choice action new_recipient selected_index other_index new_policy current_policy
+    local label title warning key_type terminal_columns action_width=30
     local -a recipients=() labels=() actions=()
 
     if backup_parse_archive_policy "$policy"; then
         mode="$BACKUP_ARCHIVE_MODE"
-        if [[ "$mode" == "crypto" ]] && ! backup_validate_age_recipients; then
-            mode="invalid"
+        if [[ "$mode" == crypto ]] && ! backup_validate_age_recipients; then
+            mode=invalid
         else
             recipients=("${BACKUP_AGE_RECIPIENTS[@]}")
         fi
     else
-        mode="invalid"
+        mode=invalid
     fi
 
-    labels+=("Инфо")
-    actions+=("info")
+    labels=("${MSG[common.info]}")
+    actions=(info)
     case "$mode" in
         plain)
-            labels+=("Создать ключ age и включить шифрование" "Добавить существующий публичный ключ age" "Включить шифрование с публичным SSH-ключом" "Скопировать публичные ключи с другого сайта")
-            actions+=("create" "add" "add_ssh" "copy_from_site")
+            labels+=("${MSG[backup.crypto.create]}" "${MSG[backup.crypto.add]}" \
+                "${MSG[backup.crypto.add_ssh]}" "${MSG[backup.crypto.copy]}")
+            actions+=(create add add_ssh copy_from_site)
             ;;
         disabled)
-            labels+=("Создать ключ age и включить шифрование" "Включить с существующим публичным ключом age" "Включить с публичным SSH-ключом" "Скопировать публичные ключи с другого сайта")
-            actions+=("create" "add" "add_ssh" "copy_from_site")
+            labels+=("${MSG[backup.crypto.create]}" "${MSG[backup.crypto.enable_age]}" \
+                "${MSG[backup.crypto.enable_ssh]}" "${MSG[backup.crypto.copy]}")
+            actions+=(create add add_ssh copy_from_site)
             ;;
         crypto)
             if ((${#recipients[@]} < 2)); then
-                labels+=("Создать запасной ключ age" "Добавить запасной публичный ключ age" "Добавить запасной публичный SSH-ключ")
-                actions+=("create_spare" "add_spare" "add_spare_ssh")
+                labels+=("${MSG[backup.crypto.create_spare]}" "${MSG[backup.crypto.add_spare]}" \
+                    "${MSG[backup.crypto.add_spare_ssh]}")
+                actions+=(create_spare add_spare add_spare_ssh)
             fi
-            labels+=("Заменить один публичный ключ")
-            actions+=("reissue")
-            labels+=("Скопировать публичные ключи с другого сайта")
-            actions+=("copy_from_site")
-            labels+=("Назначить эти ключи всем объектам пользователя ${user}")
-            actions+=("apply_user")
-            labels+=("Назначить эти ключи всем объектам сервера")
-            actions+=("apply_server")
+            printf -v label -- "${MSG[backup.crypto.apply_user]}" "$user"
+            labels+=("${MSG[backup.crypto.reissue]}" "${MSG[backup.crypto.copy]}" \
+                "$label" "${MSG[backup.crypto.apply_server]}")
+            actions+=(reissue copy_from_site apply_user apply_server)
             if ((${#recipients[@]} > 1)); then
-                labels+=("Удалить один публичный ключ")
-                actions+=("remove_one")
+                labels+=("${MSG[backup.crypto.remove_one]}")
+                actions+=(remove_one)
             fi
-            labels+=("Удалить ключи и отключить шифрование")
-            actions+=("disable_crypto")
+            labels+=("${MSG[backup.crypto.disable]}")
+            actions+=(disable_crypto)
             ;;
         *)
-            labels+=("Создать ключ age и исправить настройку" "Исправить существующим публичным ключом age" "Исправить публичным SSH-ключом" "Скопировать публичные ключи с другого сайта")
-            actions+=("create" "add" "add_ssh" "copy_from_site")
+            labels+=("${MSG[backup.crypto.repair_create]}" "${MSG[backup.crypto.repair_age]}" \
+                "${MSG[backup.crypto.repair_ssh]}" "${MSG[backup.crypto.copy]}")
+            actions+=(create add add_ssh copy_from_site)
             ;;
     esac
-    labels+=("Назад")
-    actions+=("back")
+    labels+=("${MSG[common.back]}")
+    actions+=(back)
 
-    selected_row=$((selected_row - 1))
-    ((selected_row < 1)) && selected_row=1
-    draw_backup_action_connector "$menu_right_x" "$action_x" "$((selected_row + 1))"
-    vertical_menu "$selected_row" "$action_x" 0 30 "${labels[@]}"
+    terminal_columns="$(tput cols 2>/dev/null)" || terminal_columns=80
+    for label in "${labels[@]}"; do
+        ((${#label} > action_width)) && action_width=${#label}
+    done
+    # В узком окне для двух меню рядом не хватает места.
+    if ((action_x > 0 && action_x + action_width + 6 <= terminal_columns)); then
+        selected_row=$((selected_row - 1))
+        ((selected_row < 1)) && selected_row=1
+        draw_backup_action_connector "$menu_right_x" "$action_x" "$((selected_row + 1))"
+        vertical_menu "$selected_row" "$action_x" 0 30 "${labels[@]}"
+    else
+        clear
+        printf '%s — %s (%s)\n' "${MSG[backup.table.object]}" "$GREEN$target$WHITE" "$user"
+        vertical_menu current 2 0 30 "${labels[@]}"
+    fi
     choice=$?
     if ((choice == 255 || choice >= ${#actions[@]})); then
         return 0
@@ -3440,224 +3309,121 @@ backup_crypto_object_actions() {
 
     case "$action" in
         info)
-            backup_crypto_show_info "$user" "$target" "$type" "$policy"
+            backup_crypto_show_info "$user" "$target" "$type" "$mode" "${recipients[@]}"
             ;;
-        create)
-            if [[ "$mode" == "disabled" ]] && ! backup_crypto_confirm \
-                "Включение зашифрованных бэкапов для ${GREEN}${target}${WHITE}" \
-                "Одновременно будут включены резервное копирование и шифрование." \
-                "Продолжить"; then
-                return 0
+        create|add|add_ssh|create_spare|add_spare|add_spare_ssh)
+            if [[ "$mode" == disabled ]]; then
+                printf -v title -- "${MSG[backup.crypto.enable_title]}" "$GREEN$target$WHITE"
+                backup_crypto_confirm "$title" "${MSG[backup.crypto.enable_both]}" "${MSG[common.continue]}" || return 0
             fi
-            if backup_crypto_generate_identity "$user" "$target"; then
-                new_policy="$(backup_crypto_policy_value "$BACKUP_GENERATED_RECIPIENT")"
-                if backup_crypto_apply_policy "$line_no" "$new_policy"; then
-                    echo -e "Шифрование для ${GREEN}${target}${WHITE} включено."
-                    backup_crypto_wait
-                fi
+            case "$action" in
+                create|create_spare)
+                    backup_crypto_generate_identity "$user" "$target" || return 0
+                    new_recipient="$BACKUP_GENERATED_RECIPIENT"
+                    ;;
+                add|add_spare)
+                    backup_crypto_read_recipient new_recipient || return 0
+                    ;;
+                add_ssh|add_spare_ssh)
+                    backup_crypto_choose_ssh_recipient new_recipient || return 0
+                    ;;
+            esac
+            if [[ "$new_recipient" == "${recipients[0]:-}" ]]; then
+                printf '%s\n' "${MSG[backup.crypto.duplicate]}"
+                backup_crypto_wait
+                return 1
             fi
-            ;;
-        add)
-            if [[ "$mode" == "disabled" ]] && ! backup_crypto_confirm \
-                "Включение зашифрованных бэкапов для ${GREEN}${target}${WHITE}" \
-                "Одновременно будут включены резервное копирование и шифрование." \
-                "Продолжить"; then
-                return 0
+            if [[ "$action" == *_ssh ]]; then
+                backup_crypto_verify_ssh_recipient_ownership "$new_recipient" || return 0
             fi
-            if backup_crypto_read_recipient new_recipient; then
-                new_policy="$(backup_crypto_policy_value "$new_recipient")"
-                if backup_crypto_apply_policy "$line_no" "$new_policy"; then
-                    echo -e "Шифрование для ${GREEN}${target}${WHITE} включено."
-                    backup_crypto_wait
-                fi
-            fi
-            ;;
-        add_ssh)
-            if [[ "$mode" == "disabled" ]] && ! backup_crypto_confirm \
-                "Включение зашифрованных бэкапов для ${GREEN}${target}${WHITE}" \
-                "Одновременно будут включены резервное копирование и шифрование." \
-                "Продолжить"; then
-                return 0
-            fi
-            if backup_crypto_choose_ssh_recipient new_recipient &&
-                backup_crypto_verify_ssh_recipient_ownership "$new_recipient"; then
-                new_policy="$(backup_crypto_policy_value "$new_recipient")"
-                if backup_crypto_apply_policy "$line_no" "$new_policy"; then
-                    echo -e "Шифрование для ${GREEN}${target}${WHITE} включено с публичным SSH-ключом."
-                    backup_crypto_wait
-                fi
-            fi
-            ;;
-        copy_from_site)
-            if ! backup_crypto_choose_policy_from_site "$user" "$target"; then
-                return 0
-            fi
-            new_policy="$BACKUP_COPIED_POLICY"
-            if [[ "$mode" == "crypto" ]]; then
-                current_policy="$(backup_crypto_policy_value "${recipients[@]}")"
-                if [[ "$new_policy" == "$current_policy" ]]; then
-                    clear
-                    echo -e "Для ${GREEN}${target}${WHITE} уже назначен тот же набор публичных ключей."
-                    backup_crypto_wait
-                    return 0
-                fi
-                if ! backup_crypto_confirm \
-                    "Замена публичных ключей для ${GREEN}${target}${WHITE}" \
-                    "Будут назначены публичные ключи сайта ${GREEN}${BACKUP_COPIED_SOURCE}${WHITE}.\n${YELLOW}Прежние приватные ключи${WHITE} потребуются для ранее созданных архивов." \
-                    "Заменить ключи"; then
-                    return 0
-                fi
-            elif [[ "$mode" == "disabled" ]] && ! backup_crypto_confirm \
-                "Включение зашифрованных бэкапов для ${GREEN}${target}${WHITE}" \
-                "Будут назначены публичные ключи сайта ${GREEN}${BACKUP_COPIED_SOURCE}${WHITE}.\nОдновременно будут включены резервное копирование и шифрование." \
-                "Продолжить"; then
-                return 0
-            fi
+            new_policy="$(backup_crypto_policy_value "${recipients[@]}" "$new_recipient")"
             if backup_crypto_apply_policy "$line_no" "$new_policy"; then
-                clear
-                echo "Публичные ключи скопированы:"
-                echo
-                echo -e "${GREEN}${BACKUP_COPIED_SOURCE}${WHITE}  →  ${GREEN}${target}${WHITE}"
+                case "$action" in
+                    add_ssh) printf -- "${MSG[backup.crypto.ssh_enabled]}\n" "$GREEN$target$WHITE" ;;
+                    add_spare_ssh) printf -- "${MSG[backup.crypto.spare_ssh_added]}\n" "$GREEN$target$WHITE" ;;
+                    create_spare|add_spare) printf -- "${MSG[backup.crypto.spare_added]}\n" "$GREEN$target$WHITE" ;;
+                    *) printf -- "${MSG[backup.crypto.enabled]}\n" "$GREEN$target$WHITE" ;;
+                esac
                 backup_crypto_wait
             fi
             ;;
-        create_spare)
-            if backup_crypto_generate_identity "$user" "$target"; then
-                if [[ "$BACKUP_GENERATED_RECIPIENT" == "${recipients[0]}" ]]; then
-                    echo -e "Созданный публичный ключ ${LRED}совпадает с основным${WHITE}."
+        copy_from_site)
+            backup_crypto_choose_policy_from_site "$user" "$target" || return 0
+            new_policy="$BACKUP_COPIED_POLICY"
+            printf -v warning -- "${MSG[backup.crypto.copy_from]}" "$GREEN$BACKUP_COPIED_SOURCE$WHITE"
+            if [[ "$mode" == crypto ]]; then
+                current_policy="$(backup_crypto_policy_value "${recipients[@]}")"
+                if [[ "$new_policy" == "$current_policy" ]]; then
+                    clear
+                    printf -- "${MSG[backup.crypto.same_set]}\n" "$GREEN$target$WHITE"
                     backup_crypto_wait
-                    return 1
-                fi
-                new_policy="$(backup_crypto_policy_value "${recipients[0]}" "$BACKUP_GENERATED_RECIPIENT")"
-                if backup_crypto_apply_policy "$line_no" "$new_policy"; then
-                    echo -e "Запасной ключ age для ${GREEN}${target}${WHITE} добавлен."
-                    backup_crypto_wait
-                fi
-            fi
-            ;;
-        add_spare)
-            if backup_crypto_read_recipient new_recipient; then
-                if [[ "$new_recipient" == "${recipients[0]}" ]]; then
-                    echo -e "Этот публичный ключ уже указан как ${LRED}основной${WHITE}."
-                    backup_crypto_wait
-                    return 1
-                fi
-                new_policy="$(backup_crypto_policy_value "${recipients[0]}" "$new_recipient")"
-                if backup_crypto_apply_policy "$line_no" "$new_policy"; then
-                    echo -e "Запасной публичный ключ для ${GREEN}${target}${WHITE} добавлен."
-                    backup_crypto_wait
-                fi
-            fi
-            ;;
-        add_spare_ssh)
-            if backup_crypto_choose_ssh_recipient new_recipient; then
-                if [[ "$new_recipient" == "${recipients[0]}" ]]; then
-                    echo -e "Этот публичный SSH-ключ уже указан как ${LRED}основной${WHITE}."
-                    backup_crypto_wait
-                    return 1
-                fi
-                if ! backup_crypto_verify_ssh_recipient_ownership "$new_recipient"; then
                     return 0
                 fi
-                new_policy="$(backup_crypto_policy_value "${recipients[0]}" "$new_recipient")"
-                if backup_crypto_apply_policy "$line_no" "$new_policy"; then
-                    echo -e "Запасной публичный SSH-ключ для ${GREEN}${target}${WHITE} добавлен."
-                    backup_crypto_wait
-                fi
+                printf -v title -- "${MSG[backup.crypto.copy_title]}" "$GREEN$target$WHITE"
+                warning+=$'\n'"${MSG[backup.crypto.old_keys]}"
+                backup_crypto_confirm "$title" "$warning" "${MSG[backup.crypto.replace]}" || return 0
+            elif [[ "$mode" == disabled ]]; then
+                printf -v title -- "${MSG[backup.crypto.enable_title]}" "$GREEN$target$WHITE"
+                warning+=$'\n'"${MSG[backup.crypto.enable_both]}"
+                backup_crypto_confirm "$title" "$warning" "${MSG[common.continue]}" || return 0
+            fi
+            if backup_crypto_apply_policy "$line_no" "$new_policy"; then
+                clear
+                printf '%s\n\n%s  →  %s\n' "${MSG[backup.crypto.copied]}" "$GREEN$BACKUP_COPIED_SOURCE$WHITE" "$GREEN$target$WHITE"
+                backup_crypto_wait
             fi
             ;;
         reissue)
-            if ! backup_crypto_choose_recipient_index selected_index "${recipients[@]}"; then
-                return 0
-            fi
-            if [[ "${recipients[$selected_index]}" == ssh-* ]]; then
-                if ! backup_crypto_choose_ssh_recipient new_recipient; then
-                    return 0
-                fi
-                if [[ "$new_recipient" == "${recipients[$selected_index]}" ]]; then
+            backup_crypto_choose_recipient_index selected_index "${recipients[@]}" || return 0
+            if [[ "${recipients[selected_index]}" == ssh-* ]]; then
+                key_type=SSH
+                backup_crypto_choose_ssh_recipient new_recipient || return 0
+                if [[ "$new_recipient" == "${recipients[0]}" || "$new_recipient" == "${recipients[1]:-}" ]]; then
                     clear
-                    echo -e "Для ${GREEN}${target}${WHITE} уже назначен этот публичный SSH-ключ."
+                    printf -- "${MSG[backup.crypto.ssh_assigned]}\n" "$GREEN$target$WHITE"
                     backup_crypto_wait
                     return 0
                 fi
-                if ((${#recipients[@]} > 1)); then
-                    other_index=$((1 - selected_index))
-                    if [[ "$new_recipient" == "${recipients[$other_index]}" ]]; then
-                        clear
-                        echo -e "Этот публичный SSH-ключ уже назначен объекту ${GREEN}${target}${WHITE}."
-                        backup_crypto_wait
-                        return 0
-                    fi
-                fi
-                if ! backup_crypto_confirm \
-                    "Замена публичного SSH-ключа для ${GREEN}${target}${WHITE}" \
-                    "Будет назначен другой готовый SSH-ключ из ${GREEN}/root/.ssh/authorized_keys${WHITE}.\n${YELLOW}Прежний приватный ключ${WHITE} потребуется для ранее созданных архивов." \
-                    "Заменить SSH-ключ"; then
-                    return 0
-                fi
-                if ! backup_crypto_verify_ssh_recipient_ownership "$new_recipient"; then
-                    return 0
-                fi
-                recipients[selected_index]="$new_recipient"
-                new_policy="$(backup_crypto_policy_value "${recipients[@]}")"
-                if backup_crypto_apply_policy "$line_no" "$new_policy"; then
-                    echo -e "Публичный SSH-ключ для ${GREEN}${target}${WHITE} заменён для будущих бэкапов."
-                    backup_crypto_wait
-                fi
-                return 0
+                printf -v title -- "${MSG[backup.crypto.replace_title]}" "$key_type" "$GREEN$target$WHITE"
+                printf -v warning -- "${MSG[backup.crypto.replace_source]}" "$GREEN/root/.ssh/authorized_keys$WHITE"
+                warning+=$'\n'"${MSG[backup.crypto.old_keys]}"
+                backup_crypto_confirm "$title" "$warning" "${MSG[backup.crypto.replace_ssh]}" || return 0
+                backup_crypto_verify_ssh_recipient_ownership "$new_recipient" || return 0
+            else
+                key_type=age
+                printf -v title -- "${MSG[backup.crypto.replace_title]}" "$key_type" "$GREEN$target$WHITE"
+                backup_crypto_confirm "$title" "${MSG[backup.crypto.old_keys]}" "${MSG[backup.crypto.replace_age]}" || return 0
+                backup_crypto_generate_identity "$user" "$target" || return 0
+                new_recipient="$BACKUP_GENERATED_RECIPIENT"
             fi
-            if ! backup_crypto_confirm \
-                "Замена публичного ключа age для ${GREEN}${target}${WHITE}" \
-                "${YELLOW}Старый приватный ключ${WHITE} потребуется для ранее созданных архивов.\nНе удаляйте его, пока старые копии не выйдут из срока хранения." \
-                "Создать новый ключ age"; then
-                return 0
-            fi
-            if backup_crypto_generate_identity "$user" "$target"; then
-                recipients[selected_index]="$BACKUP_GENERATED_RECIPIENT"
-                new_policy="$(backup_crypto_policy_value "${recipients[@]}")"
-                if backup_crypto_apply_policy "$line_no" "$new_policy"; then
-                    echo -e "Публичный ключ age для ${GREEN}${target}${WHITE} заменён для будущих бэкапов."
-                    backup_crypto_wait
-                fi
+            recipients[selected_index]="$new_recipient"
+            new_policy="$(backup_crypto_policy_value "${recipients[@]}")"
+            if backup_crypto_apply_policy "$line_no" "$new_policy"; then
+                printf -- "${MSG[backup.crypto.new_key]}\n" "$key_type" "$GREEN$target$WHITE"
+                backup_crypto_wait
             fi
             ;;
-        apply_user)
+        apply_user|apply_server)
             new_policy="$(backup_crypto_policy_value "${recipients[@]}")"
-            backup_crypto_apply_policy_scope "user" "$user" "$new_policy"
-            ;;
-        apply_server)
-            new_policy="$(backup_crypto_policy_value "${recipients[@]}")"
-            backup_crypto_apply_policy_scope "server" "$user" "$new_policy"
+            backup_crypto_apply_policy_scope "${action#apply_}" "$user" "$new_policy"
             ;;
         remove_one)
-            if ! backup_crypto_choose_recipient_index selected_index "${recipients[@]}"; then
-                return 0
-            fi
-            if ! backup_crypto_confirm \
-                "Удаление публичного ключа для ${GREEN}${target}${WHITE}" \
-                "Старые архивы не изменятся. Убедитесь, что оставшийся ключ сохранён и проверен." \
-                "Удалить публичный ключ"; then
-                return 0
-            fi
-            if ((selected_index == 0)); then
-                new_policy="$(backup_crypto_policy_value "${recipients[1]}")"
-            else
-                new_policy="$(backup_crypto_policy_value "${recipients[0]}")"
-            fi
+            backup_crypto_choose_recipient_index selected_index "${recipients[@]}" || return 0
+            printf -v title -- "${MSG[backup.crypto.remove_title]}" "$GREEN$target$WHITE"
+            backup_crypto_confirm "$title" "${MSG[backup.crypto.remove_warning]}" "${MSG[backup.crypto.remove_key]}" || return 0
+            other_index=$((1 - selected_index))
+            new_policy="$(backup_crypto_policy_value "${recipients[other_index]}")"
             if backup_crypto_apply_policy "$line_no" "$new_policy"; then
-                echo -e "Публичный ключ для ${GREEN}${target}${WHITE} удалён из настройки."
+                printf -- "${MSG[backup.crypto.removed]}\n" "$GREEN$target$WHITE"
                 backup_crypto_wait
             fi
             ;;
         disable_crypto)
-            if backup_crypto_confirm \
-                "Удаление ключей шифрования для ${GREEN}${target}${WHITE}" \
-                "${YELLOW}Новые резервные копии${WHITE} будут сохраняться без шифрования.\nСуществующие зашифрованные архивы не изменятся." \
-                "Удалить ключи"; then
-                if backup_crypto_apply_policy "$line_no" "yes"; then
-                    echo -e "Шифрование для ${YELLOW}${target}${WHITE} отключено."
-                    backup_crypto_wait
-                fi
+            printf -v title -- "${MSG[backup.crypto.disable_title]}" "$GREEN$target$WHITE"
+            backup_crypto_confirm "$title" "${MSG[backup.crypto.disable_warning]}" "${MSG[backup.crypto.remove_keys]}" || return 0
+            if backup_crypto_apply_policy "$line_no" yes; then
+                printf -- "${MSG[backup.crypto.turned_off]}\n" "$YELLOW$target$WHITE"
+                backup_crypto_wait
             fi
             ;;
         back)
@@ -3668,15 +3434,15 @@ backup_crypto_object_actions() {
 
 backup_crypto_management_menu() {
     local default_index=0
-    local menu_height choice line_no user target type db _remote policy _exclude status label details
-    local target_width details_width index normalized_policy key_count ssh_key_count key_type recipient
-    local menu_y menu_right_x action_x selected_row
-    local -a labels=() line_numbers=() users=() targets=() types=() policies=() statuses=()
-    local -A policy_validity=()
+    local choice line_no user target type type_label db _remote policy _exclude mode label details
+    local target_width details_width index terminal_columns
+    local menu_right_x action_x selected_row
+    local -a labels=() line_numbers=() users=() targets=() types=() policies=() descriptions=()
+    local -A status_by_policy=()
 
     if ! backup_crypto_available; then
         clear
-        echo -e "Команда ${YELLOW}age не установлена${WHITE}. Управление шифрованием недоступно."
+        printf -- "${MSG[common.command_missing]}\n" age
         backup_crypto_wait
         return 1
     fi
@@ -3688,8 +3454,8 @@ backup_crypto_management_menu() {
         targets=()
         types=()
         policies=()
-        statuses=()
-        policy_validity=()
+        descriptions=()
+        status_by_policy=()
         target_width=0
         details_width=0
         line_no=0
@@ -3697,89 +3463,52 @@ backup_crypto_management_menu() {
         while IFS=';' read -r user target type db _remote policy _exclude || [[ -n "$user" ]]; do
             line_no=$((line_no + 1))
             [[ -n "$user" && -n "$target" && "$user" != \#* ]] || continue
-            if backup_parse_archive_policy "$policy"; then
-                case "$BACKUP_ARCHIVE_MODE" in
-                    plain) status="без шифрования" ;;
-                    disabled) status="бэкап отключён" ;;
-                    crypto)
-                        normalized_policy="$(backup_crypto_policy_value "${BACKUP_AGE_RECIPIENTS[@]}")"
-                        if [[ -z "${policy_validity[$normalized_policy]+x}" ]]; then
-                            if backup_validate_age_recipients; then
-                                policy_validity["$normalized_policy"]=1
-                            else
-                                policy_validity["$normalized_policy"]=0
-                            fi
-                        fi
-                        if [[ "${policy_validity[$normalized_policy]}" -eq 1 ]]; then
-                            key_count="${#BACKUP_AGE_RECIPIENTS[@]}"
-                            ssh_key_count=0
-                            for recipient in "${BACKUP_AGE_RECIPIENTS[@]}"; do
-                                [[ "$recipient" == ssh-* ]] && ssh_key_count=$((ssh_key_count + 1))
-                            done
-                            if ((ssh_key_count == 0)); then
-                                key_type="age"
-                            elif ((ssh_key_count == key_count)); then
-                                key_type="SSH"
-                            else
-                                key_type="age + SSH"
-                            fi
-                            status="шифрование · ${key_count} ключ"
-                            ((key_count == 2)) && status+="а"
-                            status+=" ${key_type}"
-                        else
-                            status="ошибка настройки"
-                        fi
-                        ;;
-                esac
-            else
-                status="ошибка настройки"
+            # Один набор ключей может использоваться для всех объектов списка.
+            if [[ -z "${status_by_policy[policy:$policy]+x}" ]]; then
+                if backup_parse_archive_policy "$policy"; then
+                    mode="$BACKUP_ARCHIVE_MODE"
+                    if [[ "$mode" == crypto ]] && ! backup_validate_age_recipients; then
+                        mode=invalid
+                    fi
+                else
+                    mode=invalid
+                fi
+                status_by_policy["policy:$policy"]="$(backup_crypto_status "$mode" "${BACKUP_AGE_RECIPIENTS[@]}")"
             fi
-            type="${type:-object}"
-            details="(${user}, ${type})"
+            backup_object_type_label "${type:-object}" type_label
+            details="($user, $type_label)"
             line_numbers+=("$line_no")
             users+=("$user")
             targets+=("$target")
-            types+=("$type")
+            types+=("$type_label")
             policies+=("$policy")
-            statuses+=("$status")
+            descriptions+=("$details")
             ((${#target} > target_width)) && target_width=${#target}
             ((${#details} > details_width)) && details_width=${#details}
-            if ((${#targets[@]} >= 247)); then
-                break
-            fi
         done < "$backupall2"
 
+        terminal_columns="$(tput cols 2>/dev/null)" || terminal_columns=80
         for index in "${!targets[@]}"; do
-            details="(${users[$index]}, ${types[$index]})"
-            printf -v label '%-*s  %-*s  %s' \
-                "$target_width" "${targets[$index]}" \
-                "$details_width" "$details" \
-                "${statuses[$index]}"
+            policy="${policies[index]}"
+            backup_crypto_row label "${targets[index]}" "$target_width" \
+                "${descriptions[index]}" "$details_width" "${status_by_policy[policy:$policy]}" "$terminal_columns"
             labels+=("$label")
         done
 
         clear
-        echo "Управление шифрованием резервных копий"
-        echo -e "Список: ${GREEN}${backupall2}${WHITE}"
-        echo -e "Утилита шифрования age: ${GREEN}установлена${WHITE}"
-        echo
+        printf '%s\n' "${MSG[backup.menu.crypto]}"
+        printf -- "${MSG[backup.list_found]}\n" "$GREEN$backupall2$WHITE"
+        printf 'age — %s\n\n' "$GREEN${MSG[common.installed]}$WHITE"
         if ((${#labels[@]} == 0)); then
-            echo -e "В списке ${YELLOW}нет объектов${WHITE} для резервного копирования."
+            printf '%s\n' "${MSG[backup.list.empty]}"
             backup_crypto_wait
             return 0
         fi
-        labels+=("Назад")
-        menu_height="$(backup_crypto_menu_height)"
-        vertical_menu "current_noclear" 2 "$menu_height" 48 "default=${default_index}" "${labels[@]}"
-        choice=$?
-        menu_y="$VERTICAL_MENU_LAST_Y"
+        backup_crypto_select choice "$default_index" current_noclear 48 "${labels[@]}" || return 0
         menu_right_x="$VERTICAL_MENU_LAST_RIGHT_X"
         action_x="$(vertical_menu_next_x 2)"
-        selected_row=$((menu_y + VERTICAL_MENU_LAST_VISIBLE_SELECTED + 1))
-
-        if ((choice == 255 || choice >= ${#line_numbers[@]})); then
-            return 0
-        fi
+        ((${#labels[@]} > 250)) && action_x=0
+        selected_row=$((VERTICAL_MENU_LAST_Y + VERTICAL_MENU_LAST_VISIBLE_SELECTED + 1))
         default_index="$choice"
         backup_crypto_object_actions \
             "${line_numbers[$choice]}" \

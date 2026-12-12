@@ -147,3 +147,9 @@ MSG[archive.cron_usage]='Usage: bash %s --restore-cron <archive name> <parent di
 
 MSG[archive.remote_files]='Choose a backup that includes site files. A SQL dump alone cannot restore a site.'
 MSG[archive.remote_checking]='Checking the list of parts for backup %s…'
+
+MSG[archive.public_key]='Public key — %s'
+MSG[archive.ssh_passphrase]='If the key is protected, %s will prompt for its passphrase after you paste it.'
+MSG[archive.key_required]='You will need the private key file and its passphrase to restore encrypted backups.'
+MSG[archive.key_check]='Verifying the protected private key.'
+MSG[archive.key_save_failed]='Could not save the protected key in %s.'

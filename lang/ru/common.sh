@@ -178,3 +178,7 @@ MSG[common.config_syntax]='Синтаксическая ошибка в файл
 MSG[common.fix_file]='Исправить файл'
 
 MSG[common.enter_value]='Введите %s'
+
+MSG[common.info]='Сведения'
+MSG[common.status]='Состояние'
+MSG[common.source]='Источник'

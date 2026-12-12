@@ -178,3 +178,7 @@ MSG[common.config_syntax]='Syntax error in configuration file %s.'
 MSG[common.fix_file]='Fix the file'
 
 MSG[common.enter_value]='Enter %s'
+
+MSG[common.info]='Details'
+MSG[common.status]='Status'
+MSG[common.source]='Source'
