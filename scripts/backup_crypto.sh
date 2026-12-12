@@ -42,9 +42,8 @@ backup_crypto_line_is_key_end() {
 }
 
 backup_crypto_warn_typographic_dash() {
-  echo -e "В текстовом блоке найдено ${YELLOW}типографское тире${WHITE} вместо обычного дефиса ${YELLOW}-${WHITE}."
-  echo "Мессенджер или редактор изменил строки BEGIN/END."
-  echo "Скопируйте ключ заново как обычный текст либо передайте его как файл без форматирования."
+  printf -- "${MSG[archive.dash]}\n" "-"
+  printf '%s\n' "${MSG[archive.dash_hint]}"
 }
 
 backup_crypto_available() {
@@ -83,42 +82,41 @@ backup_parse_archive_policy() {
 
   if [[ "$normalized" != crypto:* ]]; then
     if [[ -z "$value" ]]; then
-      BACKUP_ARCHIVE_POLICY_ERROR="режим архивации не указан"
+      BACKUP_ARCHIVE_POLICY_ERROR="${MSG[archive.mode_missing]}"
     elif [[ "$normalized" == "crypto" ]]; then
-      BACKUP_ARCHIVE_POLICY_ERROR="после crypto: не указаны публичные ключи"
+      BACKUP_ARCHIVE_POLICY_ERROR="${MSG[archive.keys_missing]}"
     else
-      BACKUP_ARCHIVE_POLICY_ERROR="неизвестный режим архивации '${value}'"
+      printf -v BACKUP_ARCHIVE_POLICY_ERROR -- "${MSG[archive.mode_unknown]}" "$value"
     fi
     return 1
   fi
 
   recipients_value="${value#*:}"
   if [[ -z "$(backup_crypto_trim "$recipients_value")" ]]; then
-    BACKUP_ARCHIVE_POLICY_ERROR="после crypto: не указаны публичные ключи"
+    BACKUP_ARCHIVE_POLICY_ERROR="${MSG[archive.keys_missing]}"
     return 1
   fi
 
-  local IFS=','
-  read -r -a recipients <<< "$recipients_value"
+  IFS=',' read -r -a recipients <<< "$recipients_value"
   if ((${#recipients[@]} > 2)); then
-    BACKUP_ARCHIVE_POLICY_ERROR="поддерживается не больше двух публичных ключей"
+    BACKUP_ARCHIVE_POLICY_ERROR="${MSG[archive.keys_limit]}"
     return 1
   fi
 
   for recipient in "${recipients[@]}"; do
     recipient="$(backup_crypto_trim "$recipient")"
     if [[ -z "$recipient" ]]; then
-      BACKUP_ARCHIVE_POLICY_ERROR="в списке публичных ключей найдено пустое значение"
+      BACKUP_ARCHIVE_POLICY_ERROR="${MSG[archive.key_empty]}"
       return 1
     fi
     if [[ "$recipient" =~ ^(ssh-ed25519|ssh-rsa)[[:space:]]+([A-Za-z0-9+/]+={0,2})$ ]]; then
       recipient="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
     elif [[ ! "$recipient" =~ ^age1[023456789acdefghjklmnpqrstuvwxyz]+$ ]]; then
-      BACKUP_ARCHIVE_POLICY_ERROR="указанное значение не является поддерживаемым публичным ключом age или SSH"
+      BACKUP_ARCHIVE_POLICY_ERROR="${MSG[archive.key_invalid]}"
       return 1
     fi
     if [[ -n "${seen[$recipient]+x}" ]]; then
-      BACKUP_ARCHIVE_POLICY_ERROR="один и тот же публичный ключ указан дважды"
+      BACKUP_ARCHIVE_POLICY_ERROR="${MSG[archive.key_duplicate]}"
       return 1
     fi
     seen["$recipient"]=1
@@ -132,16 +130,16 @@ backup_parse_archive_policy() {
 
 backup_validate_age_recipients() {
   if [[ "$BACKUP_ARCHIVE_MODE" != "crypto" || ${#BACKUP_AGE_ARGS[@]} -eq 0 ]]; then
-    BACKUP_ARCHIVE_POLICY_ERROR="не подготовлен список публичных ключей age"
+    BACKUP_ARCHIVE_POLICY_ERROR="${MSG[archive.keys_not_ready]}"
     return 1
   fi
   if ! backup_crypto_available; then
-    BACKUP_ARCHIVE_POLICY_ERROR="команда age не установлена"
+    BACKUP_ARCHIVE_POLICY_ERROR="${MSG[archive.age_missing]}"
     return 1
   fi
 
   if ! age "${BACKUP_AGE_ARGS[@]}" </dev/null >/dev/null 2>&1; then
-    BACKUP_ARCHIVE_POLICY_ERROR="age отклонил один или несколько публичных ключей"
+    BACKUP_ARCHIVE_POLICY_ERROR="${MSG[archive.keys_rejected]}"
     return 1
   fi
   return 0

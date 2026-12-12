@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 
-source /root/rish/windows.sh
-source /root/rish/scripts/site_helpers.sh
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -f /root/rish/scripts/backup_crypto.sh ]]; then
-  source /root/rish/scripts/backup_crypto.sh
-else
-  source "${SCRIPT_DIR}/scripts/backup_crypto.sh"
-fi
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || exit 1
+RISH_HOME="$SCRIPT_DIR"
+# shellcheck source=windows.sh
+source "$SCRIPT_DIR/windows.sh" || exit 1
+# shellcheck source=scripts/site_helpers.sh
+source "$SCRIPT_DIR/scripts/site_helpers.sh" || exit 1
+# shellcheck source=scripts/mariadb_grants.sh
+source "$SCRIPT_DIR/scripts/mariadb_grants.sh" || exit 1
+# shellcheck source=scripts/backup_crypto.sh
+source "$SCRIPT_DIR/scripts/backup_crypto.sh" || exit 1
 # shellcheck source=scripts/backup_source.sh
-source "${SCRIPT_DIR}/scripts/backup_source.sh" || exit 1
+source "$SCRIPT_DIR/scripts/backup_source.sh" || exit 1
 
 GREEN=$'\033[0;32m'
 RED=$'\033[0;31m'
@@ -25,19 +26,13 @@ ARCHIVE_CRYPTO_ARGS=()
 
 prepare_archive_crypto_for_path() {
   local selected_path="$1"
-  local list_file="${backupall2:-}"
-  local resolved_path user target
-  local row_user row_target _row_type _row_db _row_remote row_policy _row_exclude
+  local list_file="${backupall2:-$RISH_HOME/backup_list_all}"
+  local resolved_path user target row_user row_target row_policy line matched=""
 
   ARCHIVE_USE_CRYPTO=0
   ARCHIVE_CRYPTO_RECIPIENTS=()
   ARCHIVE_CRYPTO_ARGS=()
 
-  if [[ -z "$list_file" && -f /root/rish/rish_config.sh ]]; then
-    source /root/rish/rish_config.sh
-    list_file="${backupall2:-}"
-  fi
-  list_file="${list_file:-/root/rish/backup_list_all}"
   [[ -f "$list_file" ]] || return 0
 
   # Нормализуем путь, но не разрешаем симлинки: имя объекта в backup_list_all
@@ -49,26 +44,30 @@ prepare_archive_crypto_for_path() {
   user="${BASH_REMATCH[1]}"
   target="${BASH_REMATCH[2]}"
 
-  while IFS=';' read -r row_user row_target _row_type _row_db _row_remote row_policy _row_exclude; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    IFS=';' read -r row_user row_target _ <<< "$line"
     [[ "$row_user" == "$user" && "$row_target" == "$target" ]] || continue
-    if ! backup_parse_archive_policy "$row_policy"; then
-      echo -e "Настройка архивирования ${RED}${target}${WHITE} некорректна: ${BACKUP_ARCHIVE_POLICY_ERROR}." >&2
+    if [[ -n "$matched" ]]; then
+      printf -- "${MSG[archive.policy_duplicate]}\n" "$YELLOW$target$WHITE" >&2
       return 1
     fi
-    if [[ "$BACKUP_ARCHIVE_MODE" != "crypto" ]]; then
-      return 0
-    fi
-    if ! backup_validate_age_recipients; then
-      echo -e "Зашифрованная архивация ${RED}${target}${WHITE} недоступна: ${BACKUP_ARCHIVE_POLICY_ERROR}." >&2
-      return 1
-    fi
-    ARCHIVE_USE_CRYPTO=1
-    ARCHIVE_CRYPTO_RECIPIENTS=("${BACKUP_AGE_RECIPIENTS[@]}")
-    ARCHIVE_CRYPTO_ARGS=("${BACKUP_AGE_ARGS[@]}")
-    return 0
+    matched="$line"
   done < "$list_file"
+  [[ -n "$matched" ]] || return 0
 
-  return 0
+  IFS=';' read -r _ _ _ _ _ row_policy _ <<< "$matched"
+  if ! backup_parse_archive_policy "$row_policy"; then
+    printf -- "${MSG[archive.policy_invalid]}\n" "$RED$target$WHITE" "$BACKUP_ARCHIVE_POLICY_ERROR" >&2
+    return 1
+  fi
+  [[ "$BACKUP_ARCHIVE_MODE" == crypto ]] || return 0
+  if ! backup_validate_age_recipients; then
+    printf -- "${MSG[archive.crypto_unavailable]}\n" "$RED$target$WHITE" "$BACKUP_ARCHIVE_POLICY_ERROR" >&2
+    return 1
+  fi
+  ARCHIVE_USE_CRYPTO=1
+  ARCHIVE_CRYPTO_RECIPIENTS=("${BACKUP_AGE_RECIPIENTS[@]}")
+  ARCHIVE_CRYPTO_ARGS=("${BACKUP_AGE_ARGS[@]}")
 }
 
 function normalize_archive_exclude_dir() {
@@ -76,32 +75,25 @@ function normalize_archive_exclude_dir() {
 
   value="${value#"${value%%[![:space:]]*}"}"
   value="${value%"${value##*[![:space:]]}"}"
+  [[ -n "$value" ]] || return 1
   while [[ "$value" == ./* ]]; do
     value="${value#./}"
   done
-  while [[ "$value" == */ ]]; do
-    value="${value%/}"
-  done
-
-  if [[ -z "$value" ]]; then
-    return 1
-  fi
-  if [[ "$value" == /* || "$value" == "." || "$value" == ".." || "$value" == *"/../"* || "$value" == ../* || "$value" == */.. ]]; then
-    echo -e "Путь исключения ${RED}${value}${WHITE} некорректный. Укажите папку относительно архивируемой папки." >&2
+  if [[ -z "$value" || "$value" == /* || "$value" == *//* || "/$value/" == *"/./"* || "/$value/" == *"/../"* ]]; then
+    printf -- "${MSG[archive.invalid_exclude]}\n" "$RED$1$WHITE" >&2
     return 2
   fi
+  value="${value%/}"
   if [[ ! "$value" =~ ^[A-Za-z0-9._@+/-]+$ ]]; then
-    echo -e "Путь исключения ${RED}${value}${WHITE} содержит недопустимые символы." >&2
-    echo -e "Разрешены только буквы, цифры, ${YELLOW}.${WHITE}, ${YELLOW}_${WHITE}, ${YELLOW}-${WHITE}, ${YELLOW}+${WHITE}, ${YELLOW}@${WHITE} и ${YELLOW}/${WHITE}." >&2
+    printf -- "${MSG[common.exclude_chars]}\n" "$RED$value$WHITE" "$YELLOW. _ - + @ /$WHITE" >&2
     return 2
   fi
-
   printf '%s' "$value"
 }
 
 function save_archive_exclude() {
   local exclude_input="$1"
-  local config_file="/root/rish/rish_config.sh"
+  local config_file="$RISH_HOME/rish_config.sh"
   local exclude_line
 
   printf -v exclude_line 'ARCHIVE_EXCLUDE=%q' "$exclude_input"
@@ -124,17 +116,15 @@ function select_archive_exclude_dirs() {
   local normalized_exclude_arr=()
 
   while true; do
-    echo -e "Типовые примеры исключений:"
-    echo -e "Для Joomla: ${YELLOW}administrator/cache,administrator/logs,cache,tmp${WHITE}"
-    echo -e "Для Joomla Yootheme: ${YELLOW}administrator/cache,administrator/logs,cache,tmp,templates/yootheme/cache${WHITE}"
-    echo -e "Для Joomla Akeeba: ${YELLOW}administrator/cache,administrator/logs,cache,tmp,administrator/components/com_akeeba/backup${WHITE}"
-    echo
-    echo -e "Введите папки для исключения (через запятую):${YELLOW}"
-    read -r -e -i "$default_exclude" exclude_input
-    echo -e "${WHITE}"
+    printf '%s\n' "${MSG[common.exclude_examples]}"
+    printf -- "${MSG[common.exclude_example]}\n" Joomla "${YELLOW}administrator/cache,administrator/logs,cache,tmp$WHITE"
+    printf -- "${MSG[common.exclude_example]}\n" "Joomla + YOOtheme" "${YELLOW}administrator/cache,administrator/logs,cache,tmp,templates/yootheme/cache$WHITE"
+    printf -- "${MSG[common.exclude_example]}\n" "Joomla + Akeeba" "${YELLOW}administrator/cache,administrator/logs,cache,tmp,administrator/components/com_akeeba/backup$WHITE"
+    printf '\n%s\n%s' "${MSG[archive.exclude_prompt]}" "$YELLOW"
+    read -r -e -i "$default_exclude" exclude_input || { printf '%s\n' "$WHITE"; return 1; }
+    printf '%s\n' "$WHITE"
 
-    local IFS=','
-    read -ra exclude_arr <<< "$exclude_input"
+    IFS=',' read -ra exclude_arr <<< "$exclude_input"
     ARCHIVE_EXCLUDE_ARGS=()
     normalized_exclude_arr=()
     invalid_exclude=0
@@ -157,9 +147,9 @@ function select_archive_exclude_dirs() {
       continue
     fi
 
+    local IFS=','
     normalized_input="${normalized_exclude_arr[*]}"
     ARCHIVE_EXCLUDE="$normalized_input"
-    save_archive_exclude "$normalized_input"
     return 0
   done
 }
@@ -170,75 +160,60 @@ archive_enter_directory() {
   if [[ "$lexical" =~ ^(/var/www/[^/]+)/www/ ]]; then
     backup_source_enter_user "${BASH_REMATCH[1]}" "$lexical"
   elif ! resolved="$(realpath -e -- "$path")" || ! backup_source_enter_resolved "$resolved"; then
-    printf 'Не удалось открыть каталог %s.\n' "$path" >&2
+    printf -- "${MSG[common.directory_unavailable]}\n" "$RED$path$WHITE" >&2
     return 1
   fi
 }
 
-function print_archive_exclude_preview() (
-  local folder_path="$1"
-  shift
-  local folder
-  local parent_path
-  local arg
-  local clean_path
-  local folder_size_mb
-  local disk_free
-  local du_exclude=()
-
-  folder="$(basename "$folder_path")"
-  parent_path="$(dirname "$folder_path")"
-  disk_free="$(df -h -P "$parent_path" | awk 'NR==2 {print $4}')"
-  archive_enter_directory "$folder_path" || return 1
-
+archive_show_exclusions() {
+  local arg clean_path
+  (($#)) || return 0
+  printf '%s\n' "${MSG[common.exclude_list]}"
   for arg in "$@"; do
-    if [[ "$arg" =~ --exclude=.+ ]]; then
-      du_exclude+=("--exclude=${arg#--exclude=}")
-    fi
+    clean_path="${arg#--exclude=./}"
+    printf ' %s\n' "$YELLOW${clean_path%/*}$WHITE"
   done
-
-  folder_size_mb=$(du --apparent-size -sm "${du_exclude[@]}" -- . | cut -f1)
-
-  if [[ "$#" -gt 0 ]]; then
-    echo -e "За исключением папок:"
-    for arg in "$@"; do
-      if [[ "$arg" =~ --exclude=.+ ]]; then
-        clean_path="${arg#--exclude=}"
-        clean_path="${clean_path%/*}"
-        clean_path="${clean_path#*/}"
-        echo -e " ${YELLOW}${clean_path}${WHITE}"
-      fi
-    done
-    echo
-  fi
-
-  echo -e "Предполагаемый размер папки ${GREEN}${folder}${WHITE}: ${YELLOW}${folder_size_mb} MB${WHITE}"
-  if [[ -n "$disk_free" ]]; then
-    echo -e "Свободное место на диске: ${YELLOW}${disk_free}${WHITE}"
-  else
-    echo -e "Свободное место на диске: ${YELLOW}определить не удалось${WHITE}"
-  fi
   echo
+}
+
+function print_archive_exclude_preview() (
+  local folder_path="$1" disk_free size
+  shift
+  disk_free="$(df -h -P -- "$(dirname -- "$folder_path")" | awk 'NR==2 {print $4}')"
+  archive_enter_directory "$folder_path" || return 1
+  archive_show_exclusions "$@"
+  if size="$(du --apparent-size -sm "$@" -- .)"; then
+    printf -- "${MSG[archive.estimate]}\n" "$GREEN${folder_path##*/}$WHITE" "$YELLOW${size%%$'\t'*} MB$WHITE"
+  else
+    printf -- "${MSG[common.size_failed]}\n" "$YELLOW${folder_path##*/}$WHITE" >&2
+  fi
+  printf -- "${MSG[common.disk_free]}\n\n" "$YELLOW${disk_free:-${MSG[common.unknown]}}$WHITE"
 )
 
 function confirm_archive_with_exclude() {
   local folder_path="$1"
-  local choice
+  local choice ARCHIVE_EXCLUDE="${ARCHIVE_EXCLUDE:-}"
 
   while true; do
     select_archive_exclude_dirs || return 1
     print_archive_exclude_preview "$folder_path" "${ARCHIVE_EXCLUDE_ARGS[@]}" || return 1
 
-    vertical_menu "current" 1 0 30 "Начать архивацию" "Изменить исключаемые папки" "Выйти"
+    vertical_menu current 1 0 30 "${MSG[archive.start]}" "${MSG[archive.edit_exclude]}" "${MSG[common.exit]}"
     choice=$?
     case "$choice" in
-      0) return 0 ;;
+      0)
+        if ! save_archive_exclude "$ARCHIVE_EXCLUDE"; then
+          printf -- "${MSG[common.write_failed]}\n" "$RED$RISH_HOME/rish_config.sh$WHITE" >&2
+          return 1
+        fi
+        return 0
+        ;;
       1)
         echo
         continue
         ;;
       *)
-        echo -e "Операция ${YELLOW}отменена${WHITE} пользователем."
+        printf '%s\n' "${MSG[common.action_cancelled]}"
         return 1
         ;;
     esac
@@ -250,39 +225,36 @@ function archive() {
   local folder="$2"
   local fullpath="$path/$folder"
   local crypto_available=0
-  source /root/rish/rish_config.sh
+  if [[ "$folder" == ".." || "$folder" == "." ]]; then
+    printf -- "${MSG[archive.invalid_selection]}\n" "$YELLOW$folder$WHITE"
+    return 1
+  fi
+  if [[ ! -f "$fullpath" && ! -d "$fullpath" ]]; then
+    printf -- "${MSG[common.file_missing]}\n" "$RED$fullpath$WHITE" >&2
+    return 1
+  fi
 
   if ! prepare_archive_crypto_for_path "$fullpath"; then
-    echo -e "Пункты ${YELLOW}(шифр)${WHITE} недоступны. Обычный архив можно создать без шифрования."
+    printf '%s\n' "${MSG[archive.plain_only]}"
   fi
   crypto_available="$ARCHIVE_USE_CRYPTO"
   ARCHIVE_USE_CRYPTO=0
 
   echo
   if [[ "$crypto_available" -eq 1 ]]; then
-    echo -e "Шифрование доступно: утилита ${GREEN}age${WHITE}, публичных ключей: ${YELLOW}${#ARCHIVE_CRYPTO_RECIPIENTS[@]}${WHITE}."
+    printf -- "${MSG[archive.crypto_available]}\n" "${GREEN}age$WHITE" "$YELLOW${#ARCHIVE_CRYPTO_RECIPIENTS[@]}$WHITE"
     echo
-  fi
-  if [[ "$folder" == ".." || "$folder" == "." ]]; then
-    echo -e "Вы выбрали ${YELLOW}$folder${WHITE}"
-    echo -e "Нельзя архивировать ${RED}текущую${WHITE} или ${RED}родительскую${WHITE} директорию напрямую (. и ..)."
-    return 1
   fi
 
   if [[ -f "$fullpath" ]]; then
-    local filename
-    filename=$(basename "$fullpath")
-    local options=()
-    local menu_items=()
-    local choice
-    local action
-    local menu_default=0
-
-    if [[ "$crypto_available" -eq 1 ]]; then
-      options+=("archive_file_crypto::Создать архив файла ${filename} (шифр)")
+    local label choice action item menu_default=0
+    local -a options=() menu_items=()
+    printf -v label -- "${MSG[archive.file]}" "$folder"
+    if ((crypto_available)); then
+      options+=("archive_file_crypto::$(printf -- "${MSG[archive.encrypted]}" "$label")")
       menu_default=1
     fi
-    options+=("archive_file::Создать архив файла ${filename}" "exit::Выйти")
+    options+=("archive_file::$label" "exit::${MSG[common.exit]}")
 
     for item in "${options[@]}"; do
       menu_items+=("${item#*::}")
@@ -291,7 +263,7 @@ function archive() {
     vertical_menu "current" 1 0 60 "default=${menu_default}" "${menu_items[@]}"
     choice=$?
     if [[ $choice -eq 255 || "${options[$choice]%%::*}" == "exit" ]]; then
-      echo -e "Операция ${YELLOW}отменена${WHITE} пользователем."
+      printf '%s\n' "${MSG[common.action_cancelled]}"
       return
     fi
 
@@ -304,33 +276,30 @@ function archive() {
     return
   fi
 
-  # --- Размер папки до архивации ---
-  if [[ -d "$fullpath" ]]; then
-    local size_bytes
-    size_bytes=$(archive_enter_directory "$fullpath" && du --apparent-size -sm -- . | cut -f1) || return 1
+  # Недоступный каталог и сбой оценки размера — разные случаи.
+  (
+    local size
+    archive_enter_directory "$fullpath" || exit 1
+    if size="$(du --apparent-size -sm -- .)"; then
+      printf -- "${MSG[common.folder_size]}\n\n" "$GREEN$folder$WHITE" "$YELLOW${size%%$'\t'*} MB$WHITE"
+    else
+      printf -- "${MSG[common.size_failed]}\n" "$YELLOW$folder$WHITE" >&2
+    fi
+  ) || return 1
 
-    echo -e "Размер папки ${GREEN}$folder${WHITE}: ${YELLOW}${size_bytes} MB${WHITE}"
-    echo
-  fi
-
-  local is_site=0
-  if compgen -G "/etc/httpd/conf.d/${folder}*.conf" > /dev/null; then
+  local is_site=0 has_db=0
+  if [[ -f "/etc/httpd/conf.d/$folder.conf" || -f "/etc/httpd/conf.d/$folder-ssl.conf" ||
+    -f "/etc/httpd/conf.d/$folder-le-ssl.conf" ]]; then
     is_site=1
-  fi
-
-  local has_db=0
-  if [[ -n "$(mariadb -qfsBe "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='${folder}'" 2>/dev/null)" ]]; then
-    has_db=1
-  fi
-
-  if [[ $is_site -eq 1 ]]; then
-    echo -e "Папка является сайтом ${GREEN}${folder}${WHITE}"
+    printf -- "${MSG[archive.site]}\n" "$GREEN$folder$WHITE"
   else
-    echo -e "Папка не является ${YELLOW}сайтом${WHITE}."
+    printf '%s\n' "${MSG[archive.not_site]}"
   fi
-
-  if [[ $has_db -eq 1 ]]; then
-    echo -e "У сайта есть база данных с именем ${GREEN}${folder}${WHITE}."
+  if rish_database_exists "$folder"; then
+    has_db=1
+    printf -- "${MSG[common.db_exists]}\n" "$GREEN$folder$WHITE"
+  elif [[ $? == 2 ]]; then
+    printf -- "${MSG[common.db_check_failed]}\n" "$YELLOW$folder$WHITE" >&2
   fi
 
   echo
@@ -344,27 +313,27 @@ function archive() {
   local item_label
   local menu_default=0
 
-  [[ $is_site -eq 1 && $has_db -eq 1 ]] && base_options+=("archive_site_and_db::Создать архив сайта ${folder} и базы данных ${folder}")
-  base_options+=("archive_site::Создать архив папки ${folder}")
-  if ((has_db == 1)); then
-    base_options+=("archive_db::Создать архив базы данных ${folder}")
+  if ((is_site && has_db)); then
+    base_options+=("archive_site_and_db::$(printf -- "${MSG[archive.site_db]}" "$folder" "$folder")")
   fi
-  [[ $is_site -eq 1 && $has_db -eq 1 ]] && base_options+=("archive_site_with_exclude::Создать архив сайта ${folder} с исключениями и базы данных ${folder}")
-  base_options+=("archive_folder_with_exclude::Создать архив папки ${folder} с исключениями")
+  base_options+=("archive_site::$(printf -- "${MSG[archive.folder]}" "$folder")")
+  if ((has_db)); then
+    base_options+=("archive_db::$(printf -- "${MSG[archive.db]}" "$folder")")
+  fi
+  if ((is_site && has_db)); then
+    base_options+=("archive_site_with_exclude::$(printf -- "${MSG[archive.site_exclude_db]}" "$folder" "$folder")")
+  fi
+  base_options+=("archive_folder_with_exclude::$(printf -- "${MSG[archive.folder_exclude]}" "$folder")")
 
   for item in "${base_options[@]}"; do
     item_action="${item%%::*}"
     item_label="${item#*::}"
     if [[ "$crypto_available" -eq 1 ]]; then
-      options+=("${item_action}_crypto::${item_label} (шифр)")
+      options+=("${item_action}_crypto::$(printf -- "${MSG[archive.encrypted]}" "$item_label")")
     fi
     options+=("$item")
   done
-  if [[ -d "$fullpath" ]]; then
-    options+=("download_remote::Скачать копию из бекапа на сервер")
-    options+=("restore_remote::Восстановить бэкап из облака потоком")
-  fi
-  options+=("exit::Выйти")
+  options+=("download_remote::${MSG[archive.download]}" "restore_remote::${MSG[archive.restore_remote]}" "exit::${MSG[common.exit]}")
 
   [[ "$crypto_available" -eq 1 ]] && menu_default=1
   for item in "${options[@]}"; do
@@ -374,7 +343,7 @@ function archive() {
   vertical_menu "current" 1 0 60 "default=${menu_default}" "${menu_items[@]}"
   choice=$?
   if [[ $choice -eq 255 || "${options[$choice]%%::*}" == "exit" ]]; then
-    echo -e "Операция ${YELLOW}отменена${WHITE} пользователем."
+    printf '%s\n' "${MSG[common.action_cancelled]}"
     return 1
   fi
 
@@ -403,13 +372,16 @@ function archive() {
         confirm_archive_with_exclude "$fullpath" || return 1
       fi
       archive_site "$fullpath" "$base_name" "${ARCHIVE_EXCLUDE_ARGS[@]}" || return "$?"
-      archive_db "$folder" "$base_name"
+      if ! archive_db "$folder" "$path/$base_name"; then
+        printf -- "${MSG[archive.partial]}\n" "$YELLOW$folder$WHITE" >&2
+        return 1
+      fi
       ;;
     archive_site)
       archive_site "$fullpath" "$base_name"
       ;;
     archive_db)
-      archive_db "$folder" "$base_name"
+      archive_db "$folder" "$path/$base_name"
       ;;
     archive_folder_with_exclude)
       confirm_archive_with_exclude "$fullpath" || return 1
@@ -419,11 +391,21 @@ function archive() {
 
 }
 
+# Временный файл находится рядом с результатом. Публикуем его только после записи всего потока.
+archive_publish() {
+  local temp="$1" output="$2" mode
+  printf -v mode '%03o' "$((0666 & ~$(umask)))"
+  if ! chmod "$mode" -- "$temp" || ! mv -fT -- "$temp" "$output"; then
+    printf -- "${MSG[common.write_failed]}\n" "$RED$output$WHITE" >&2
+    return 1
+  fi
+}
+
 function archive_site() (
   local folder_path="$1"
   local archive_name="$2"
   shift 2
-  local arg
+  local size
   local extra_args=("$@")
   local parent_path
   local folder transform
@@ -433,64 +415,45 @@ function archive_site() (
   folder="$(basename "$folder_path")"
   archive_enter_directory "$folder_path" || return 1
   if [[ "$parent_path" == "$PWD" || "$parent_path" == "$PWD/"* ]]; then
-    printf 'Каталог для готового архива находится внутри архивируемой папки.\n' >&2
+    printf '%s\n' "${MSG[archive.inside]}" >&2
     return 1
   fi
   transform="$(backup_source_tar_transform "$folder")" || return 1
   [[ "$ARCHIVE_USE_CRYPTO" -eq 1 ]] && crypto_suffix=".age"
   local archive_path="${parent_path}/${archive_name}.tar.gz${crypto_suffix}"
 
-  # Формируем исключения для du
-  local du_exclude=()
-  for arg in "${extra_args[@]}"; do
-    if [[ "$arg" =~ --exclude=.+ ]]; then
-      du_exclude+=("--exclude=${arg#--exclude=}")
-    fi
-  done
-
-  # Вычисление размера папки в мегабайтах с учетом исключений
-  local folder_size_mb
-  folder_size_mb=$(du --apparent-size -sm "${du_exclude[@]}" -- . | cut -f1)
-
-  # Параметры для checkpoint
-  local checkpoint=50000  # Проверять каждые 10 000 блоков
-  local recordsize=1024   # Размер блока в байтах (для расчета в МБ)
-  local -x RISH_ARCHIVE_PROGRESS_LABEL='Обработано:'
+  local checkpoint=50000 recordsize=1024
+  local -x RISH_ARCHIVE_PROGRESS_LABEL="${MSG[archive.progress]}"
   local -a tar_options=(--transform="$transform" "${extra_args[@]}"
     --record-size="$recordsize" --checkpoint="$checkpoint"
     --checkpoint-action=exec='printf "\033[1A%s %s MB\033[K\r" "$RISH_ARCHIVE_PROGRESS_LABEL" "$((TAR_CHECKPOINT / 1000))" >&3'
     -- .)
 
-  echo -e "Создаем архив ${GREEN}${folder}${WHITE}..."
-  echo -e "Размер папки: ${YELLOW}${folder_size_mb} MB${WHITE}"
-  echo
-
-  if [[ ${#extra_args[@]} -gt 0 ]]; then
-    echo -e "За исключением папок:"
-    for arg in "${extra_args[@]}"; do
-      if [[ "$arg" =~ --exclude=.+ ]]; then
-        local clean_path="${arg#--exclude=}" # удалить --exclude=
-        clean_path="${clean_path%/*}" # убрать /* в конце
-        clean_path="${clean_path#*/}" # убрать $folder/ в начале
-        echo -e " ${YELLOW}${clean_path}${WHITE}"
-      fi
-    done
-    echo
+  printf -- "${MSG[archive.creating]}\n" "$GREEN$folder$WHITE"
+  if size="$(du --apparent-size -sm "${extra_args[@]}" -- .)"; then
+    printf -- "${MSG[common.folder_size]}\n" "$GREEN$folder$WHITE" "$YELLOW${size%%$'\t'*} MB$WHITE"
+  else
+    printf -- "${MSG[common.size_failed]}\n" "$YELLOW$folder$WHITE" >&2
   fi
+  archive_show_exclusions "${extra_args[@]}"
+  echo
 
   local tar_rc
   local age_rc=0
-  local archive_tmp tar_err_file archive_mode
+  local archive_tmp tar_err_file
   local tar_reason=""
   local -a pipeline_status=()
 
   tar_err_file="$(mktemp)" || {
-    echo -e "${RED}Не удалось${WHITE} подготовить временный файл для анализа ошибок tar."
+    printf '%s\n' "${MSG[common.temp_file_failed]}" >&2
     return 2
   }
   archive_tmp=""
   trap 'rm -f -- "$tar_err_file"; [[ -z "$archive_tmp" ]] || rm -f -- "$archive_tmp"' EXIT
-  archive_tmp="$(mktemp -- "${archive_path}.rish-tmp.XXXXXXXX")" || return 2
+  archive_tmp="$(mktemp -- "${archive_path}.rish-tmp.XXXXXXXX")" || {
+    printf -- "${MSG[common.write_failed]}\n" "$RED$archive_path$WHITE" >&2
+    return 2
+  }
   archive_tar() {
     # fd 3 ведёт прогресс в терминал, а fd 4 сохраняет stdout tar для потока age.
     # В tee поступает только диагностика, и bash дожидается её записи.
@@ -504,24 +467,22 @@ function archive_site() (
     pipeline_status=("${PIPESTATUS[@]}")
     tar_rc="${pipeline_status[0]}"
     age_rc="${pipeline_status[1]}"
-    if [[ "$age_rc" -ne 0 ]]; then
-      tar_reason="age завершился с ошибкой ${age_rc}"
-      tar_rc=2
-    fi
   else
     archive_tar "$archive_tmp" 4>&1
     tar_rc=$?
   fi
-  if ((tar_rc < 2)); then
-    printf -v archive_mode '%03o' "$((0666 & ~$(umask)))"
-    if ! chmod "$archive_mode" -- "$archive_tmp" || ! mv -fT -- "$archive_tmp" "$archive_path"; then
-      tar_reason="не удалось сохранить архив"
-      tar_rc=2
-    fi
+  printf '%b\n' "$CURSORUP$ERASEUNTILLENDOFLINE"
+  if ((age_rc != 0)); then
+    printf -- "${MSG[archive.encrypt_failed]}\n" "$RED$archive_name$WHITE"
+    printf -v tar_reason -- "${MSG[archive.age_error]}" "$age_rc"
+    printf -- "${MSG[common.reason]}\n" "$RED$tar_reason$WHITE"
+    return 2
   fi
-  echo -e "${CURSORUP}${ERASEUNTILLENDOFLINE}"
+  if ((tar_rc < 2)); then
+    archive_publish "$archive_tmp" "$archive_path" || return 2
+  fi
 
-  if [[ -z "$tar_reason" && -s "$tar_err_file" ]]; then
+  if [[ -s "$tar_err_file" ]]; then
     tar_reason="$(grep '^tar:' "$tar_err_file" | sed 's/\r$//' | awk 'NR==1{out=$0;next}{out=out "; " $0} END{print out}')"
     if [[ -z "$tar_reason" ]]; then
       tar_reason="$(sed '/^[[:space:]]*$/d' "$tar_err_file" | tail -n 1)"
@@ -529,134 +490,76 @@ function archive_site() (
   fi
   case "$tar_rc" in
     0)
-      echo -e "Архив ${GREEN}$(basename "$archive_path")${WHITE} успешно создан."
-      # Вывод размера конечного архива
-      local archive_size_mb
-      archive_size_mb=$(du -sm "$archive_path" | cut -f1)
-      echo -e "Размер архива: ${YELLOW}${archive_size_mb} MB${WHITE}"
+      printf -- "${MSG[archive.created]}\n" "$GREEN${archive_path##*/}$WHITE"
+      if size="$(du -sm -- "$archive_path")"; then
+        printf -- "${MSG[archive.size]}\n" "$YELLOW${size%%$'\t'*} MB$WHITE"
+      fi
       ;;
     1)
-      echo -e "\n${YELLOW}Предупреждение${WHITE} при создании архива ${YELLOW}${archive_name}${WHITE} (код tar: 1)."
+      printf -- "${MSG[archive.tar_warning]}\n" "$YELLOW$archive_name$WHITE"
       if [[ -n "$tar_reason" ]]; then
-        echo -e "Причина: ${YELLOW}${tar_reason}${WHITE}"
+        printf -- "${MSG[common.reason]}\n" "$YELLOW$tar_reason$WHITE"
       fi
-      echo "Некоторые файлы изменились во время создания архива."
-      echo -e "Копии этих файлов могут быть ${YELLOW}неточными${WHITE}, но архив сохранен."
-      tar_rc=0
-      ;;
-    2)
-      echo -e "\n${RED}Ошибка${WHITE} при создании архива ${RED}${archive_name}${WHITE} (код tar: 2)."
-      if [[ -n "$tar_reason" ]]; then
-        echo -e "Причина: ${RED}${tar_reason}${WHITE}"
-      fi
+      printf '%s\n' "${MSG[archive.changed]}"
       ;;
     *)
-      echo -e "\n${RED}Ошибка${WHITE} при создании архива ${RED}${archive_name}${WHITE} (код tar: ${tar_rc})."
+      printf -- "${MSG[archive.tar_failed]}\n" "$RED$archive_name$WHITE" "$tar_rc"
       if [[ -n "$tar_reason" ]]; then
-        echo -e "Причина: ${RED}${tar_reason}${WHITE}"
+        printf -- "${MSG[common.reason]}\n" "$RED$tar_reason$WHITE"
       fi
+      return "$tar_rc"
       ;;
   esac
+  return 0
+)
 
-  return "$tar_rc"
+# Команда в "$@" пишет сжатые данные в stdout, при необходимости передаём их в age.
+archive_write() (
+  local output="$1" temp
+  shift
+  temp="$(mktemp -- "${output}.rish-tmp.XXXXXXXX")" || {
+    printf -- "${MSG[common.write_failed]}\n" "$RED$output$WHITE" >&2
+    return 1
+  }
+  trap 'rm -f -- "$temp"' EXIT
+  if ((ARCHIVE_USE_CRYPTO)); then
+    set -o pipefail
+    "$@" | age "${ARCHIVE_CRYPTO_ARGS[@]}" > "$temp" || return 1
+  else
+    "$@" > "$temp" || return 1
+  fi
+  archive_publish "$temp" "$output"
 )
 
 function archive_db() {
-  local dbname="$1"
-  local base="$2"
-  local crypto_suffix=""
-  local output_file temp_file
+  local dbname="$1" output="$2.sql.gz"
+  ((ARCHIVE_USE_CRYPTO)) && output+=.age
 
-  [[ "$ARCHIVE_USE_CRYPTO" -eq 1 ]] && crypto_suffix=".age"
-  output_file="${base}.sql.gz${crypto_suffix}"
-  temp_file="${output_file}.rish-tmp.$$"
-
-  echo -e "Создаем архив базы данных ${GREEN}${dbname}${WHITE}..."
-
-  if [[ "$ARCHIVE_USE_CRYPTO" -eq 1 ]]; then
-    if (set -o pipefail; mariadb-dump \
-        --extended-insert \
-        --single-transaction \
-        --quick \
-        --routines \
-        --events \
-        --triggers \
-        --quote-names \
-        --order-by-primary \
-        --hex-blob \
-        "$dbname" \
-      | sed '1{/999999.*sandbox/d}' \
-      | sed '/NOTE_VERBOSITY/d' \
-      | gzip \
-      | age "${ARCHIVE_CRYPTO_ARGS[@]}" > "$temp_file") && \
-      mv -f -- "$temp_file" "$output_file"; then
-      echo -e "${CURSORUP}${ERASEUNTILLENDOFLINE}Архив базы данных ${GREEN}${output_file}${WHITE} создан."
-    else
-      rm -f -- "$temp_file"
-      echo -e "${RED}Ошибка${WHITE} при создании зашифрованного дампа базы ${RED}${dbname}${WHITE}"
-      return 1
-    fi
-  else
-    if (set -o pipefail; mariadb-dump \
-        --extended-insert \
-        --single-transaction \
-        --quick \
-        --routines \
-        --events \
-        --triggers \
-        --quote-names \
-        --order-by-primary \
-        --hex-blob \
-        "$dbname" \
-      | sed '1{/999999.*sandbox/d}' \
-      | sed '/NOTE_VERBOSITY/d' \
-      | gzip > "$temp_file") && \
-      mv -f -- "$temp_file" "$output_file"; then
-      echo -e "${CURSORUP}${ERASEUNTILLENDOFLINE}Архив базы данных ${GREEN}${output_file}${WHITE} создан."
-    else
-      rm -f -- "$temp_file"
-      echo -e "${RED}Ошибка${WHITE} при создании дампа базы ${RED}${dbname}${WHITE}"
-      return 1
-    fi
+  printf -- "${MSG[archive.db_creating]}\n" "$GREEN$dbname$WHITE"
+  if ! archive_write "$output" backup_dump_gzip "$dbname"; then
+    printf -- "${MSG[archive.db_failed]}\n" "$RED$dbname$WHITE" >&2
+    return 1
   fi
+  printf -- "${MSG[archive.db_created]}\n" "$GREEN${output##*/}$WHITE"
 }
 
 function archive_file() {
-  local filepath="$1"
-  local filename
-  local dt
-  local crypto_suffix=""
-  local output_file temp_file
+  local filepath="$1" filename="${1##*/}" name ext="" dt output
+  dt=$(date "+%Y-%m-%d_%H-%M") || return 1
+  name="$filename"
+  if [[ "$filename" == ?*.* && "$filename" != *. ]]; then
+    name="${filename%.*}"
+    ext=".${filename##*.}"
+  fi
+  output="$(dirname -- "$filepath")/${name}_${dt}${ext}.gz"
+  ((ARCHIVE_USE_CRYPTO)) && output+=.age
 
-  filename="$(basename "$filepath")"
-  dt=$(date "+%Y-%m-%d_%H-%M")
-
-  # Отделим имя и расширение
-  local name="${filename%.*}"
-  local ext="${filename##*.}"
-
-  [[ "$ARCHIVE_USE_CRYPTO" -eq 1 ]] && crypto_suffix=".age"
-  local archive_name="${name}_${dt}.${ext}.gz${crypto_suffix}"
-  output_file="$archive_name"
-  temp_file="${output_file}.rish-tmp.$$"
-
-  echo -e "Создаем архив файла ${GREEN}${filename}${WHITE}..."
-  if [[ "$ARCHIVE_USE_CRYPTO" -eq 1 ]]; then
-    if (set -o pipefail; gzip -c "$filepath" | age "${ARCHIVE_CRYPTO_ARGS[@]}" > "$temp_file") && \
-      mv -f -- "$temp_file" "$output_file"; then
-      echo -e "Архив файла ${GREEN}${archive_name}${WHITE} создан."
-    else
-      rm -f -- "$temp_file"
-      echo -e "${RED}Ошибка${WHITE} при создании зашифрованного архива ${RED}${filename}${WHITE}."
-      return 1
-    fi
-  elif gzip -c "$filepath" > "$temp_file" && mv -f -- "$temp_file" "$output_file"; then
-    echo -e "Архив файла ${GREEN}${archive_name}${WHITE} создан."
-  else
-    rm -f -- "$temp_file"
-    echo -e "${RED}Ошибка${WHITE} при создании архива ${RED}${filename}${WHITE}."
+  printf -- "${MSG[archive.file_creating]}\n" "$GREEN$filename$WHITE"
+  if ! archive_write "$output" gzip -c -- "$filepath"; then
+    printf -- "${MSG[archive.file_failed]}\n" "$RED$filename$WHITE" >&2
     return 1
   fi
+  printf -- "${MSG[archive.file_created]}\n" "$GREEN${output##*/}$WHITE"
 }
 
 function clean_directory_contents() {
@@ -2096,16 +1999,16 @@ function extract() {
   # Список действий
   local options=()
   if [[ "$filename" == cron_* ]]; then
-    options+=("restore_cron::Восстановить CRON")
+    options+=("restore_cron::${MSG[archive.restore_cron]}")
   fi
   if [[ "$ext" == "tar.gz" ]]; then
-    local restore_site_label="Восстановить сайт"
+    local restore_site_label="${MSG[archive.restore_site]}"
     # SQL внутри архива проверяем после выбора восстановления.
     if restore_site_find_sql_file "$file" "$decrypt_identity" "$encrypted_companion" >/dev/null; then
-      restore_site_label="Восстановить сайт + базу"
+      restore_site_label="${MSG[archive.restore_site_db]}"
     fi
-    options+=("restore_site::${restore_site_label} из архива $db_guess")
-    options+=("restore_folder::Восстановить папку из архива $db_guess")
+    options+=("restore_site::$(printf -- "$restore_site_label" "$db_guess")")
+    options+=("restore_folder::$(printf -- "${MSG[archive.restore_folder]}" "$db_guess")")
   elif [[ "$ext" == "sql.gz" || "$ext" == "sql" ]]; then
     if [[ -n "$decrypt_identity" ]]; then
       if [[ "$encrypted_companion" == *.tar.gz.age && -f "$encrypted_companion" ]]; then
@@ -2115,29 +2018,31 @@ function extract() {
       tar_archive="${file%.sql*}.tar.gz"
     fi
     if [[ -n "$tar_archive" && -f "$tar_archive" ]]; then
-      options+=("restore_site_from_sql::Восстановить сайт + базу из архива ${db_guess}")
+      options+=("restore_site_from_sql::$(printf -- "${MSG[archive.restore_site_db]}" "$db_guess")")
     fi
-    options+=("restore_db_auto::Восстановить базу данных ${db_guess}")
-    options+=("restore_db_custom::Восстановить базу данных (указать своё имя)")
+    options+=("restore_db_auto::$(printf -- "${MSG[archive.restore_db]}" "$db_guess")")
+    options+=("restore_db_custom::${MSG[archive.restore_custom]}")
     if [[ "$ext" == "sql" ]]; then
       if prepare_archive_crypto_for_path "$file"; then
         archive_crypto_available="$ARCHIVE_USE_CRYPTO"
       else
-        echo -e "Пункт ${YELLOW}(шифр)${WHITE} недоступен. Обычный архив можно создать без шифрования."
+        printf '%s\n' "${MSG[archive.plain_only]}"
       fi
       ARCHIVE_USE_CRYPTO=0
+      local file_label
+      printf -v file_label -- "${MSG[archive.file]}" "$filename"
       if [[ "$archive_crypto_available" -eq 1 ]]; then
-        options+=("archive_file_crypto::Создать архив файла $filename (шифр)")
+        options+=("archive_file_crypto::$(printf -- "${MSG[archive.encrypted]}" "$file_label")")
       fi
-      options+=("archive_file::Создать архив файла $filename")
+      options+=("archive_file::$file_label")
     fi
-    [[ "$ext" == "sql.gz" ]] && options+=("unpack_sql::Извлечь SQL-файл из архива $logical_filename")
+    [[ "$ext" == "sql.gz" ]] && options+=("unpack_sql::$(printf -- "${MSG[archive.unpack_sql]}" "$logical_filename")")
   elif [[ "$ext" == "gz" ]]; then
-    options+=("unpack_gz::Распаковать файл ${logical_filename}")
+    options+=("unpack_gz::$(printf -- "${MSG[archive.unpack_file]}" "$logical_filename")")
   elif [[ "$ext" == "zip" ]]; then
-    options+=("restore_zip_folder::Извлечь содержимое архива ${filename}")
+    options+=("restore_zip_folder::$(printf -- "${MSG[archive.unpack_zip]}" "$filename")")
   fi
-  options+=("exit::Выйти")
+  options+=("exit::${MSG[common.exit]}")
 
   # Отображаемые строки
   local menu_items=()
@@ -2149,7 +2054,7 @@ function extract() {
   local choice=$?
 
   if [[ $choice -eq 255 || "${options[$choice]%%::*}" == "exit" ]]; then
-    echo -e "Операция ${YELLOW}отменена${WHITE} пользователем."
+    printf '%s\n' "${MSG[common.action_cancelled]}"
     return
   fi
 
@@ -2271,13 +2176,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   fi
   source "$RISH_HOME/scripts/i18n.sh" || exit 1
   rish_load_messages common || exit 1
+  rish_load_messages archive || exit 1
 
   if [[ "${1:-}" == "--no-dereference" ]]; then
     shift
-    if [[ "$#" -ne 2 || -z "$1" || -z "$2" || "$1" == */* || "$1" == . || "$1" == .. ]]; then
-      printf 'Использование: %s --no-dereference <имя-папки> <родительский-каталог>\n' "${0##*/}" >&2
-      exit 1
-    fi
   fi
   if [[ "${1:-}" == --restore-remote ]]; then
     shift
@@ -2292,6 +2194,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   if [[ "${1:-}" == "--restore-cron" ]]; then
     requested_action="restore_cron"
     shift
+  fi
+  if [[ $# -ne 2 || -z "$1" || -z "$2" || "$1" == */* ]]; then
+    printf -- "${MSG[archive.usage]}\n" "${0##*/}" >&2
+    exit 1
   fi
   fullpath="$2/$1"
 

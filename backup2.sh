@@ -189,10 +189,15 @@ if [[ -z "$BACKUP_REMOTE_MENU_MODE" && "$BACKUP_JOOMLA_MODE" == 0 && "$BACKUP_NE
 fi
 
 # Конфигурационный файл создаётся на сервере и отсутствует в репозитории.
+RISH_LANG=ru
 # shellcheck disable=SC1090
 if [[ -f "$config_file" ]]; then
     source "$config_file"
 fi
+# shellcheck source=scripts/i18n.sh
+source "$SCRIPT_DIR/scripts/i18n.sh" || exit 1
+RISH_HOME="$SCRIPT_DIR" rish_load_messages common || exit 1
+RISH_HOME="$SCRIPT_DIR" rish_load_messages archive || exit 1
 if [[ -n "$BACKUP_REMOTE_MENU_MODE" ]]; then
     server="${server:-backup_server}"
 fi
@@ -1142,7 +1147,7 @@ backupall() (
         local message="$1"
         overall_status=1
         backup_clear_stage
-        echo -e "${LRED}Ошибка:${WHITE} ${message}"
+        echo -e "${LRED}${MSG[common.error]}:${WHITE} ${message}"
         backup_log "$message"
     }
 
@@ -1357,10 +1362,23 @@ backupall() (
         local uploader_pid="" uploader_status=0 upload_complete=0 cron_message cron_status=0
         local archive_extension=tar.gz archive_file_status=0
         local tar_name sql_name tar_next_part sql_next_part=1
-        local existing_parts listing_status=0
+        local existing_parts listing_status=0 include_db=0
         local -a pending
         shopt -s nullglob dotglob
         umask 077
+        # Не начинаем отправку файлов, если не удалось проверить наличие базы.
+        if [[ "$TYPE" == db ]]; then
+            include_db=1
+        elif [[ "$TYPE" != cron && -n "$DB" ]]; then
+            if rish_database_exists "$DB"; then
+                include_db=1
+            elif [[ $? == 2 ]]; then
+                backup_clear_stage
+                backup_error_detail "$(printf -- "${MSG[common.db_check_failed]}" "$DB")"
+                [[ "$backup_scope" != joomla ]] || return 24
+                return 1
+            fi
+        fi
         if ! available="$(backup_free_bytes "$DIR_BACKUP")"; then
             backup_clear_stage
             backup_error_detail "Не удалось проверить свободное место в ${DIR_BACKUP} для ${TARGET}."
@@ -1436,7 +1454,7 @@ backupall() (
                 return 1
             fi
         else
-            if [[ "$TYPE" == db ]] || { [[ -n "$DB" ]] && rish_database_exists "$DB"; }; then
+            if ((include_db)); then
                 backup_show_stage "Создаём дамп базы ${GREEN}${DB}${WHITE}..."
                 report_storage_progress 'Создаётся дамп базы данных.'
                 if ! create_database_parts "$DB" "${name}.sql.gz${age_suffix}-part-"; then
@@ -1508,38 +1526,11 @@ backupall() (
         local output_prefix="$2"
 
         if [[ "$BACKUP_ARCHIVE_MODE" == "crypto" ]]; then
-            (set -o pipefail; mariadb-dump \
-                --extended-insert \
-                --single-transaction \
-                --quick \
-                --routines \
-                --events \
-                --triggers \
-                --quote-names \
-                --order-by-primary \
-                --hex-blob \
-                "$db_name" \
-                | sed '1{/999999.*sandbox/d}' \
-                | sed '/NOTE_VERBOSITY/d' \
-                | gzip \
+            (set -o pipefail; backup_dump_gzip "$db_name" \
                 | age "${BACKUP_AGE_ARGS[@]}" \
                 | stage_backup_parts "$output_prefix")
         else
-            (set -o pipefail; mariadb-dump \
-                --extended-insert \
-                --single-transaction \
-                --quick \
-                --routines \
-                --events \
-                --triggers \
-                --quote-names \
-                --order-by-primary \
-                --hex-blob \
-                "$db_name" \
-                | sed '1{/999999.*sandbox/d}' \
-                | sed '/NOTE_VERBOSITY/d' \
-                | gzip \
-                | stage_backup_parts "$output_prefix")
+            (set -o pipefail; backup_dump_gzip "$db_name" | stage_backup_parts "$output_prefix")
         fi
     }
 
@@ -1657,7 +1648,7 @@ backupall() (
         fi
 
         if ! backup_parse_archive_policy "$ARCHIVE_FLAG"; then
-            backup_object_error "Архивация ${TARGET} пропущена: ${BACKUP_ARCHIVE_POLICY_ERROR}."
+            backup_object_error "$(printf -- "${MSG[archive.skipped]}" "$TARGET" "$BACKUP_ARCHIVE_POLICY_ERROR")"
             continue
         fi
         if [[ "$BACKUP_ARCHIVE_MODE" == "disabled" ]]; then
@@ -1666,7 +1657,7 @@ backupall() (
         fi
         if [[ "$BACKUP_ARCHIVE_MODE" == "crypto" ]]; then
             if ! backup_validate_age_recipients; then
-                backup_object_error "Зашифрованная архивация ${TARGET} пропущена: ${BACKUP_ARCHIVE_POLICY_ERROR}."
+                backup_object_error "$(printf -- "${MSG[archive.crypto_skipped]}" "$TARGET" "$BACKUP_ARCHIVE_POLICY_ERROR")"
                 continue
             fi
             age_suffix=".age"
@@ -2785,14 +2776,14 @@ backup_crypto_show_info() {
 
     if ! backup_parse_archive_policy "$policy"; then
         echo -e "Состояние: ${LRED}ошибка настройки${WHITE}"
-        echo -e "Причина: ${YELLOW}${BACKUP_ARCHIVE_POLICY_ERROR}${WHITE}"
+        printf -- "${MSG[common.reason]}\n" "$BACKUP_ARCHIVE_POLICY_ERROR"
     elif [[ "$BACKUP_ARCHIVE_MODE" == "plain" ]]; then
         echo -e "Состояние: резервные копии создаются ${YELLOW}без шифрования${WHITE}."
     elif [[ "$BACKUP_ARCHIVE_MODE" == "disabled" ]]; then
         echo -e "Состояние: резервное копирование ${YELLOW}отключено${WHITE}."
     elif ! backup_validate_age_recipients; then
         echo -e "Состояние: ${LRED}ошибка настройки${WHITE}"
-        echo -e "Причина: ${YELLOW}${BACKUP_ARCHIVE_POLICY_ERROR}${WHITE}"
+        printf -- "${MSG[common.reason]}\n" "$BACKUP_ARCHIVE_POLICY_ERROR"
     else
         echo -e "Состояние: шифрование ${GREEN}включено${WHITE}."
         echo -e "Публичных ключей: ${YELLOW}${#BACKUP_AGE_RECIPIENTS[@]}${WHITE}"
@@ -3065,13 +3056,14 @@ backup_crypto_read_recipient() {
 
     if [[ ! "$recipient" =~ ^age1[023456789acdefghjklmnpqrstuvwxyz]+$ ]]; then
         echo
-        echo -e "${LRED}Некорректный публичный ключ age.${WHITE}"
+        printf -- "${MSG[archive.public_key_invalid]}\n" "age"
         backup_crypto_wait
         return 1
     fi
     if ! backup_parse_archive_policy "crypto:${recipient}" || ! backup_validate_age_recipients; then
         echo
-        echo -e "${LRED}Некорректный публичный ключ:${WHITE} ${BACKUP_ARCHIVE_POLICY_ERROR}"
+        printf -- "${MSG[archive.public_key_invalid]}\n" "age"
+        printf -- "${MSG[common.reason]}\n" "$BACKUP_ARCHIVE_POLICY_ERROR"
         backup_crypto_wait
         return 1
     fi
