@@ -5,8 +5,8 @@ php_check_cli() {
   local php_binary="/opt/remi/${php_version}/root/usr/bin/php"
 
   if ! "$php_binary" --version >/dev/null; then
-    echo -e "Не удалось запустить ${RED}${php_version}${WHITE}."
-    echo -e "Проверьте PHP CLI: ${YELLOW}${php_binary} --version${WHITE}"
+    printf -- "${MSG[php.install.cli.failed]}\n" "${RED}${php_version}${WHITE}"
+    printf -- "${MSG[php.install.cli.check]}\n" "${YELLOW}${php_binary} --version${WHITE}"
     return 1
   fi
 }
@@ -16,8 +16,8 @@ php_check_fpm_configuration() {
   local fpm_binary="/opt/remi/${php_version}/root/usr/sbin/php-fpm"
 
   if ! "$fpm_binary" -t >/dev/null; then
-    echo -e "Проверка конфигурации ${RED}${php_version}-php-fpm${WHITE} завершилась ошибкой."
-    echo -e "Повторить проверку: ${YELLOW}${fpm_binary} -t${WHITE}"
+    printf -- "${MSG[php.install.config.fpm_failed]}\n" "${RED}${php_version}-php-fpm${WHITE}"
+    printf -- "${MSG[php.install.config.check]}\n" "${YELLOW}${fpm_binary} -t${WHITE}"
     return 1
   fi
 }
@@ -32,21 +32,22 @@ php_check_new_install_configuration() {
   local failed=0
 
   if [[ ! -r "$php_ini" ]]; then
-    echo -e "Не удалось прочитать конфигурацию ${RED}${php_ini}${WHITE}."
+    printf -- "${MSG[php.install.config.read_failed]}\n" "${RED}${php_ini}${WHITE}"
     return 1
   fi
 
   if [[ ! -r "$www_template" ]]; then
-    echo -e "Не найден или недоступен шаблон ${RED}${www_template}${WHITE}."
+    printf -- "${MSG[php.install.config.template_unavailable]}\n" "${RED}${www_template}${WHITE}"
     return 1
   fi
   expected_pool="$(sed "s/{{PHP_VERSION}}/${php_version}/g" "$www_template")" || return 1
   if ! printf '%s\n' "$expected_pool" | cmp -s - "$pool_dir/www.conf"; then
-    echo -e "Конфигурация ${YELLOW}${pool_dir}/www.conf${WHITE} отсутствует или отличается от RISH-шаблона."
+    printf -- "${MSG[php.install.config.pool_mismatch]}\n" "${YELLOW}${pool_dir}/www.conf${WHITE}"
     failed=1
   fi
 
-  if ! ini_mismatch="$(awk '
+  if ! ini_mismatch="$(awk -v mismatch="${MSG[php.install.config.expected]}" \
+    -v unset_value="${MSG[php.install.config.unset]}" '
     BEGIN {
       count = split("memory_limit upload_max_filesize post_max_size max_execution_time max_input_vars output_buffering", keys, " ")
       expected["memory_limit"] = "256m"
@@ -79,19 +80,19 @@ php_check_new_install_configuration() {
       for (i = 1; i <= count; i++) {
         key = keys[i]
         if (!(key in actual) || actual[key] != expected[key]) {
-          printf "  %s = %s; ожидается %s\n", key, (key in actual ? actual[key] : "не задано"), expected[key]
+          printf "  " mismatch "\n", key, (key in actual ? actual[key] : unset_value), expected[key]
           failed = 1
         }
       }
       exit failed
     }
   ' "$php_ini")"; then
-    echo -e "Настройки новой установки ${YELLOW}${php_ini}${WHITE} отличаются от ожидаемых:"
+    printf -- "${MSG[php.install.config.mismatch]}\n" "${YELLOW}${php_ini}${WHITE}"
     [[ -z "$ini_mismatch" ]] || printf '%s\n' "$ini_mismatch"
     failed=1
   fi
   if ((failed)); then
-    echo "Проверьте указанные конфиги и повторите установку PHP."
+    printf '%s\n' "${MSG[php.install.config.retry]}"
   fi
   return "$failed"
 }
@@ -100,7 +101,7 @@ php_get_installed_fpm_versions() {
   local installed_packages
 
   if ! installed_packages="$(rpm -qa --qf '%{NAME}\n')"; then
-    echo "Не удалось получить список установленных пакетов PHP." >&2
+    printf '%s\n' "${MSG[php.install.packages.installed_failed]}" >&2
     return 1
   fi
 
@@ -135,16 +136,16 @@ php_verify_installed_versions() {
     php_check_cli "$php_version" || return 1
     php_check_fpm_configuration "$php_version" || return 1
     if ! systemctl is-active --quiet "${php_version}-php-fpm"; then
-      echo -e "Установлены пакеты ${YELLOW}${php_version}${WHITE}, но служба ${RED}${php_version}-php-fpm${WHITE} не работает."
-      echo -e "Проверьте состояние: ${YELLOW}systemctl status ${php_version}-php-fpm --no-pager -l${WHITE}"
+      printf -- "${MSG[php.install.fpm.inactive]}\n" "${YELLOW}${php_version}${WHITE}" "${RED}${php_version}-php-fpm${WHITE}"
+      printf -- "${MSG[common.check_status]}\n" "${YELLOW}systemctl status ${php_version}-php-fpm --no-pager -l${WHITE}"
       return 1
     fi
     if ! systemctl is-enabled --quiet "${php_version}-php-fpm"; then
-      echo -e "Автозапуск ${RED}${php_version}-php-fpm${WHITE} не включён."
+      printf -- "${MSG[php.install.fpm.disabled]}\n" "${RED}${php_version}-php-fpm${WHITE}"
       return 1
     fi
     if ! php_fpm_systemd_security_is_effective "$php_version"; then
-      echo -e "Systemd не применил ожидаемые параметры защиты для ${RED}${php_version}-php-fpm${WHITE}."
+      printf -- "${MSG[php.install.fpm.security_failed]}\n" "${RED}${php_version}-php-fpm${WHITE}"
       return 1
     fi
   done <<< "$installed_versions"
@@ -190,17 +191,17 @@ php_install_packages() (
       END { exit !(fatal && !skipped) }
     ' "$dnf_errors"; then
       printf '\n%s\n' \
-        'Основной репозиторий EPEL вернул HTTP 404.' \
-        'Проверьте источник в секции [epel]. Чтобы перейти на зеркала Fedora, восстановите штатный metalink из пакета epel-release и закомментируйте активные baseurl и mirrorlist в этой секции.' \
-        'На AlmaLinux 10 Fedora может предложить ветку EPEL новее установленной ОС. Её пакеты могут потребовать обновления системных зависимостей.' \
-        'Если нужно обновить AlmaLinux, запланируйте окно обслуживания. Состав обновления можно просмотреть командой' \
+        "${MSG[php.install.epel.not_found]}" \
+        "${MSG[php.install.epel.source]}" \
+        "${MSG[php.install.epel.version]}" \
+        "${MSG[php.install.epel.preview]}" \
         '  sudo dnf --refresh --assumeno --setopt=epel.skip_if_unavailable=True upgrade' \
-        'После восстановления EPEL повторите установку PHP.' >&2
+        "${MSG[php.install.epel.retry]}" >&2
       return 1
     fi
 
     ((refresh_on_error)) || return 1
-    echo "Обновляем метаданные репозиториев и пробуем установить расширение снова."
+    printf '%s\n' "${MSG[php.install.packages.refresh]}"
     dnf_options+=(--refresh)
     refresh_on_error=0
   done
@@ -213,25 +214,25 @@ php_install_optional_extension() {
   # 0: установлено, 2: пользователь пропустил, 1: остановка установки.
   while true; do
     if rpm -q "$package" >/dev/null 2>&1; then
-      echo -e "${GREEN}${package}${WHITE} уже установлен."
+      printf -- "${MSG[php.install.extension.installed]}\n" "${GREEN}${package}${WHITE}"
       return 0
     fi
     if php_install_packages --optional "$package"; then
       return 0
     fi
 
-    echo -e "Не удалось установить необязательное расширение ${YELLOW}${package}${WHITE}."
+    printf -- "${MSG[php.install.extension.failed]}\n" "${YELLOW}${package}${WHITE}"
     vertical_menu "current" 2 0 10 "default=2" \
-      "Повторить попытку" "Продолжить без расширения" "Остановить установку"
+      "${MSG[common.retry]}" "${MSG[php.install.extension.skip]}" "${MSG[common.stop_install]}"
     choice=$?
     case "$choice" in
       0) continue ;;
       1)
-        echo -e "Продолжаем без ${YELLOW}${package}${WHITE}. Расширение можно установить позднее."
+        printf -- "${MSG[php.install.extension.skipped]}\n" "${YELLOW}${package}${WHITE}"
         return 2
         ;;
       *)
-        echo "Установка PHP остановлена."
+        printf '%s\n' "${MSG[php.install.stopped]}"
         return 1
         ;;
     esac
@@ -258,8 +259,8 @@ php_rollback_fpm_setup() {
     systemctl is-active --quiet "${php_version}-php-fpm" || failed=1
   fi
   if ((failed)); then
-    echo -e "Не удалось полностью восстановить прежнее состояние ${RED}${php_version}-php-fpm${WHITE}."
-    echo -e "Проверьте состояние: ${YELLOW}systemctl status ${php_version}-php-fpm --no-pager -l${WHITE}"
+    printf -- "${MSG[php.install.fpm.rollback_failed]}\n" "${RED}${php_version}-php-fpm${WHITE}"
+    printf -- "${MSG[common.check_status]}\n" "${YELLOW}systemctl status ${php_version}-php-fpm --no-pager -l${WHITE}"
   fi
   return "$failed"
 }
@@ -277,17 +278,18 @@ php_finalize_fpm_setup() {
     restore_service=1
   fi
 
-  if ! write_php_fpm_systemd_conf "$php_version"; then
-    echo -e "Не удалось создать защищенную systemd-конфигурацию для ${RED}${php_version}-php-fpm${WHITE}."
+  if ! write_php_fpm_systemd_conf "$php_version" "${MSG[php.install.config.custom]}" \
+    "${MSG[common.backup_file]}" "${MSG[php.install.config.review_backup]}"; then
+    printf -- "${MSG[php.install.fpm.write_failed]}\n" "${RED}${php_version}-php-fpm${WHITE}"
     return 1
   fi
   if ! systemctl daemon-reload; then
-    echo -e "Не удалось перечитать systemd-конфигурацию для ${RED}${php_version}-php-fpm${WHITE}."
+    printf -- "${MSG[php.install.fpm.reload_failed]}\n" "${RED}${php_version}-php-fpm${WHITE}"
     php_rollback_fpm_setup "$php_version" 0 0 || true
     return 1
   fi
   if ! php_fpm_systemd_security_is_effective "$php_version"; then
-    echo -e "Systemd не применил ожидаемые параметры защиты для ${RED}${php_version}-php-fpm${WHITE}."
+    printf -- "${MSG[php.install.fpm.security_failed]}\n" "${RED}${php_version}-php-fpm${WHITE}"
     php_rollback_fpm_setup "$php_version" 0 0 || true
     return 1
   fi
@@ -297,14 +299,14 @@ php_finalize_fpm_setup() {
   fi
   if ! systemctl enable "${php_version}-php-fpm" ||
     ! systemctl is-enabled --quiet "${php_version}-php-fpm"; then
-    echo -e "Не удалось включить автозапуск ${RED}${php_version}-php-fpm${WHITE}."
+    printf -- "${MSG[php.install.fpm.enable_failed]}\n" "${RED}${php_version}-php-fpm${WHITE}"
     php_rollback_fpm_setup "$php_version" "$disable_autostart" 0 || true
     return 1
   fi
   if ! systemctl "$service_action" "${php_version}-php-fpm" ||
     ! systemctl is-active --quiet "${php_version}-php-fpm"; then
-    echo -e "Не удалось запустить ${RED}${php_version}-php-fpm${WHITE}. Выполняется откат systemd-настроек."
-    echo -e "Проверьте состояние: ${YELLOW}systemctl status ${php_version}-php-fpm --no-pager -l${WHITE}"
+    printf -- "${MSG[php.install.fpm.start_failed]}\n" "${RED}${php_version}-php-fpm${WHITE}"
+    printf -- "${MSG[common.check_status]}\n" "${YELLOW}systemctl status ${php_version}-php-fpm --no-pager -l${WHITE}"
     php_rollback_fpm_setup "$php_version" "$disable_autostart" "$restore_service" || true
     return 1
   fi
@@ -332,7 +334,7 @@ function php_multi_install() {
     installed_versions=()
     installed_packages=()
     if ! repository_packages="$(dnf --repo=remi-safe repository-packages remi-safe list)"; then
-      echo "Не удалось получить список доступных версий PHP. Установка остановлена."
+      printf '%s\n' "${MSG[php.install.packages.available_failed]}"
       return 1
     fi
     while read -r pkg ver; do
@@ -352,7 +354,7 @@ function php_multi_install() {
     while IFS= read -r phpver; do
       [[ -n "$phpver" ]] || continue
       if ! ver="$(rpm -q --qf '%{VERSION}\n' "${phpver}-php-fpm")"; then
-        echo -e "Не удалось определить версию установленного ${RED}${phpver}${WHITE}."
+        printf -- "${MSG[php.install.packages.version_failed]}\n" "${RED}${phpver}${WHITE}"
         return 1
       fi
       installed_packages["$phpver"]=1
@@ -373,7 +375,7 @@ function php_multi_install() {
       if [[ "$shortver" == *~* ]]; then
         status="[${shortver#*~}]"
       else
-        status="[stable]"
+        status="[${MSG[php.install.menu.stable]}]"
         if ((first_stable_index < 0)); then
           first_stable_index=${#options[@]}
         fi
@@ -386,24 +388,25 @@ function php_multi_install() {
     while IFS= read -r phpver; do
       [[ -n "$phpver" ]] || continue
       if php_fpm_needs_setup "$phpver"; then
-        options+=("$phpver (настроить и запустить PHP-FPM)")
+        printf -v line -- "${MSG[php.install.menu.setup]}" "$phpver"
+        options+=("$line")
         option_versions+=("$phpver")
         option_actions+=(setup)
       fi
     done <<< "$installed_fpm_versions"
 
     if [ ${#options[@]} -eq 0 ]; then
-      echo "Пакеты всех доступных версий PHP уже установлены."
+      printf '%s\n' "${MSG[php.install.menu.all_installed]}"
       return 0
     fi
 
     echo
-    echo -e "Вы сможете доустановить невыбранные версии ${GREEN}PHP${WHITE} позднее, после установки RISH."
-    echo -e "Установка ${GREEN}PHP${WHITE} происходит по очереди, одна версия за другой."
-    echo -e "Выбирайте только реально необходимые, не ставьте все подряд."
+    printf -- "${MSG[php.install.menu.later]}\n" "${GREEN}PHP${WHITE}"
+    printf -- "${MSG[php.install.menu.sequence]}\n" "${GREEN}PHP${WHITE}"
+    printf '%s\n' "${MSG[php.install.menu.advice]}"
     echo
-    echo -e "Выберите нужную версию ${GREEN}PHP${WHITE} из доступных."
-    local max_width=0
+    printf -- "${MSG[php.install.menu.select]}\n" "${GREEN}PHP${WHITE}"
+    local max_width=${#MSG[php.install.menu.finish]}
     local len
     for item in "${options[@]}"; do
       len=${#item}
@@ -431,19 +434,19 @@ function php_multi_install() {
       cursor_to $(($current_y+2)) $arrow_x
       echo -en "───────────>"
       cursor_to $(($current_y)) $right_block_x
-      echo -en "Установлено:"
+      printf '%s' "${MSG[php.install.menu.installed]}"
       refresh_window ${current_y}+1 $right_block_x ${#installed_versions[@]} ${max_installed_width} 0 "${installed_versions[@]}"
     fi
 
 
     # Добавляем опцию для завершения процесса
-    options+=("Завершить выбор")
+    options+=("${MSG[php.install.menu.finish]}")
     local default_index=$((${#options[@]} - 1))
     if (( ${#installed_versions[@]} == 0 && first_stable_index >= 0 )); then
       default_index=$first_stable_index
     fi
     cursor_to $(($current_y)) 0
-    echo "Доступно:"
+    printf '%s\n' "${MSG[php.install.menu.available]}"
     vertical_menu "current" 1 0 10 "default=$default_index" "${options[@]}"
     local ret=$?
     echo -en "${ESC}[1A${ESC}[K"
@@ -453,13 +456,13 @@ function php_multi_install() {
     local selected_version="${option_versions[ret]}"
 
     if [[ "${option_actions[ret]}" == setup ]]; then
-      echo -e "Настраиваем и запускаем ${GREEN}${selected_version}-php-fpm${WHITE} с существующими конфигурациями PHP и пулов."
+      printf -- "${MSG[php.install.fpm.setup]}\n" "${GREEN}${selected_version}-php-fpm${WHITE}"
       php_finalize_fpm_setup "$selected_version" || return 1
-      echo -e "Настройка ${GREEN}${selected_version}${WHITE} завершена. PHP-FPM работает."
+      printf -- "${MSG[php.install.fpm.ready]}\n" "${GREEN}${selected_version}${WHITE}"
       continue
     fi
 
-    echo "Установка выбранной версии PHP ($selected_version) и дополнительных расширений..."
+    printf -- "${MSG[php.install.packages.installing]}\n" "$selected_version"
     if ! php_install_packages "$selected_version" \
     "${selected_version}-php-fpm" \
     "${selected_version}-php-opcache" \
@@ -473,7 +476,7 @@ function php_multi_install() {
     "${selected_version}-php-intl" \
     "${selected_version}-php-json" \
     "${selected_version}-php-gmp"; then
-      echo -e "Не удалось установить пакеты ${RED}${selected_version}${WHITE}. Установка остановлена."
+      printf -- "${MSG[php.install.packages.failed]}\n" "${RED}${selected_version}${WHITE}"
       return 1
     fi
     php_check_cli "$selected_version" || exit 1
@@ -485,11 +488,11 @@ function php_multi_install() {
       ! sed -i "s/max_execution_time = .*/max_execution_time = 60/" "$PHPINI" ||
       ! sed -i "/^;\?max_input_vars[[:space:]]*=/c\max_input_vars = 20000" "$PHPINI" ||
       ! sed -i "s/output_buffering .*/output_buffering = Off/" "$PHPINI"; then
-      echo -e "Не удалось настроить ${RED}${PHPINI}${WHITE}. Установка остановлена."
+      printf -- "${MSG[php.install.config.failed]}\n" "${RED}${PHPINI}${WHITE}"
       exit 1
     fi
 
-    echo -e "Установлены лимиты для ${GREEN}${selected_version}${WHITE}:"
+    printf -- "${MSG[php.install.config.limits]}\n" "${GREEN}${selected_version}${WHITE}"
     echo -e "memory_limit = ${GREEN}256M${WHITE}"
     echo -e "upload_max_filesize = ${GREEN}32M${WHITE}"
     echo -e "post_max_size = ${GREEN}32M${WHITE}"
@@ -500,18 +503,18 @@ function php_multi_install() {
     www_conf="/etc/opt/remi/${selected_version}/php-fpm.d/www.conf"
     if [[ -f "$www_template" ]]; then
       if ! sed "s/{{PHP_VERSION}}/${selected_version}/g" "$www_template" > "$www_conf"; then
-        echo -e "Не удалось записать конфигурацию ${RED}${www_conf}${WHITE}. Установка остановлена."
+        printf -- "${MSG[php.install.config.write_failed]}\n" "${RED}${www_conf}${WHITE}"
         exit 1
       fi
     else
-      echo -e "Шаблон ${RED}${www_template}${WHITE} не найден."
-      echo "Установка остановлена. Восстановите шаблон RISH и повторите установку."
+      printf -- "${MSG[php.install.config.template_missing]}\n" "${RED}${www_template}${WHITE}"
+      printf '%s\n' "${MSG[php.install.config.restore_template]}"
       exit 1
     fi
 
     echo
-    echo -e "Ставим ${GREEN}imagick${WHITE}?"
-    if vertical_menu "current" 2 0 5 "Да" "Нет"
+    printf -- "${MSG[php.install.extension.prompt]}\n" "${GREEN}imagick${WHITE}"
+    if vertical_menu "current" 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"
     then
       php_install_optional_extension "${selected_version}-php-pecl-imagick"
       optional_status=$?
@@ -520,8 +523,8 @@ function php_multi_install() {
       fi
     fi
     if ${LocalServer}; then
-      echo -e ${CURSORUP}"Ставим ${GREEN}Xdebug${WHITE}?${ERASEUNTILLENDOFLINE}"
-      if vertical_menu "current" 2 0 5 "Да" "Нет"; then
+      printf "%b${MSG[php.install.extension.prompt]}%b\n" "$CURSORUP" "${GREEN}Xdebug${WHITE}" "$ERASEUNTILLENDOFLINE"
+      if vertical_menu "current" 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
         php_install_optional_extension "${selected_version}-php-xdebug"
         optional_status=$?
         if ((optional_status != 0 && optional_status != 2)); then
@@ -535,18 +538,18 @@ function php_multi_install() {
             'xdebug.mode = debug' \
             'xdebug.client_port = 9003' \
             'xdebug.discover_client_host=1' >>"/etc/opt/remi/${selected_version}/php.d/15-xdebug.ini"; then
-            echo -e "Не удалось настроить ${RED}/etc/opt/remi/${selected_version}/php.d/15-xdebug.ini${WHITE}. Установка остановлена."
+            printf -- "${MSG[php.install.config.failed]}\n" "${RED}/etc/opt/remi/${selected_version}/php.d/15-xdebug.ini${WHITE}"
             exit 1
           fi
         else
-          echo -e "Файл ${RED}/etc/opt/remi/${selected_version}/php.d/15-xdebug.ini${WHITE} не существует!"
-          echo -e "Возможны ошибки при установке xdebug."
-          echo -e "Продолжить установку?"
-          if vertical_menu "current" 2 0 5 "Да" "Нет"; then
-            echo "Продолжаем..."
+          printf -- "${MSG[common.file_missing]}\n" "${RED}/etc/opt/remi/${selected_version}/php.d/15-xdebug.ini${WHITE}"
+          printf '%s\n' "${MSG[php.install.extension.xdebug_error]}"
+          printf '%s\n' "${MSG[common.continue_install]}"
+          if vertical_menu "current" 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+            printf '%s\n' "${MSG[common.continuing]}"
           else
             RemoveRim
-            echo "Установка завершена с ошибкой"
+            printf '%s\n' "${MSG[common.install_failed]}"
             exit 1
           fi
         fi
@@ -556,7 +559,7 @@ function php_multi_install() {
     php_check_new_install_configuration "$selected_version" || return 1
     php_finalize_fpm_setup "$selected_version" || return 1
     Up
-    echo -e "${GREEN}${selected_version}${WHITE} успешно установлен. PHP-FPM работает."
+    printf -- "${MSG[php.install.packages.success]}\n" "${GREEN}${selected_version}${WHITE}"
     Down
     echo
 

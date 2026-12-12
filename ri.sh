@@ -3,12 +3,12 @@
 #IFS=$'\n\t'
 
 SCRIPTVERSION='1.0.1'
-GREEN='\033[0;32m'
-RED='\033[0;31m'
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
 LRED='\033[1;31m'
 VIOLET='\033[0;35m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
+WHITE=$'\033[0m'
+YELLOW=$'\033[0;33m'
 CURSORUP='\033[1A'
 ERASEUNTILLENDOFLINE='\033[K'
 
@@ -630,6 +630,13 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     mark_step_completed "$STEP"
   fi
 
+  RISH_LANG=ru
+  # shellcheck source=/dev/null
+  if ! source "$config_file"; then
+    RemoveRim
+    exit 1
+  fi
+
   STEP=800
   Down
   if ! check_step "$STEP"; then
@@ -676,9 +683,6 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     done
 
     mark_step_completed "$STEP"
-  else
-    # shellcheck source=/dev/null
-    source "$config_file"
   fi
 
   STEP=900
@@ -905,9 +909,17 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     mark_step_completed "$STEP"
   fi
 
+  if ! source "${RISH_HOME}/scripts/i18n.sh" ||
+    ! rish_load_messages common || ! rish_load_messages php_install; then
+    RemoveRim
+    exit 1
+  fi
+
+  printf -v remi_install -- "${MSG[php.install.installer.remi]}" "${GREEN}Remi Collet${WHITE}"
+  printf -v remi_failed -- "${MSG[php.install.installer.remi_failed]}" "${RED}Remi Collet${WHITE}"
   STEP=2800
   if ! check_step "$STEP"; then
-    echo -e "Ставим репозиторий ${GREEN}Remi Collet${WHITE} для установки ${GREEN}PHP${WHITE}"
+    printf '%s\n' "$remi_install"
     Down
     if [[ "$RISH_OS_ID" == "fedora" ]]; then
       dnf install -y "https://rpms.remirepo.net/fedora/remi-release-${OS_VERSION}.rpm"
@@ -915,7 +927,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     else
       if ! dnf install -y "https://rpms.remirepo.net/enterprise/remi-release-${OS_VERSION}.rpm"
       then
-        echo -e "${RED}Ошибка${WHITE} при попытке установить репозитарий ${GREEN}Remi Collet${WHITE} для установки ${GREEN}PHP${WHITE}"
+        printf '%s\n' "$remi_failed"
         exit 1
       fi
     fi
@@ -932,19 +944,19 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
       0) ;;
       1) php_setup_needed=0 ;;
       *)
-        echo "Не удалось проверить готовность установленных версий PHP. Установка RISH остановлена."
+        printf '%s\n' "${MSG[php.install.installer.check_failed]}"
         exit 1
         ;;
     esac
   fi
   if ((php_setup_needed)); then
-    echo -e "Выбор и установка нужных версий ${GREEN}PHP${WHITE}"
+    printf -- "${MSG[php.install.title]}\n" "${GREEN}PHP${WHITE}"
     Down
-    echo -e "Идет получение списка доступных версий ${GREEN}PHP${WHITE}. Ждите."
+    printf -- "${MSG[php.install.loading]}\n" "${GREEN}PHP${WHITE}"
     if ! php_multi_install; then
       Up
-      echo -e "Выбор или установка ${RED}PHP${WHITE} завершились ошибкой. Установка RISH остановлена."
-      echo "После устранения причины повторно запустите /root/rish/ri.sh."
+      printf -- "${MSG[php.install.installer.failed]}\n" "${RED}PHP${WHITE}"
+      printf -- "${MSG[common.rerun_installer]}\n" "/root/rish/ri.sh"
       Down
       exit 1
     fi
@@ -954,8 +966,8 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   Down
   if ! php_verify_installed_versions; then
     Up
-    echo -e "Проверка установленного ${RED}PHP${WHITE} завершилась ошибкой. Установка RISH остановлена."
-    echo "После устранения причины повторно запустите /root/rish/ri.sh."
+    printf -- "${MSG[php.install.installer.verify_failed]}\n" "${RED}PHP${WHITE}"
+    printf -- "${MSG[common.rerun_installer]}\n" "/root/rish/ri.sh"
     Down
     exit 1
   fi
@@ -965,7 +977,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   fi
   if ! check_step "$STEP"; then
     mark_step_completed "$STEP"
-    echo -e "Установка выбранных версий ${GREEN}PHP${WHITE} завершена."
+    printf -- "${MSG[php.install.installer.complete]}\n" "${GREEN}PHP${WHITE}"
   fi
 
   Down

@@ -102,19 +102,23 @@ ServerManagementMenu() {
       rish_server_management_open_module cron_users.sh "$context_directory" || return 1
       ;;
     6)
-      echo -e "Выбор и установка нужных версий ${GREEN}PHP${WHITE}"
+      if ! rish_load_messages php_install; then
+        vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
+        continue
+      fi
+      printf -- "${MSG[php.install.title]}\n" "${GREEN}PHP${WHITE}"
       clear
       # Рисуем разделительную линию
       cursor_to $((${rim} + 1)) 1
       repl "─" $((${columns}))
       cursor_to $((${rim} + 2)) 1
       Up
-      echo -e "Идет получение списка доступных версий ${GREEN}PHP${WHITE}. Ждите."
+      printf -- "${MSG[php.install.loading]}\n" "${GREEN}PHP${WHITE}"
       Down
       if ! php_multi_install; then
         Down
-        echo -e "Выбор или установка ${RED}PHP${WHITE} прерваны. Проверьте сообщения выше."
-        vertical_menu "current" 2 0 5 "Нажмите Enter"
+        printf -- "${MSG[php.install.interrupted]}\n" "${RED}PHP${WHITE}"
+        vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
       fi
       clear
       # Рисуем разделительную линию
