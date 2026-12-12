@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 
 RISH_HOME="/root/rish"
+RISH_LANG=ru
+if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+  source "$RISH_HOME/rish_config.sh" || exit 1
+fi
+source "$RISH_HOME/windows.sh" || exit 1
+source "$RISH_HOME/scripts/i18n.sh" || exit 1
+rish_load_messages common || exit 1
+rish_load_messages phpmyadmin || exit 1
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-LRED='\033[1;31m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
-
-source "${RISH_HOME}/windows.sh"
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+WHITE=$'\033[0m'
+YELLOW=$'\033[0;33m'
 
 SITE_ENTRY="${1:-}"
 SITE_PARENT="${2:-}"
@@ -30,15 +35,20 @@ silent()
 pause_exit()
 {
   local code="${1:-0}"
-  vertical_menu "current" 2 0 5 "Нажмите Enter"
+  vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
   exit "$code"
 }
 
 fail()
 {
-  echo -e "${RED}$1${WHITE}"
-  echo
+  printf -- "$1\n\n" "${@:2}" >&2
   pause_exit 1
+}
+
+cancel_install()
+{
+  printf '%s\n' "${MSG[common.action_cancelled]}"
+  pause_exit 0
 }
 
 real_path()
@@ -55,40 +65,29 @@ dir_is_empty()
   local target="$1"
   local first_entry
 
-  first_entry="$(find "$target" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)"
+  first_entry="$(find "$target" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" || return 1
   [[ -z "$first_entry" ]]
 }
 
-dir_is_pma()
+pma_version()
 {
-  local target="$1"
-  local version
-
-  [[ -f "${target}/README" && -f "${target}/config.sample.inc.php" ]] || return 1
-
-  version="$(sed -n 's/^Version \(.*\)$/\1/p' "${target}/README")"
-  [[ -n "$version" ]]
+  sed -n '/^Version /{s/^Version //;p;q;}' "$1/README"
 }
 
 confirm_same_version_reinstall()
 {
-  local version="$1"
+  local version="$1" label
 
-  if [[ -z "$PMA_CURRENT_VERSION" || "$PMA_CURRENT_VERSION" != "$version" ]] || ! dir_is_pma "$PMA_PATH"; then
+  if [[ "$PMA_CURRENT_VERSION" != "$version" || "$PMA_REINSTALL_CONFIRMED_VERSION" == "$version" ]]; then
     return 0
   fi
 
-  if [[ "$PMA_REINSTALL_CONFIRMED_VERSION" == "$version" ]]; then
-    return 0
-  fi
-
-  echo -e "Уже установлена версия phpMyAdmin ${GREEN}${version}${WHITE}. Обновление не требуется."
-  echo "При необходимости можно переустановить эту же версию."
-  if ! vertical_menu "current" 2 0 30 default=1 "Переустановить phpMyAdmin ${version}" "Выйти"; then
-    echo "phpMyAdmin не изменён."
+  printf -- "${MSG[phpmyadmin.same_version]}\n" "$GREEN$version$WHITE"
+  printf -v label -- "${MSG[phpmyadmin.reinstall]}" "$version"
+  if ! vertical_menu current 2 0 30 default=1 "$label" "${MSG[common.exit]}"; then
+    printf '%s\n' "${MSG[common.no_changes]}"
     exit 0
   fi
-
   PMA_REINSTALL_CONFIRMED_VERSION="$version"
 }
 
@@ -143,388 +142,214 @@ download_archive()
 
 extract_archive()
 {
-  local archive="$1"
-  local destination="$2"
-  local top_dir
+  local archive="$1" destination="$2" version="$3"
 
-  top_dir="$(tar -tzf "$archive" | sed -n '1p' | cut -d '/' -f 1)"
-  [[ -n "$top_dir" ]] || return 1
-
-  silent tar xzf "$archive" -C "$destination"
-  [[ -d "${destination}/${top_dir}" ]] || return 1
-
-  echo "${destination}/${top_dir}"
+  printf '%s ' "${MSG[phpmyadmin.unpack]}"
+  if mkdir -p -- "$destination" &&
+    silent tar -xzf "$archive" -C "$destination" --strip-components=1 &&
+    [[ -s "$destination/README" && -s "$destination/index.php" &&
+      -s "$destination/config.sample.inc.php" && -s "$destination/vendor/autoload.php" &&
+      "$(pma_version "$destination")" == "$version" ]]; then
+    printf '%s\n' "$GREEN${MSG[common.done]}$WHITE"
+    return 0
+  fi
+  printf '%s\n' "$RED${MSG[common.error]}$WHITE"
+  return 1
 }
 
+# Один и тот же готовый пакет all-languages для любого языка панели.
+prepare_package()
+{
+  local version_file="$TMP_ROOT/version.txt" archive="$TMP_ROOT/phpMyAdmin-online.tar.gz"
+
+  printf '%s ' "${MSG[phpmyadmin.check]}"
+  if download_text "$PMA_LATEST_VERSION_INFO_URL" "$version_file"; then
+    PMA_VERSION="$(sed -n '1p' "$version_file")"
+    if [[ "$PMA_VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+      printf '%s\n' "$GREEN$PMA_VERSION$WHITE"
+    else
+      PMA_VERSION=""
+      printf '%s\n' "$YELLOW${MSG[phpmyadmin.invalid_response]}$WHITE"
+    fi
+  else
+    printf '%s\n' "$YELLOW${MSG[phpmyadmin.unavailable]}$WHITE"
+  fi
+
+  if [[ -n "$PMA_VERSION" ]]; then
+    confirm_same_version_reinstall "$PMA_VERSION"
+    printf -- "${MSG[phpmyadmin.download]}\n" "$GREEN$PMA_VERSION$WHITE"
+    EXTRACT_DIR="$TMP_ROOT/online"
+    if silent download_archive "$PMA_VERSION" "$archive" && [[ -s "$archive" ]] &&
+      extract_archive "$archive" "$EXTRACT_DIR" "$PMA_VERSION"; then
+      return 0
+    fi
+    printf '%s\n' "${MSG[phpmyadmin.download_failed]}"
+  fi
+
+  archive="$(latest_local_archive)" || fail "${MSG[phpmyadmin.no_archive]}" "$YELLOW$RISH_HOME/templates$WHITE"
+  PMA_VERSION="$(archive_version "$archive")"
+  printf -- "${MSG[phpmyadmin.local_archive]}\n" "$YELLOW${archive##*/}$WHITE"
+  confirm_same_version_reinstall "$PMA_VERSION"
+  EXTRACT_DIR="$TMP_ROOT/local"
+  extract_archive "$archive" "$EXTRACT_DIR" "$PMA_VERSION" || fail "${MSG[phpmyadmin.invalid_archive]}"
+}
+
+# Настраиваем распакованный пакет до замены, не затрагивая другие файлы сайта.
 configure_pma()
 {
-  local target_path="$1"
-  local owner="$2"
-  local blowfish_secret="$3"
+  local config="$EXTRACT_DIR/config.inc.php" secret
 
-  rm -rf "${target_path}/setup"
-  mkdir -p "${target_path}/tmp" || return 1
-
-  if [[ ! -f "${target_path}/config.inc.php" ]]; then
-    cp "${target_path}/config.sample.inc.php" "${target_path}/config.inc.php" || return 1
+  rm -rf -- "$EXTRACT_DIR/setup" || return 1
+  mkdir -p -- "$EXTRACT_DIR/tmp" || return 1
+  if ((!PMA_CLEAR)) && [[ -f "$PMA_PATH/config.inc.php" ]]; then
+    [[ ! -L "$PMA_PATH/config.inc.php" ]] || return 1
+    cp -p -- "$PMA_PATH/config.inc.php" "$config" || return 1
+    PMA_CONFIG_KEPT=1
+  else
+    secret="$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32)"
+    ((${#secret} == 32)) || return 1
+    sed "s|\\\$cfg\\['blowfish_secret'\\].*;|\$cfg['blowfish_secret'] = '$secret';|" \
+      "$EXTRACT_DIR/config.sample.inc.php" > "$config" || return 1
+    grep -Fq "\$cfg['blowfish_secret'] = '$secret';" "$config" || return 1
   fi
-
-  sed -i "s|\$cfg\['blowfish_secret'\].*;|\$cfg['blowfish_secret'] = '${blowfish_secret}';|" \
-    "${target_path}/config.inc.php" || return 1
-
-  chown -R "${owner}:${owner}" "$target_path" || return 1
+  chown -R "$SITE_OWNER:$SITE_OWNER" "$EXTRACT_DIR"
 }
 
-install_to_subdir()
+backup_pma()
 {
-  local archive="$1"
-  local target_path="$2"
-  local parent_path="$3"
-  local dirname="$4"
-  local tmp_dir="$5"
-  local backup_directory="$6"
-  local extracted_path
-  local backup_time
+  local timestamp archive
 
-  echo -n "Проверяем архив... "
-  if silent tar -tzf "$archive"; then
-    echo "Done"
-  else
-    echo "Ошибка"
-    return 1
-  fi
-
-  echo -n "Распаковываем... "
-  extracted_path="$(extract_archive "$archive" "$tmp_dir")" || {
-    echo "Ошибка"
-    return 1
-  }
-  echo "Done"
-
-  if [[ -d "$target_path" ]] && dir_is_pma "$target_path"; then
-    echo "Создаем архив текущей установки... "
-    backup_time="$(date +%Y-%m-%d-%H-%M-%S)"
-    if silent tar -zcf "${backup_directory}/${backup_time}.tar.gz" -C "$parent_path" -- "$dirname"; then
-      echo -e "Создан файл ${YELLOW}${backup_time}.tar.gz${WHITE}"
-      echo -e "Старая версия архивирована в папку: ${YELLOW}${backup_directory}${WHITE}"
-      echo "Если phpMyAdmin работает корректно, этот архив можно удалить."
-    else
-      echo "Not created"
-      return 1
-    fi
-
-    rm -rf "$target_path" || return 1
-  fi
-
-  echo -n "Устанавливаем... "
-  if [[ -d "$target_path" ]]; then
-    cp -a "${extracted_path}/." "$target_path/" || {
-      echo "Can't install!"
-      return 1
-    }
-  else
-    mv "$extracted_path" "$target_path" || {
-      echo "Can't install!"
-      return 1
-    }
-  fi
-
-  if [[ -d "$target_path" ]]; then
-    echo "Done"
-  else
-    echo "Can't install!"
-    return 1
-  fi
-}
-
-install_to_root()
-{
-  local archive="$1"
-  local target_path="$2"
-  local parent_path="$3"
-  local dirname="$4"
-  local tmp_dir="$5"
-  local extracted_path
-  local backup_time
-
-  echo -n "Проверяем архив... "
-  if silent tar -tzf "$archive"; then
-    echo "Done"
-  else
-    echo "Ошибка"
-    return 1
-  fi
-
-  echo -n "Распаковываем... "
-  extracted_path="$(extract_archive "$archive" "$tmp_dir")" || {
-    echo "Ошибка"
-    return 1
-  }
-  echo "Done"
-
-  if dir_is_pma "$target_path"; then
-    echo "Старая версия phpMyAdmin найдена в DocumentRoot."
-    echo "После создания архива содержимое папки будет очищено и заменено новой версией."
-    echo "Создаем архив текущей установки... "
-    backup_time="$(date +%Y-%m-%d-%H-%M-%S)"
-    if silent tar -zcf "${parent_path}/${dirname}-pma-root-${backup_time}.tar.gz" -C "$parent_path" -- "$dirname"; then
-      echo -e "Создан файл ${YELLOW}${dirname}-pma-root-${backup_time}.tar.gz${WHITE}"
-      echo -e "Старая версия архивирована в папку: ${YELLOW}${parent_path}${WHITE}"
-      echo "Если phpMyAdmin работает корректно, этот архив можно удалить."
-    else
-      echo "Not created"
-      return 1
-    fi
-
-    clear_dir_contents "$target_path" || return 1
-  fi
-
-  echo -n "Устанавливаем в DocumentRoot... "
-  if cp -a "${extracted_path}/." "$target_path/"; then
-    echo "Done"
-  else
-    echo "Can't install!"
-    return 1
-  fi
+  # Архив содержит config.inc.php. Оставляем его рядом с DocumentRoot, вне публичной папки.
+  timestamp="$(date +%Y-%m-%d-%H-%M-%S)" || return 1
+  archive="${PMA_WEB_ROOT}-pma-${PMA_NAME:-root}-$timestamp.tar.gz"
+  silent tar -zcf "$TMP_ROOT/backup.tar.gz" -C "${PMA_PATH%/*}" -- "${PMA_PATH##*/}" &&
+    chmod 600 "$TMP_ROOT/backup.tar.gz" &&
+    mv -- "$TMP_ROOT/backup.tar.gz" "$archive" || return 1
+  printf -- "${MSG[common.backup_file]}\n" "$YELLOW$archive$WHITE"
+  printf '%s\n' "${MSG[phpmyadmin.backup_hint]}"
 }
 
 clear
 
 if [[ -z "$SITE_ENTRY" || -z "$SITE_PARENT" ]]; then
-  fail "Не переданы параметры Midnight Commander. Запустите установку из меню MC на папке сайта."
+  fail "${MSG[phpmyadmin.arguments]}"
+fi
+if [[ "$SITE_ENTRY" == "." || "$SITE_ENTRY" == ".." || "$SITE_ENTRY" == */* ]]; then
+  fail "${MSG[phpmyadmin.select_site]}"
 fi
 
-if [[ "$SITE_ENTRY" == "." || "$SITE_ENTRY" == ".." ]]; then
-  fail "Курсор MC должен стоять на папке сайта, а не на '${SITE_ENTRY}'. Перейдите в /var/www/<siteuser>/... и выберите папку сайта."
+SITE_PARENT_PATH="$(real_path "$SITE_PARENT")" || fail "${MSG[phpmyadmin.parent_failed]}"
+if [[ ! "$SITE_PARENT_PATH" =~ ^/var/www/([a-zA-Z0-9_][a-zA-Z0-9_-]*)/www(/.*)?$ ]]; then
+  fail "${MSG[phpmyadmin.select_site]}"
 fi
-
-SITE_PARENT_PATH="$(real_path "$SITE_PARENT")" || fail "Не удалось определить родительский путь сайта."
-SITE_PATH="$(real_path "${SITE_PARENT_PATH}/${SITE_ENTRY}")" || fail "Не удалось определить путь сайта."
-
-if [[ ! -d "$SITE_PATH" ]]; then
-  fail "Выбранный элемент не является папкой сайта: ${SITE_PARENT}/${SITE_ENTRY}"
+SITE_OWNER="${BASH_REMATCH[1]}"
+if ! SITE_PATH="$(real_path "$SITE_PARENT_PATH/$SITE_ENTRY")" || [[ ! -d "$SITE_PATH" ]]; then
+  fail "${MSG[phpmyadmin.site_failed]}" "$YELLOW$SITE_PARENT_PATH/$SITE_ENTRY$WHITE"
 fi
-
-case "$SITE_PATH" in
-  /var/www/*) ;;
-  *) fail "Папка сайта должна находиться внутри /var/www: ${SITE_PATH}" ;;
-esac
-
-if [[ "$SITE_PARENT_PATH" == "/var/www" ]]; then
-  fail "Выбрана папка пользователя, а не папка сайта. Перейдите внутрь /var/www/<siteuser>/... и выберите каталог сайта."
+if [[ "$SITE_PATH" != "$SITE_PARENT_PATH/"* ]]; then
+  fail "${MSG[phpmyadmin.invalid_site]}" "$YELLOW$SITE_PARENT_PATH$WHITE"
 fi
-
-SITE_OWNER="${SITE_PARENT_PATH#/var/www/}"
-SITE_OWNER="${SITE_OWNER%%/www*}"
-SITE_OWNER="${SITE_OWNER%%/*}"
-
-if [[ -z "$SITE_OWNER" || "$SITE_OWNER" == "$SITE_PARENT_PATH" ]]; then
-  fail "Не удалось определить пользователя сайта по пути: ${SITE_PARENT_PATH}"
-fi
-
 PMA_WEB_ROOT="$SITE_PATH"
 if [[ -n "$SITE_DOCUMENT_ROOT" ]]; then
-  if [[ "$SITE_ENTRY" == */* || "$SITE_PATH" != "$SITE_PARENT_PATH/"* ||
-    "$SITE_PARENT_PATH" != "/var/www/$SITE_OWNER/"* || "$SITE_DOCUMENT_ROOT" != /* ]] ||
+  if [[ "$SITE_DOCUMENT_ROOT" != /* ]] ||
     ! PMA_WEB_ROOT="$(real_path "$SITE_DOCUMENT_ROOT")" || [[ ! -d "$PMA_WEB_ROOT" ]] ||
     [[ "$PMA_WEB_ROOT" != "$SITE_PATH" && "$PMA_WEB_ROOT" != "$SITE_PATH/"* ]]; then
-    fail "DocumentRoot должен быть существующей папкой внутри выбранного сайта."
+    fail "${MSG[phpmyadmin.invalid_root]}"
   fi
 fi
 
-echo "Для уменьшения поверхности атаки рекомендуем DBeaver Community вместо phpMyAdmin."
-echo "Он работает на вашем компьютере и подключается к базе через SSH-туннель."
-echo "Так на сервере не нужен дополнительный веб-интерфейс управления базами данных."
-echo "Скачать: https://dbeaver.io/"
-echo
-
-printf 'Куда установить phpMyAdmin на сайте %b%s%b?\n' "$GREEN" "$SITE_ENTRY" "$WHITE"
+printf '%s\n' "${MSG[phpmyadmin.recommendation]}" "${MSG[phpmyadmin.tunnel]}" "${MSG[phpmyadmin.interface]}"
+printf -- "${MSG[phpmyadmin.download_link]}\n\n" "https://dbeaver.io/"
+printf -- "${MSG[phpmyadmin.destination]}\n" "$GREEN$SITE_ENTRY$WHITE"
 if [[ "$PMA_WEB_ROOT" != "$SITE_PATH" ]]; then
-  printf 'DocumentRoot сайта: %b%s%b\n' "$GREEN" "$PMA_WEB_ROOT" "$WHITE"
+  printf -- "${MSG[phpmyadmin.web_root]}\n" "$GREEN$PMA_WEB_ROOT$WHITE"
 fi
 echo
-echo "Рекомендуем выделить для phpMyAdmin отдельный сайт."
-echo "Если здесь уже работает CMS, используйте отдельную папку."
+printf '%s\n' "${MSG[phpmyadmin.separate_site]}" "${MSG[phpmyadmin.separate_folder]}"
 echo
-echo "Enter — выбрать папку pppma."
-echo "Другая папка — замените pppma нужным именем."
-echo "Установить прямо в DocumentRoot — очистите поле и нажмите Enter."
-echo "Отмена — замените имя на q и нажмите Enter."
-echo
-read -e -p $'\001\033[0m\002Имя папки: \001\033[0;32m\002' -i "pppma" PMA_NAME
-echo -e "${WHITE}"
+PMA_DEFAULT_FOLDER=pppma
+printf -- "${MSG[phpmyadmin.default_folder]}\n" "$GREEN$PMA_DEFAULT_FOLDER$WHITE"
+printf '%s\n' "${MSG[phpmyadmin.other_folder]}" "${MSG[phpmyadmin.root_hint]}"
+printf -- "${MSG[phpmyadmin.cancel_hint]}\n\n" "q"
+IFS= read -r -e -i "$PMA_DEFAULT_FOLDER" -p "${MSG[phpmyadmin.folder_prompt]} " PMA_NAME || exit 0
 
 case "${PMA_NAME,,}" in
-  q|й|quit|exit)
-    echo "Установка прервана"
-    pause_exit 1
+  q|й|quit|exit) cancel_install ;;
+  .|..|*/*|*[[:cntrl:]]*) fail "${MSG[phpmyadmin.invalid_folder]}" ;;
+  pma|phpmyadmin)
+    printf -- "${MSG[phpmyadmin.predictable]}\n\n" "$YELLOW$PMA_NAME$WHITE"
     ;;
 esac
-
-if [[ "$PMA_NAME" == "." || "$PMA_NAME" == ".." || "$PMA_NAME" == */* ]]; then
-  fail "Имя папки phpMyAdmin должно быть пустым или простым именем без '/'."
-fi
 
 PMA_PATH="${PMA_WEB_ROOT}${PMA_NAME:+/$PMA_NAME}"
-PMA_ROOT_INSTALL=0
-[[ -n "$PMA_NAME" ]] || PMA_ROOT_INSTALL=1
-if [[ -n "$SITE_DOCUMENT_ROOT" && -L "$PMA_PATH" ]]; then
-  fail "Папка phpMyAdmin должна находиться внутри DocumentRoot без символической ссылки."
+if [[ -L "$PMA_PATH" ]]; then
+  fail "${MSG[phpmyadmin.link]}"
+elif [[ -e "$PMA_PATH" && ! -d "$PMA_PATH" ]]; then
+  fail "${MSG[phpmyadmin.not_directory]}" "$YELLOW$PMA_PATH$WHITE"
 fi
 
-if [[ "$PMA_ROOT_INSTALL" -eq 1 ]]; then
-  if ! dir_is_empty "$PMA_PATH" && ! dir_is_pma "$PMA_PATH"; then
-    echo -e "${YELLOW}DocumentRoot не пуст:${WHITE} ${PMA_PATH}"
-    echo "Папка не похожа на установленный phpMyAdmin."
-    echo "Установка в корень может перезаписать файлы сайта."
-    echo "Если выбрать \"Очистить папку и продолжить\", все содержимое этой папки будет удалено."
-    vertical_menu "current" 2 0 30 "Очистить папку и продолжить" "Продолжить без очистки" "Прервать установку"
-    choice=$?
-
-    case "$choice" in
-      0)
-        clear_dir_contents "$PMA_PATH" || fail "Не удалось очистить папку сайта."
-        echo "Папка очищена."
-        ;;
-      1)
-        echo "Продолжаем без очистки папки."
-        ;;
-      *)
-        echo "Установка прервана"
-        pause_exit 1
-        ;;
-    esac
-    echo
-  fi
-elif [[ -d "$PMA_PATH" ]] && ! dir_is_empty "$PMA_PATH" && ! dir_is_pma "$PMA_PATH"; then
-  echo -e "${YELLOW}Папка не пуста:${WHITE} ${PMA_PATH}"
-  echo "Папка не похожа на установленный phpMyAdmin."
-  echo "Установка в эту папку может перезаписать файлы."
-  vertical_menu "current" 2 0 30 "Удалить папку и продолжить" "Продолжить без удаления" "Прервать установку"
-  choice=$?
-
-  case "$choice" in
-    0)
-      rm -rf "$PMA_PATH" || fail "Не удалось удалить папку ${PMA_PATH}."
-      echo "Папка удалена."
-      ;;
-    1)
-      echo "Продолжаем без удаления папки."
-      ;;
-    *)
-      echo "Установка прервана"
-      pause_exit 1
-      ;;
-  esac
-  echo
-fi
-
-case "${PMA_NAME,,}" in
-  pma|phpmyadmin)
-    echo -e "${YELLOW}Внимание:${WHITE} имя '${PMA_NAME}' легко угадать. Лучше выбрать нестандартное имя папки."
-    echo
-    ;;
-esac
-
+PMA_INSTALLED=0
+PMA_CONFIG_KEPT=0
+PMA_CLEAR=0
 PMA_CURRENT_VERSION=""
-if [[ -f "${PMA_PATH}/README" ]]; then
-  PMA_CURRENT_VERSION="$(sed -n 's/^Version \(.*\)$/\1/p' "${PMA_PATH}/README")"
+if [[ -f "$PMA_PATH/README" && -f "$PMA_PATH/config.sample.inc.php" ]]; then
+  PMA_CURRENT_VERSION="$(pma_version "$PMA_PATH")"
 fi
-
-echo -n "Установленная версия: "
 if [[ -n "$PMA_CURRENT_VERSION" ]]; then
-  echo "$PMA_CURRENT_VERSION"
-elif [[ -d "$PMA_PATH" && "$PMA_ROOT_INSTALL" -eq 0 ]]; then
-  echo "unknown version"
+  PMA_INSTALLED=1
+  printf -- "${MSG[phpmyadmin.current_version]}\n" "$GREEN$PMA_CURRENT_VERSION$WHITE"
 else
-  echo "not installed"
+  printf -- "${MSG[phpmyadmin.current_version]}\n" "${MSG[phpmyadmin.not_installed]}"
+  if [[ -d "$PMA_PATH" ]] && ! dir_is_empty "$PMA_PATH"; then
+    printf -- "${MSG[phpmyadmin.not_empty]}\n" "$YELLOW$PMA_PATH$WHITE"
+    printf '%s\n' "${MSG[phpmyadmin.not_pma]}" "${MSG[phpmyadmin.overwrite]}" "${MSG[phpmyadmin.clear_warning]}"
+    choice=0
+    vertical_menu current 2 0 30 "${MSG[phpmyadmin.clear]}" "${MSG[phpmyadmin.keep]}" "${MSG[common.stop_install]}" || choice=$?
+    case "$choice" in
+      0) PMA_CLEAR=1 ;;
+      1) ;;
+      *) cancel_install ;;
+    esac
+  fi
 fi
 
-TMP_ROOT="$(mktemp -d /tmp/rish-pma.XXXXXX)" || fail "Не удалось создать временную папку."
-trap 'rm -rf "$TMP_ROOT"' EXIT
-
+TMP_ROOT="$(mktemp -d /tmp/rish-pma.XXXXXX)" || fail "${MSG[common.temp_dir_failed]}"
+trap 'rm -rf -- "$TMP_ROOT"' EXIT
 PMA_VERSION=""
-PMA_ARCHIVE=""
 PMA_REINSTALL_CONFIRMED_VERSION=""
-PMA_ONLINE_ARCHIVE="${TMP_ROOT}/phpMyAdmin-online.tar.gz"
-ONLINE_VERSION_FILE="${TMP_ROOT}/version.txt"
+if ((PMA_INSTALLED)); then
+  printf -- "${MSG[phpmyadmin.backup_notice]}\n" "$YELLOW$PMA_PATH$WHITE"
+fi
+prepare_package
+printf -- "${MSG[phpmyadmin.available_version]}\n" "$GREEN$PMA_VERSION$WHITE"
 
-echo -n "Проверяем последнюю online-версию... "
-if download_text "$PMA_LATEST_VERSION_INFO_URL" "$ONLINE_VERSION_FILE"; then
-  PMA_VERSION="$(sed -n '1p' "$ONLINE_VERSION_FILE")"
-  if [[ "$PMA_VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
-    echo -e "${GREEN}${PMA_VERSION}${WHITE}"
-  else
-    PMA_VERSION=""
-    echo -e "${YELLOW}ответ не распознан${WHITE}"
-  fi
+PMA_ADDRESS="${SITE_ENTRY}${PMA_NAME:+/$PMA_NAME}"
+if [[ "$PMA_REINSTALL_CONFIRMED_VERSION" == "$PMA_VERSION" ]]; then
+  printf -- "${MSG[phpmyadmin.reinstalling]}\n" "$GREEN$PMA_ADDRESS$WHITE"
 else
-  echo -e "${YELLOW}недоступно${WHITE}"
-fi
-
-if [[ -n "$PMA_VERSION" ]]; then
-  confirm_same_version_reinstall "$PMA_VERSION"
-  echo -n "Загружаем phpMyAdmin ${PMA_VERSION}... "
-  if silent download_archive "$PMA_VERSION" "$PMA_ONLINE_ARCHIVE" && [[ -f "$PMA_ONLINE_ARCHIVE" ]]; then
-    PMA_ARCHIVE="$PMA_ONLINE_ARCHIVE"
-    echo "Done"
-  else
-    echo -e "${YELLOW}не удалось${WHITE}"
+  if ((PMA_CLEAR)); then
+    printf -- "${MSG[phpmyadmin.clear_confirm]}\n" "$YELLOW$PMA_PATH$WHITE"
   fi
+  printf -- "${MSG[phpmyadmin.confirm]}\n" "$GREEN$PMA_ADDRESS$WHITE"
+  vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}" || cancel_install
 fi
 
-if [[ -z "$PMA_ARCHIVE" ]]; then
-  PMA_ARCHIVE="$(latest_local_archive)" || fail "Online-загрузка недоступна, локальный архив phpMyAdmin в ${RISH_HOME}/templates не найден."
-  PMA_VERSION="$(archive_version "$PMA_ARCHIVE")"
-  echo -e "Используем локальный архив: ${YELLOW}$(basename "$PMA_ARCHIVE")${WHITE}"
+printf '%s ' "${MSG[phpmyadmin.configure]}"
+configure_pma || fail "${MSG[phpmyadmin.config_failed]}"
+printf '%s\n' "$GREEN${MSG[common.done]}$WHITE"
+if ((PMA_INSTALLED)); then
+  printf '%s\n' "${MSG[phpmyadmin.backup]}"
+  backup_pma || fail "${MSG[phpmyadmin.backup_failed]}"
 fi
 
-echo -e "Версия, доступная к установке: ${GREEN}${PMA_VERSION}${WHITE}"
-confirm_same_version_reinstall "$PMA_VERSION"
-
-if dir_is_pma "$PMA_PATH"; then
-  if [[ "$PMA_ROOT_INSTALL" -eq 1 ]]; then
-    echo "В DocumentRoot найдена установленная версия phpMyAdmin."
-  else
-    echo "В выбранной папке найдена установленная версия phpMyAdmin."
-  fi
-  echo "Текущая установка будет архивирована перед заменой файлов."
+# До подтверждения и успешной подготовки пакета ничего в папке сайта не меняем.
+if ((PMA_CLEAR || PMA_INSTALLED)); then
+  clear_dir_contents "$PMA_PATH" || fail "${MSG[phpmyadmin.clear_failed]}" "$RED$PMA_PATH$WHITE"
 fi
-
-if [[ -n "$PMA_REINSTALL_CONFIRMED_VERSION" && "$PMA_REINSTALL_CONFIRMED_VERSION" == "$PMA_VERSION" ]]; then
-  echo -e "Переустанавливаем phpMyAdmin по адресу ${GREEN}${SITE_ENTRY}${PMA_NAME:+/${PMA_NAME}}${WHITE}."
-else
-  echo -e "Ставим phpMyAdmin по адресу ${GREEN}${SITE_ENTRY}${PMA_NAME:+/${PMA_NAME}}${WHITE}?"
-
-  if [[ "$PMA_ROOT_INSTALL" -eq 1 ]] && ! dir_is_empty "$PMA_PATH" && ! dir_is_pma "$PMA_PATH"; then
-    echo -e "${YELLOW}Внимание:${WHITE} установка в DocumentRoot может перезаписать одноименные файлы."
-  fi
-
-  if ! vertical_menu "current" 2 0 5 "Да" "Нет"; then
-    echo "Установка прервана"
-    pause_exit 1
-  fi
+printf -- "${MSG[phpmyadmin.installing]}\n" "$GREEN$PMA_PATH$WHITE"
+cp -a -- "$EXTRACT_DIR/." "$PMA_PATH/" || fail "${MSG[phpmyadmin.install_failed]}" "$RED$PMA_PATH$WHITE"
+if ((PMA_CONFIG_KEPT)); then
+  printf -- "${MSG[phpmyadmin.config_kept]}\n" "$GREEN$PMA_PATH/config.inc.php$WHITE"
 fi
-
-BLOWFISH_SECRET="$(tr -dc 'A-Za-z0-9' < /dev/urandom | dd bs=1 count=32 2>/dev/null)"
-EXTRACT_DIR="${TMP_ROOT}/extract"
-mkdir -p "$EXTRACT_DIR" || fail "Не удалось создать временную папку распаковки."
-
-if [[ "$PMA_ROOT_INSTALL" -eq 1 ]]; then
-  install_to_root "$PMA_ARCHIVE" "$PMA_PATH" "${PMA_WEB_ROOT%/*}" "${PMA_WEB_ROOT##*/}" "$EXTRACT_DIR" ||
-    fail "Установка phpMyAdmin в DocumentRoot не выполнена."
-else
-  install_to_subdir "$PMA_ARCHIVE" "$PMA_PATH" "$PMA_WEB_ROOT" "$PMA_NAME" "$EXTRACT_DIR" "$SITE_PATH" ||
-    fail "Установка phpMyAdmin не выполнена."
-fi
-
-echo -n "Настраиваем... "
-if configure_pma "$PMA_PATH" "$SITE_OWNER" "$BLOWFISH_SECRET"; then
-  echo "Done"
-else
-  echo "Ошибка"
-  fail "Не удалось настроить phpMyAdmin."
-fi
-
-echo "Установка завершена"
+printf '%s\n' "${MSG[phpmyadmin.complete]}"
 pause_exit 0
