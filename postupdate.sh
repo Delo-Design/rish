@@ -36,35 +36,6 @@ source /root/rish/scripts/dns_management.sh
 source /root/rish/scripts/install_rclone.sh
 source /root/rish/scripts/epel.sh
 source /root/rish/scripts/server_common.sh
-LocalServer="${LocalServer:-false}"
-# Функция для сравнения версий (%%s нужен для макроподстановки mc.menu)
-
-UpdateMcMenu() {
-  local menu_template="/root/rish/templates/mc.menu"
-  local local_menu_template="/root/rish/templates/mc.menu.local"
-  local menu_target="/etc/mc/mc.menu"
-  local v
-
-  if [[ ! -f "$menu_template" ]]; then
-    echo -e "${YELLOW}Шаблон меню ${menu_template} не найден, пропускаю обновление MC menu.${WHITE}"
-    return 0
-  fi
-
-  cp "$menu_template" "$menu_target" || return 1
-
-  if [[ "$LocalServer" == "true" ]]; then
-    if [[ -f "$local_menu_template" ]]; then
-      cat "$local_menu_template" >> "$menu_target" || return 1
-    else
-      echo -e "${YELLOW}Локальный шаблон меню ${local_menu_template} не найден.${WHITE}"
-    fi
-  fi
-
-  v=$(tr -d '\r' < /root/rish/version | awk '{$1=$1;print}')
-  sed -i "s/{VER}/$v/g" "$menu_target" || return 1
-  rish_refresh_mc_menu_server_ip "$menu_target" >/dev/null || return 1
-  echo -e "Меню Midnight Commander ${GREEN}обновлено${WHITE}."
-}
 
 # Удаление устаревшего обработчика конфигурации Joomla
 rm -f -- /root/rish/scripts/cms_database_config.php
@@ -225,10 +196,7 @@ if ! check_step "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"; then
 fi
 
 # Обновление меню Midnight Commander
-if ! UpdateMcMenu; then
-  echo -e "${RED}Ошибка:${WHITE} не удалось обновить меню Midnight Commander."
-  exit 1
-fi
+bash /root/rish/scripts/mc_menu.sh || exit 1
 
 Install() {
   if ! rpm -q "$@" >/dev/null 2>&1; then

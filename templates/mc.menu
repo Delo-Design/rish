@@ -1,44 +1,44 @@
 shell_patterns=0
 
-1  Архивы и импорт БД
+1  {mc.archives}
   bash /root/rish/archive.sh "%f" "%d"
 
 + t r & f ^cron_
-k  Восстановить CRON
+k  {mc.restore_cron}
   bash /root/rish/archive.sh --restore-cron "%f" "%d"
 
-2  Управление сайтом
+2  {mc.site}
   bash /root/rish/scripts/site_manager.sh "%f" "%d"
 
-3  Базы данных
+3  {mc.databases}
   bash /root/rish/scripts/database_manager.sh "%d" "%f"
 
-4  Firewall / блокировки IP
+4  {mc.firewall}
   bash /root/rish/scripts/firewall_management.sh menu-from-mc "%d" "%f"
 
-5  Управление сервером
+5  {mc.server}
   bash /root/rish/scripts/server_management.sh
 
-6  Пользователи сервера
+6  {mc.users}
   r=$(pwd)
   bash /root/rish/scripts/user_management.sh "%d" "%f"
   if ! cd "$r" 2>/dev/null; then
     cd /var/www || cd /
   fi
 
-7  Oбнoвлeниe/прoверкa RISH {VER}
+7  {mc.update} {VER}
   bash /root/rish/update.sh
 
-8  Статистика сайтов сервера
+8  {mc.stats}
     source /root/rish/scripts/checkip.sh
     source /root/rish/windows.sh
     CheckIP
 
-9  Бэкaпы (peзepвноe кoпиpoвaниe)
+9  {mc.backups}
     bash /root/rish/backup2.sh --mc %f %d
 
-   IP сервера  {SERVER_IP}
+   {mc.ip}  {SERVER_IP}
   bash -c 'source /root/rish/scripts/server_common.sh && rish_show_mc_menu_server_ip "$1"' -- %m
 
-0  Клонирование сайта
+0  {mc.clone}
   bash /root/rish/scripts/clonesite.sh

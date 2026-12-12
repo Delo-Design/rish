@@ -1453,16 +1453,7 @@ EOF
   if ! check_step "$STEP"; then
     mkdir -p ~/.config/mc
     cd "${RISH_HOME}" || exit 1
-    if [[ -e "${RISH_HOME}/templates/mc.menu" ]]; then
-      rm /etc/mc/mc.menu
-      cp "${RISH_HOME}/templates/mc.menu" /etc/mc/mc.menu
-      if ${LocalServer}; then
-        cat "${RISH_HOME}/templates/mc.menu.local" >> /etc/mc/mc.menu
-      fi
-      rish_refresh_mc_menu_server_ip /etc/mc/mc.menu >/dev/null || exit 1
-    fi
-    v=$(tr -d '\r' < /root/rish/version | awk '{$1=$1;print}')
-    sed -i "s/{VER}/$v/g" /etc/mc/mc.menu
+    bash "${RISH_HOME}/scripts/mc_menu.sh" || exit 1
     mark_step_completed "$STEP"
   fi
 

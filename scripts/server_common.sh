@@ -8,7 +8,7 @@ rish_refresh_mc_menu_server_ip() {
   local menu_file="$1" server_ip menu_row line_number current_value replacement
 
   server_ip=$(ip route get 1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }') || server_ip=""
-  [[ "$server_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || server_ip="не определён"
+  [[ "$server_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || server_ip="${MSG[mc.ip_unknown]}"
   printf '%s\n' "$server_ip"
 
   # The entry title precedes its command and ends with two spaces and the value.
@@ -35,14 +35,22 @@ rish_refresh_mc_menu_server_ip() {
 }
 
 rish_show_mc_menu_server_ip() {
-  local server_ip refresh_failed=0
+  local RISH_HOME RISH_LANG=ru server_ip refresh_failed=0
+  RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    source "$RISH_HOME/rish_config.sh" || return 1
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" || return 1
+  rish_load_messages common || return 1
+  rish_load_messages mc_menu || return 1
+
   server_ip=$(rish_refresh_mc_menu_server_ip "$1") || refresh_failed=1
   clear
-  printf 'IP сервера: \033[0;33m%s\033[0m\n' "$server_ip"
+  printf '%s: \033[0;33m%s\033[0m\n' "${MSG[mc.ip]}" "$server_ip"
   if ((refresh_failed)); then
-    printf 'Не удалось обновить строку с IP в меню.\n'
+    printf '%s\n' "${MSG[mc.ip_error]}"
   fi
-  printf '\nНажмите Enter\n'
+  printf '\n%s\n' "${MSG[common.press_enter]}"
   read -r _
 }
 
