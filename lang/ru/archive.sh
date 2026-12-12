@@ -142,3 +142,5 @@ MSG[archive.companion_kept]='Парный файл %s уже существуе�
 MSG[archive.companion_save_failed]='Основной архив сохранён. Не удалось сохранить парный архив %s.'
 MSG[archive.companion_saved]='Парный архив расшифрован и сохранён в %s.'
 MSG[archive.remove_plain]='Удалите расшифрованные архивы с сервера, когда они больше не понадобятся.'
+
+MSG[archive.cron_usage]='Использование: bash %s --restore-cron <имя архива> <родительский каталог>'

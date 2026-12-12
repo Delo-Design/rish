@@ -783,6 +783,14 @@ function inspect_tar_archive_entries() {
 }
 
 
+# Имя создаётся в backup2.sh. В зашифрованном варианте проверяем его без суффикса .age.
+CRON_ARCHIVE_PATTERN='^cron_(.+)_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}\.tar\.gz$'
+CRON_USER_PATTERN='^[A-Za-z0-9_][A-Za-z0-9_.-]*[$]?$'
+
+is_cron_archive() {
+  [[ "$1" =~ $CRON_ARCHIVE_PATTERN && "${BASH_REMATCH[1]}" =~ $CRON_USER_PATTERN ]]
+}
+
 restore_cron() (
   local archive_path="$1"
   local decrypt_identity="${2:-}"
@@ -790,34 +798,46 @@ restore_cron() (
   local temp_dir new_cron current_cron latest_cron cron_error install_cron user_path candidate target_user
   local choice action_choice default_index current_exists cron_exists=0
   local -a users=() menu_items=()
+  # Контекст передаётся в restore_source_tar по имени переменной.
+  # shellcheck disable=SC2034
+  local -A cron_source=([kind]=file [tar]="$archive_path" [identity]="$decrypt_identity")
+
+  rish_load_messages cron || return 1
 
   if [[ "$(id -u)" != "0" ]]; then
-    echo -e "Восстановление CRON доступно только пользователю ${YELLOW}root${WHITE}."
+    printf -- "${MSG[cron.root_only]}\n" "${YELLOW}root$WHITE" >&2
     return 1
   fi
   if [[ ! -f "$archive_path" ]]; then
-    echo -e "Файл архива ${RED}не найден${WHITE}."
+    printf -- "${MSG[common.file_missing]}\n" "$RED$archive_path$WHITE" >&2
     return 1
   fi
 
-  filename="$(basename "$archive_path")"
+  filename="${archive_path##*/}"
   logical_filename="$filename"
   if [[ -n "$decrypt_identity" && "$filename" == *.age ]]; then
     logical_filename="${filename%.age}"
   fi
-  if [[ ! "$logical_filename" =~ ^cron_(.+)_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}\.tar\.gz$ ]]; then
-    echo -e "Ожидается архив ${YELLOW}cron_<user>_<YYYY-MM-DD_HH-MM>.tar.gz${WHITE} (или .tar.gz.age)."
+  if [[ ! "$logical_filename" =~ $CRON_ARCHIVE_PATTERN ]]; then
+    printf -- "${MSG[cron.restore.format]}\n" "${YELLOW}cron_<user>_<YYYY-MM-DD_HH-MM>.tar.gz$WHITE" .age >&2
     return 1
   fi
   source_user="${BASH_REMATCH[1]}"
-  if [[ ! "$source_user" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*[$]?$ ]]; then
-    echo -e "Имя пользователя в архиве ${RED}некорректно${WHITE}."
+  if [[ ! "$source_user" =~ $CRON_USER_PATTERN ]]; then
+    printf '%s\n' "${MSG[cron.restore.invalid_user]}" >&2
+    return 1
+  fi
+  if ! command -v crontab >/dev/null 2>&1; then
+    printf -- "${MSG[common.command_missing]}\n" crontab >&2
     return 1
   fi
   cron_entry="crontab_${source_user}.txt"
 
   umask 077
-  temp_dir="$(mktemp -d)" || return 1
+  temp_dir="$(mktemp -d)" || {
+    printf '%s\n' "${MSG[common.temp_dir_failed]}" >&2
+    return 1
+  }
   trap 'rm -rf -- "$temp_dir"' EXIT
   trap 'exit 130' INT
   trap 'exit 129' HUP
@@ -826,17 +846,6 @@ restore_cron() (
   current_cron="${temp_dir}/current-crontab.txt"
   latest_cron="${temp_dir}/latest-crontab.txt"
   cron_error="${temp_dir}/crontab-error.txt"
-
-  read_cron_archive() {
-    local tar_mode="$1"
-    shift
-    if [[ -n "$decrypt_identity" ]]; then
-      (set -o pipefail; age -d -i "$decrypt_identity" "$archive_path" 2>/dev/null \
-        | LC_ALL=C tar "$tar_mode" - "$@")
-    else
-      LC_ALL=C tar "$tar_mode" "$archive_path" "$@"
-    fi
-  }
 
   read_current_cron() {
     local output_file="$1"
@@ -852,23 +861,23 @@ restore_cron() (
     if [[ "$cron_status" -eq 1 && "$(cat "$cron_error")" == "no crontab for ${target_user}" && ! -s "$output_file" ]]; then
       return 0
     fi
-    echo -e "Не удалось ${RED}прочитать текущий CRON${WHITE} пользователя ${YELLOW}${target_user}${WHITE}. Восстановление прервано."
-    cat -- "$cron_error"
+    printf -- "${MSG[cron.read_error]}\n" "$YELLOW$target_user$WHITE" >&2
+    cat -- "$cron_error" >&2
     return 1
   }
 
-  if ! archive_entries="$(read_cron_archive -tzf)" ||
-    ! archive_details="$(read_cron_archive -tvzf)"; then
-    echo -e "Не удалось ${RED}прочитать архив CRON${WHITE}. Проверьте архив и ключ расшифрования."
+  if ! archive_entries="$(restore_source_tar cron_source -tf)" ||
+    ! archive_details="$(restore_source_tar cron_source -tvf)"; then
+    printf -- "${MSG[archive.invalid_tar]}\n" "$YELLOW$filename$WHITE" >&2
     return 1
   fi
   # Только один обычный файл в корне: без каталогов, ссылок и дополнительных записей.
   if [[ "$archive_entries" != "$cron_entry" || "$archive_details" != -* || "$archive_details" == *$'\n'* ]]; then
-    echo -e "Архив должен содержать единственный обычный файл ${YELLOW}${cron_entry}${WHITE}."
+    printf -- "${MSG[cron.restore.layout]}\n" "$YELLOW$cron_entry$WHITE" >&2
     return 1
   fi
-  if ! read_cron_archive -xOzf -- "$cron_entry" > "$new_cron" || [[ ! -s "$new_cron" ]]; then
-    echo -e "Не удалось извлечь ${RED}непустой файл CRON${WHITE} из архива."
+  if ! restore_source_tar cron_source -xOf -- "$cron_entry" > "$new_cron" || [[ ! -s "$new_cron" ]]; then
+    printf -- "${MSG[cron.restore.extract_failed]}\n" "$RED$cron_entry$WHITE" >&2
     return 1
   fi
 
@@ -882,7 +891,7 @@ restore_cron() (
   for user_path in /home/* /var/spool/cron/*; do
     [[ -d "$user_path" || -f "$user_path" ]] || continue
     candidate="${user_path##*/}"
-    if [[ "$candidate" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*[$]?$ ]] &&
+    if [[ "$candidate" =~ $CRON_USER_PATTERN ]] &&
       id -u "$candidate" >/dev/null 2>&1 && [[ " ${users[*]} " != *" ${candidate} "* ]]; then
       users+=("$candidate")
     fi
@@ -892,18 +901,19 @@ restore_cron() (
     if [[ "$candidate" == "$source_user" ]]; then
       default_index=${#menu_items[@]}
     fi
-    menu_items+=("Восстановить CRON для ${candidate}")
+    menu_items+=("$(printf -- "${MSG[cron.restore.target]}" "$candidate")")
   done
-  menu_items+=("Отмена")
+  menu_items+=("${MSG[common.cancel]}")
 
-  echo -e "Архив CRON пользователя ${YELLOW}${source_user}${WHITE}: ${GREEN}${filename}${WHITE}"
-  if ! id -u "$source_user" >/dev/null 2>&1; then
-    echo -e "Пользователь ${YELLOW}${source_user}${WHITE} отсутствует. Выберите другого пользователя или отмените восстановление."
+  printf -- "${MSG[cron.restore.source]}\n" "$YELLOW$source_user$WHITE" "$GREEN$filename$WHITE"
+  if ((default_index == ${#users[@]})); then
+    printf -- "${MSG[common.user_missing]}\n" "$YELLOW$source_user$WHITE"
+    printf '%s\n' "${MSG[cron.restore.choose_other]}"
   fi
   vertical_menu "current" 2 12 50 "default=${default_index}" "${menu_items[@]}"
   choice=$?
   if ((choice == 255 || choice >= ${#users[@]})); then
-    echo -e "Восстановление CRON ${YELLOW}отменено${WHITE}."
+    printf '%s\n' "${MSG[common.action_cancelled]}"
     return 0
   fi
   target_user="${users[$choice]}"
@@ -911,36 +921,33 @@ restore_cron() (
   current_exists=$cron_exists
 
   echo
-  echo -e "Задания из архива (пользователь ${YELLOW}${source_user}${WHITE}):"
-  cat -- "$new_cron"
-  echo
-  printf '    │\n    ▼\n\n'
-  echo -e "Текущие задания cron (пользователь ${YELLOW}${target_user}${WHITE}):"
+  printf -- "${MSG[cron.restore.archived]}\n" "$YELLOW$source_user$WHITE"
+  cat -- "$new_cron" || return 1
+  printf '\n    │\n    ▼\n\n'
+  printf -- "${MSG[cron.restore.current]}\n" "$YELLOW$target_user$WHITE"
   if [[ -s "$current_cron" ]]; then
-    cat -- "$current_cron"
+    cat -- "$current_cron" || return 1
   elif ((current_exists == 1)); then
-    echo "Crontab пуст."
+    printf '%s\n' "${MSG[cron.restore.empty]}"
   else
-    echo "Crontab не создан."
+    printf '%s\n' "${MSG[cron.restore.absent]}"
   fi
   echo
-  vertical_menu "current" 2 0 50 "default=2" \
-    "Заменить текущие задания архивными" \
-    "Добавить архивные в конец текущих" \
-    "Отмена"
+  vertical_menu current 2 0 50 default=2 \
+    "${MSG[cron.restore.replace]}" "${MSG[cron.restore.append]}" "${MSG[common.cancel]}"
   action_choice=$?
   if ((action_choice != 0 && action_choice != 1)); then
-    echo -e "Восстановление CRON ${YELLOW}отменено${WHITE}."
+    printf '%s\n' "${MSG[common.action_cancelled]}"
     return 0
   fi
   if ! id -u "$target_user" >/dev/null 2>&1; then
-    echo -e "Пользователь ${RED}${target_user}${WHITE} больше не существует. Восстановление прервано."
+    printf -- "${MSG[common.user_missing]}\n" "$RED$target_user$WHITE" >&2
     return 1
   fi
 
   read_current_cron "$latest_cron" || return 1
   if ((cron_exists != current_exists)) || ! cmp -s -- "$current_cron" "$latest_cron"; then
-    echo -e "Текущий CRON пользователя ${YELLOW}${target_user}${WHITE} изменился после показа. Повторите восстановление для просмотра актуальных заданий."
+    printf -- "${MSG[cron.restore.changed]}\n" "$YELLOW$target_user$WHITE" >&2
     return 1
   fi
 
@@ -948,19 +955,19 @@ restore_cron() (
   if ((action_choice == 1)) && [[ -s "$current_cron" ]]; then
     install_cron="${temp_dir}/merged-crontab.txt"
     if ! { cat -- "$current_cron" && printf '\n' && cat -- "$new_cron"; } > "$install_cron"; then
-      echo -e "Не удалось ${RED}объединить задания CRON${WHITE}. Восстановление прервано."
+      printf '%s\n' "${MSG[cron.restore.merge_failed]}" >&2
       return 1
     fi
   fi
 
   if ! id -u "$target_user" >/dev/null 2>&1 || ! crontab -u "$target_user" "$install_cron"; then
-    echo -e "Не удалось ${RED}восстановить CRON${WHITE} пользователя ${YELLOW}${target_user}${WHITE}."
+    printf -- "${MSG[cron.restore.install_failed]}\n" "$RED$target_user$WHITE" >&2
     return 1
   fi
   if ((action_choice == 1)); then
-    echo -e "Задания из архива добавлены в CRON пользователя ${GREEN}${target_user}${WHITE}."
+    printf -- "${MSG[cron.restore.appended]}\n" "$GREEN$target_user$WHITE"
   else
-    echo -e "CRON пользователя ${GREEN}${target_user}${WHITE} заменён заданиями из архива."
+    printf -- "${MSG[cron.restore.replaced]}\n" "$GREEN$target_user$WHITE"
   fi
 )
 
@@ -1856,7 +1863,7 @@ function extract() {
 
   # Список действий
   local options=()
-  if [[ "$filename" == cron_* ]]; then
+  if is_cron_archive "$logical_filename"; then
     options+=("restore_cron::${MSG[archive.restore_cron]}")
   fi
   if [[ "$ext" == "tar.gz" ]]; then
@@ -2029,17 +2036,21 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     shift
   fi
   if [[ $# -ne 2 || -z "$1" || -z "$2" || "$1" == */* ]]; then
-    printf -- "${MSG[archive.usage]}\n" "${0##*/}" >&2
+    if [[ "$requested_action" == restore_cron ]]; then
+      printf -- "${MSG[archive.cron_usage]}\n" "${0##*/}" >&2
+    else
+      printf -- "${MSG[archive.usage]}\n" "${0##*/}" >&2
+    fi
     exit 1
   fi
   fullpath="$2/$1"
 
   if [[ "$requested_action" == "restore_cron" ]]; then
     if [[ ! -f "$fullpath" ]]; then
-      echo -e "Файл архива ${RED}не найден${WHITE}."
+      printf -- "${MSG[common.file_missing]}\n" "$RED$fullpath$WHITE" >&2
       restore_status=1
     else
-      if [[ "$fullpath" == *.age ]]; then
+      if [[ "$1" == *.age ]] && is_cron_archive "${1%.age}"; then
         decrypt_age_archive "$fullpath" "restore_cron"
       else
         restore_cron "$fullpath"

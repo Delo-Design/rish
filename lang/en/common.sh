@@ -120,3 +120,5 @@ MSG[common.overwrite]='Overwrite'
 MSG[common.passphrase_hidden]='The passphrase will not appear as you type.'
 MSG[common.blank_cancel]='To cancel, press %s on a blank line.'
 MSG[common.mode_failed]='Could not set permissions to %s for %s.'
+
+MSG[common.user_missing]='User %s was not found.'

@@ -120,3 +120,5 @@ MSG[common.overwrite]='Перезаписать'
 MSG[common.passphrase_hidden]='При вводе пароля символы не отображаются.'
 MSG[common.blank_cancel]='Для отмены нажмите %s на пустой строке.'
 MSG[common.mode_failed]='Не удалось установить права %s для %s.'
+
+MSG[common.user_missing]='Пользователь %s не найден.'
