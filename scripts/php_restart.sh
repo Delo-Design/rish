@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-source /root/rish/windows.sh
-source /root/rish/php_helpers.sh
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
+
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+WHITE=$'\033[0m'
+YELLOW=$'\033[0;33m'
 
 php_fpm_status_dot() {
   local active_state="$1"
@@ -51,32 +50,56 @@ show_all_php_fpm_statuses() {
   done
 }
 
+php_fpm_restart_version() {
+  local version="$1"
+  local service="${version}-php-fpm"
+
+  if ! "/opt/remi/${version}/root/usr/sbin/php-fpm" -t; then
+    printf -- "\n${MSG[php.fpm.config_error]}\n" "${RED}${version}${WHITE}"
+    printf '%s\n\n' "${MSG[php.fpm.not_restarted]}"
+    systemctl status "$service"
+  elif systemctl restart "$service"; then
+    printf -- "${MSG[php.fpm.restart_success]}\n\n" "${GREEN}${version}${WHITE}"
+  else
+    printf -- "\n${MSG[php.fpm.restart_error]}\n\n" "${RED}${service}${WHITE}"
+  fi
+}
+
 php_restart() {
+  local RISH_HOME RISH_LANG=ru
   local versions
-  local version
+  local version label
   local menu_items=()
   local choice
   local length
+
+  RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
+  if [[ -f "${RISH_HOME}/rish_config.sh" ]]; then
+    source "${RISH_HOME}/rish_config.sh" || return 1
+  fi
+  source "${RISH_HOME}/scripts/i18n.sh" || return 1
+  rish_load_messages php_fpm || return 1
+  source "${RISH_HOME}/windows.sh" || return 1
+  source "${RISH_HOME}/php_helpers.sh" || return 1
 
   while true; do
     clear
     mapfile -t versions < <(get_installed_php_versions)
 
-    menu_items=("Статус всех php-fpm" "Перезапустить все установленные php-fpm")
+    menu_items=("${MSG[php.fpm.status_all]}" "${MSG[php.fpm.restart_all]}")
 
-    # Добавляем префикс и суффикс к каждой версии для создания пунктов меню
     for version in "${versions[@]}"; do
-      menu_items+=("Перезапустить $version-php-fpm")
+      printf -v label -- "${MSG[php.fpm.restart_one]}" "${version}-php-fpm"
+      menu_items+=("$label")
     done
 
-    # Добавляем проверку статуса
     for version in "${versions[@]}"; do
-      menu_items+=("Проверить статус $version-php-fpm")
+      printf -v label -- "${MSG[php.fpm.status_one]}" "${version}-php-fpm"
+      menu_items+=("$label")
     done
 
-    menu_items+=("Выйти")
+    menu_items+=("${MSG[php.fpm.exit]}")
 
-    # Вывод всех пунктов меню для проверки
     vertical_menu "center" "center" 0 10 "${menu_items[@]}"
     choice=$?
     if ((choice == 255)); then
@@ -85,31 +108,15 @@ php_restart() {
     clear
     if ((choice == 0)); then
       show_all_php_fpm_statuses versions
-      vertical_menu "current" 2 0 5 "Нажмите Enter"
+      vertical_menu "current" 2 0 5 "${MSG[php.fpm.press_enter]}"
       continue
     fi
     if ((choice == 1)); then
       # Перезапуск всех версий
       for version in "${versions[@]}"; do
-        if /opt/remi/${version}/root/usr/sbin/php-fpm -t; then
-          if systemctl restart "${version}-php-fpm"; then
-            echo -e "Версия ${GREEN}${version}${WHITE} корректно перезапущена."
-            echo
-          else
-            echo
-            echo -e "Ошибка при перезапуске ${RED}${version}-php-fpm${WHITE}. Проверьте журналы для диагностики."
-            echo
-          fi
-
-        else
-          echo
-          echo -e "Версия ${RED}${version}${WHITE} имеет проблемы в конфигурационных файлах."
-          echo -e "Сервис ${RED}не был перезапущен${WHITE} и продолжает работать."
-          echo
-          systemctl status "${version}-php-fpm"
-        fi
+        php_fpm_restart_version "$version"
       done
-      vertical_menu "current" 2 0 5 "Нажмите Enter"
+      vertical_menu "current" 2 0 5 "${MSG[php.fpm.press_enter]}"
       continue
     fi
     length=${#versions[@]}
@@ -119,29 +126,12 @@ php_restart() {
     if ((choice < length + 2)); then
       # Пункты меню для перезапуска
       version=${versions[${choice} - 2]}
-      if /opt/remi/${version}/root/usr/sbin/php-fpm -t; then
-        if systemctl restart "${version}-php-fpm"; then
-          echo -e "Версия ${GREEN}${version}${WHITE} корректно перезапущена."
-          echo
-        else
-          echo
-          echo -e "Ошибка при перезапуске ${RED}${version}-php-fpm${WHITE}. Проверьте журналы для диагностики."
-          echo
-        fi
-
-      else
-        echo
-        echo -e "Версия ${RED}${version}${WHITE} имеет проблемы в конфигурационных файлах."
-        echo -e "Сервис ${RED}не был перезапущен${WHITE} и продолжает работать."
-        echo
-        systemctl status "${version}-php-fpm"
-      fi
+      php_fpm_restart_version "$version"
     else
       version=${versions[${choice} - $length - 2]}
       systemctl status "${version}-php-fpm"
-
     fi
-    vertical_menu "current" 2 0 5 "Нажмите Enter"
+    vertical_menu "current" 2 0 5 "${MSG[php.fpm.press_enter]}"
   done
 }
 

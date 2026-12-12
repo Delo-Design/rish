@@ -5,6 +5,8 @@
 
 # Initialized by rish_initialize_split_screen from server_common.sh.
 declare -g rim columns lines
+# Меню доступно и при отсутствии каталога отдельного модуля.
+declare -A MSG
 
 rish_server_management_print_services() {
   local installed
@@ -40,6 +42,12 @@ rish_server_management_refresh() {
 
 rish_server_management_open_module() {
   local module_path="${RISH_HOME}/scripts/$1"
+  local missing='Модуль не найден или недоступен: %s'
+  local prompt="Нажмите Enter"
+  if [[ "$1" == php_restart.sh ]]; then
+    missing="${MSG[php.fpm.module_missing]:-$missing}"
+    prompt="${MSG[php.fpm.press_enter]:-$prompt}"
+  fi
   shift
 
   local pause_on_error=0
@@ -51,10 +59,10 @@ rish_server_management_open_module() {
   RemoveRim
   clear
   if [[ ! -r "$module_path" ]]; then
-    printf 'Модуль не найден или недоступен: %s\n' "$module_path" >&2
-    vertical_menu "current" 2 0 5 "Нажмите Enter"
+    printf -- "${missing}\n" "$module_path" >&2
+    vertical_menu "current" 2 0 5 "$prompt"
   elif ! bash "$module_path" "$@" && ((pause_on_error)); then
-    vertical_menu "current" 2 0 5 "Нажмите Enter"
+    vertical_menu "current" 2 0 5 "$prompt"
   fi
   rish_server_management_refresh
 }
@@ -64,7 +72,7 @@ ServerManagementMenu() {
   local choice=0
   local -a options=("Статус и перезапуск Apache"
     "TCP-соединения и перегрузка портов"
-    "Статус и перезапуск PHP-FPM"
+    "${MSG[php.fpm.title]:-PHP-FPM}"
     "Статус и перезапуск MariaDB"
     "Управление TLS"
     "Управление CRON"
@@ -89,7 +97,7 @@ ServerManagementMenu() {
       rish_server_management_open_module tcp_diagnostics.sh pause-on-error || return 1
       ;;
     2)
-      rish_server_management_open_module php_restart.sh || return 1
+      rish_server_management_open_module php_restart.sh pause-on-error || return 1
       ;;
     3)
       rish_server_management_open_module mariadb_restart.sh || return 1
@@ -344,6 +352,7 @@ rish_server_management_cleanup() {
 rish_server_management_main() {
   local context_directory="$PWD"
   local config_file dns_migration_status
+  local RISH_LANG=ru
 
   RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
   export RISH_HOME
@@ -366,6 +375,10 @@ rish_server_management_main() {
   source "$config_file" || return 1
   LocalServer="${LocalServer:-false}"
 
+  # При неполной установке ошибку покажет сам модуль при открытии.
+  if ! source "${RISH_HOME}/scripts/i18n.sh" || ! rish_load_messages php_fpm; then
+    MSG=()
+  fi
   source "${RISH_HOME}/windows.sh" || return 1
   source "${RISH_HOME}/scripts/server_common.sh" || return 1
   source "${RISH_HOME}/php_helpers.sh" || return 1

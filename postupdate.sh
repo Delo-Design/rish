@@ -15,7 +15,19 @@ YELLOW='\033[0;33m'
 version_gt() {
   test "$(printf '%s\n' "$@" | sort -V | head -n 1)" != "$1"
 }
-source /root/rish/rish_config.sh
+
+# Проверяем настройку в самом конфиге, даже если RISH_LANG задан в окружении.
+unset RISH_LANG
+if ! source /root/rish/rish_config.sh; then
+  echo "Ошибка загрузки конфигурации RISH." >&2
+  exit 1
+fi
+
+if [[ ! -v RISH_LANG ]]; then
+  RISH_LANG=ru
+  printf '\nRISH_LANG=%s\n' "$RISH_LANG" >> /root/rish/rish_config.sh || exit 1
+fi
+
 source /root/rish/php_helpers.sh
 source /root/rish/scripts/ssh_authentication.sh
 source /root/rish/scripts/cron_access.sh

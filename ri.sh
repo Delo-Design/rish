@@ -141,9 +141,14 @@ add_var_if_not_exists() {
     local var_name="$1"
     local var_value="$2"
     if ! grep -P "^\s*${var_name}\s*=" "$config_file" > /dev/null 2>&1; then
+        if [[ -s "$config_file" && -n "$(tail -c 1 "$config_file")" ]]; then
+            var_value="\n${var_value}"
+        fi
         echo -e "$var_value" >> "$config_file"
     fi
 }
+
+add_var_if_not_exists "RISH_LANG" "RISH_LANG=ru"
 
 SYSTEM_UPDATE_MARKER="/run/rish/system-update-performed"
 EARLY_REBOOT_REASONS=()
