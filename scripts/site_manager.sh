@@ -5,8 +5,8 @@ site_manager_is_site_name() {
 }
 
 site_manager_message() {
-  printf '%b\n' "$1"
-  vertical_menu "current" 2 0 5 "Нажмите Enter"
+  printf '%s\n' "$1"
+  vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
 }
 
 site_manager_user_is_available() {
@@ -24,7 +24,7 @@ site_manager_user_is_available() {
 }
 
 site_manager_choose_user() {
-  local user choice page_start=0 page_end previous_index next_index cancel_index
+  local user label choice page_start=0 page_end previous_index next_index cancel_index
   local -a users=()
   local -a labels=()
 
@@ -38,31 +38,34 @@ site_manager_choose_user() {
 
   clear
   if ((${#users[@]} == 0)); then
-    site_manager_message "Нет доступных пользователей для размещения сайта.\nСначала создайте пользователя через пункт «Пользователи сервера»."
+    printf '%s\n' "${MSG[site.no_users]}"
+    printf -v label -- "${MSG[site.create_user_first]}" "${MSG[mc.users]}"
+    site_manager_message "$label"
     return 1
   fi
   while true; do
     clear
-    echo "Выберите пользователя, у которого будет создан сайт:"
+    printf '%s\n' "${MSG[site.choose_user]}"
     # Индекс 255 зарезервирован vertical_menu для Esc.
     page_end=$((page_start + 250))
     ((page_end <= ${#users[@]})) || page_end=${#users[@]}
     labels=()
     for user in "${users[@]:page_start:page_end-page_start}"; do
-      labels+=("Пользователь: ${user}")
+      printf -v label -- "${MSG[users.user]}" "$user"
+      labels+=("$label")
     done
     previous_index=-1
     next_index=-1
     if ((page_start > 0)); then
       previous_index=${#labels[@]}
-      labels+=("Предыдущая страница")
+      labels+=("${MSG[common.previous_page]}")
     fi
     if ((page_end < ${#users[@]})); then
       next_index=${#labels[@]}
-      labels+=("Следующая страница")
+      labels+=("${MSG[common.next_page]}")
     fi
     cancel_index=${#labels[@]}
-    labels+=("Отмена")
+    labels+=("${MSG[common.cancel]}")
     vertical_menu "current" 2 20 20 "${labels[@]}"
     choice=$?
     if ((choice == 255 || choice >= ${#labels[@]} || choice == cancel_index)); then
@@ -99,10 +102,10 @@ site_manager_resolve_context() {
   SM_SITE_AVAILABLE=0
   SM_PERMISSIONS_AVAILABLE=0
   SM_VHOST_EXISTS=0
-  SM_WARNING=""
+  SM_WARNING_KEY=""
 
   if ! current_directory="$(realpath -ms -- "$SM_DIRECTORY" 2>/dev/null)"; then
-    SM_WARNING="Не удалось определить текущий каталог."
+    SM_WARNING_KEY="site.context.current"
     return 1
   fi
   if [[ ! "$current_directory" =~ ^(/var/www/([^/]+)/www)(/|$) ]]; then
@@ -114,23 +117,23 @@ site_manager_resolve_context() {
   current_www="${BASH_REMATCH[1]}"
   user_root="/var/www/${BASH_REMATCH[2]}"
   if [[ "$SM_FILE_NAME" == */* ]]; then
-    SM_WARNING="Не переданы корректные параметры Midnight Commander."
+    SM_WARNING_KEY="site.context.arguments"
     return 1
   fi
   if [[ "$SM_FILE_NAME" == ".." && "${current_directory%/*}" == "$current_www" ]]; then
     SM_FILE_NAME="."
   fi
   if ! SM_SELECTED_PATH="$(realpath -ms -- "${SM_DIRECTORY}/${SM_FILE_NAME}" 2>/dev/null)"; then
-    SM_WARNING="Не удалось определить выбранный каталог."
+    SM_WARNING_KEY="site.context.selected"
     return 1
   fi
   if [[ "$SM_SELECTED_PATH" != "$user_root" && "$SM_SELECTED_PATH" != "$user_root/"* ]]; then
-    SM_WARNING="Выберите каталог внутри /var/www/<пользователь>."
+    SM_WARNING_KEY="site.context.choose"
     return 1
   fi
 
   if ! user_real="$(realpath -e -- "$user_root" 2>/dev/null)"; then
-    SM_WARNING="Каталог пользователя не найден."
+    SM_WARNING_KEY="site.context.user"
     return 1
   fi
   SM_SITE_DIRECTORY="$current_www"
@@ -142,11 +145,11 @@ site_manager_resolve_context() {
   selected_real="$(realpath -e -- "${SM_DIRECTORY}/${SM_FILE_NAME}" 2>/dev/null)" || selected_real=""
   logical_real="$(realpath -e -- "$SM_SELECTED_PATH" 2>/dev/null)" || logical_real=""
   if [[ "$selected_real" != "$logical_real" ]]; then
-    SM_WARNING="Путь через символическую ссылку неоднозначен. Откройте фактический каталог."
+    SM_WARNING_KEY="site.context.link"
     return 0
   fi
   if [[ -n "$selected_real" && "$selected_real" != "$user_real" && "$selected_real" != "$user_real/"* ]]; then
-    SM_WARNING="Выбранный каталог выходит за пределы каталога пользователя."
+    SM_WARNING_KEY="site.context.outside_user"
     return 0
   fi
   if [[ -d "$SM_SELECTED_PATH" && "$SM_SELECTED_PATH" == "$current_www/"* ]]; then
@@ -181,7 +184,7 @@ site_manager_resolve_context() {
   site_real="$(realpath -e -- "$SM_SITE_PATH" 2>/dev/null)" || return 0
   if [[ "$site_real" != "$parent_real/"* || -z "$selected_real" ||
     ("$selected_real" != "$site_real" && "$selected_real" != "$site_real/"*) ]]; then
-    SM_WARNING="Фактический путь выбранного каталога не относится к этому сайту."
+    SM_WARNING_KEY="site.context.outside_site"
     return 0
   fi
 
@@ -190,7 +193,7 @@ site_manager_resolve_context() {
   document_real="$(realpath -m -- "$document_root" 2>/dev/null)" || document_real=""
   if [[ "$document_root" != /* || -z "$document_real" ||
     ("$document_real" != "$site_real" && "$document_real" != "$site_real/"*) ]]; then
-    SM_WARNING="DocumentRoot конфигурации сайта не относится к выбранной папке."
+    SM_WARNING_KEY="site.context.document_root"
     return 0
   fi
   # Отсутствующий DocumentRoot не должен мешать удалению неисправного сайта.
@@ -201,7 +204,7 @@ site_manager_resolve_context() {
     SM_CLEAR_AVAILABLE=1
   fi
   if [[ ! -d "$document_real" ]]; then
-    SM_WARNING="Каталог DocumentRoot не найден или не является каталогом."
+    SM_WARNING_KEY="site.context.missing_root"
     return 0
   fi
   SM_SITE_AVAILABLE=1
@@ -807,13 +810,13 @@ site_manager_load_cms_context() {
   )
   if ((${#descriptor[@]} < 6 || (${#descriptor[@]} - 6) % 2 != 0)) ||
     [[ "${descriptor[0]}" != rish-cms-v1 ]]; then
-    SM_CMS_WARNING="Не удалось получить сведения CMS/phpMyAdmin."
+    SM_CMS_WARNING="${MSG[site.cms_info_error]}"
     return 1
   fi
   for ((index = 6; index < ${#descriptor[@]}; index += 2)); do
     token="${descriptor[$index]}"
     if ! site_manager_is_cms_action "$token"; then
-      SM_CMS_WARNING="Не удалось получить список действий CMS/phpMyAdmin."
+      SM_CMS_WARNING="${MSG[site.cms_actions_error]}"
       return 1
     fi
   done
@@ -830,20 +833,22 @@ site_manager_load_cms_context() {
 
 site_manager_print_site_info() {
   local LC_ALL=en_US.UTF-8
-  local site_label="Папка сайта:" public_label="Публичная папка (DocumentRoot):"
-  local site_path public_path
+  local site_label="${MSG[site.folder]}" public_label="${MSG[site.public_folder]}"
+  local site_path public_path width
+  width=${#site_label}
+  if ((${#public_label} > width)); then width=${#public_label}; fi
   site_manager_format_path "$SM_SITE_PATH" site_path
-  site_manager_format_path "${SM_DOCUMENT_ROOT:-${SM_CMS_DOCUMENT_ROOT:-не определена}}" public_path
-  printf '%s%*s %b%s%b\n' "$site_label" "$((${#public_label} - ${#site_label}))" '' "$GREEN" "$site_path" "$WHITE"
-  printf '%s %b%s%b\n' "$public_label" "$GREEN" "$public_path" "$WHITE"
+  site_manager_format_path "${SM_DOCUMENT_ROOT:-${SM_CMS_DOCUMENT_ROOT:-${MSG[site.undetermined]}}}" public_path
+  printf '%s%*s %b%s%b\n' "$site_label" "$((width - ${#site_label}))" '' "$GREEN" "$site_path" "$WHITE"
+  printf '%s%*s %b%s%b\n' "$public_label" "$((width - ${#public_label}))" '' "$GREEN" "$public_path" "$WHITE"
   if [[ -n "$SM_CMS_PHP_BIN" ]]; then
-    printf 'PHP сайта: %b%s%b\n' "$GREEN" "$SM_CMS_PHP_BIN" "$WHITE"
+    printf '%s %b%s%b\n' "${MSG[site.php]}" "$GREEN" "$SM_CMS_PHP_BIN" "$WHITE"
   fi
   if [[ -n "$SM_CMS_NAME" ]]; then
-    printf 'CMS сайта: %b%s%b\n' "$GREEN" "$SM_CMS_NAME" "$WHITE"
+    printf '%s %b%s%b\n' "${MSG[site.cms]}" "$GREEN" "$SM_CMS_NAME" "$WHITE"
   fi
   if [[ -n "$SM_CMS_PMA_VERSION" ]]; then
-    printf 'phpMyAdmin: %b%s%b (установлен в %s)\n' "$GREEN" "$SM_CMS_PMA_VERSION" "$WHITE" "$SM_CMS_PMA_PATH"
+    printf -- "${MSG[site.phpmyadmin]}\n" "${GREEN}${SM_CMS_PMA_VERSION}${WHITE}" "$SM_CMS_PMA_PATH"
   fi
   if [[ -n "$SM_CMS_WARNING" ]]; then
     printf '%s\n' "$SM_CMS_WARNING"
@@ -852,7 +857,7 @@ site_manager_print_site_info() {
 
 site_manager_print_apache_info() {
   local LC_ALL=en_US.UTF-8
-  local info kind value columns prefix="Алиасы: " indent line="" index
+  local info kind value columns prefix="${MSG[site.aliases]} " indent line="" index
   local -a aliases=() certificates=()
 
   info=$(bash "${RISH_HOME}/scripts/certs.sh" --describe-site "$SM_SITE_NAME" 2>/dev/null) || return 0
@@ -886,22 +891,22 @@ site_manager_print_apache_info() {
   fi
   if ((${#certificates[@]} > 0)); then
     printf -v value '%s, ' "${certificates[@]}"
-    printf 'SSL-сертификат: %b%s%b\n' "$YELLOW" "${value%, }" "$WHITE"
+    printf '%s %b%s%b\n' "${MSG[site.certificate]}" "$YELLOW" "${value%, }" "$WHITE"
   fi
 }
 
 site_manager_build_menu() {
-  local create_label="Создать сайт"
+  local create_label="${MSG[site.create]}" clear_label
 
   SM_MENU_ITEMS=()
   SM_MENU_ACTIONS=()
   if ((SM_OUTSIDE_CONTEXT)); then
-    SM_MENU_ITEMS=("Создать сайт" "Выйти")
+    SM_MENU_ITEMS=("$create_label" "${MSG[common.exit]}")
     SM_MENU_ACTIONS=(create back)
     return 0
   fi
   if ((SM_PERMISSIONS_AVAILABLE)); then
-    SM_MENU_ITEMS+=("Настроить права доступа каталога")
+    SM_MENU_ITEMS+=("${MSG[site.permissions]}")
     SM_MENU_ACTIONS+=(permissions)
   fi
   if ((SM_CREATE_AVAILABLE)); then
@@ -910,15 +915,15 @@ site_manager_build_menu() {
     SM_MENU_ACTIONS+=(create)
   fi
   if ((SM_SITE_AVAILABLE)); then
-    SM_MENU_ITEMS+=("Сменить версию PHP")
+    SM_MENU_ITEMS+=("${MSG[site.change_php]}")
     SM_MENU_ACTIONS+=(php)
   fi
   if ((SM_DELETE_AVAILABLE)); then
-    SM_MENU_ITEMS+=("Публичная папка сайта (DocumentRoot)")
+    SM_MENU_ITEMS+=("${MSG[site.document_root]}")
     SM_MENU_ACTIONS+=(document_root)
   fi
   if ((SM_SITE_AVAILABLE)); then
-    SM_MENU_ITEMS+=("${SM_CMS_MENU_ITEMS[@]}" "SSL-сертификаты")
+    SM_MENU_ITEMS+=("${SM_CMS_MENU_ITEMS[@]}" "${MSG[site.ssl]}")
     SM_MENU_ACTIONS+=("${SM_CMS_MENU_ACTIONS[@]}" ssl)
   fi
   if ((SM_DELETE_AVAILABLE)) && [[ -x "${RISH_HOME}/dns/.enabled" ]]; then
@@ -930,26 +935,36 @@ site_manager_build_menu() {
     SM_MENU_ACTIONS+=(composer)
   fi
   if ((SM_DELETE_AVAILABLE)); then
-    SM_MENU_ITEMS+=("Удалить сайт ${SM_SITE_NAME}")
+    SM_MENU_ITEMS+=("${MSG[common.delete_site]} ${SM_SITE_NAME}")
     SM_MENU_ACTIONS+=(delete)
   fi
   if ((SM_CLEAR_AVAILABLE)); then
-    SM_MENU_ITEMS+=("Очистить папку сайта ${SM_SITE_NAME}")
+    printf -v clear_label -- "${MSG[site.clear]}" "$SM_SITE_NAME"
+    SM_MENU_ITEMS+=("$clear_label")
     SM_MENU_ACTIONS+=(clear)
   fi
-  SM_MENU_ITEMS+=("Назад")
+  SM_MENU_ITEMS+=("${MSG[common.back]}")
   SM_MENU_ACTIONS+=(back)
 }
 
 site_manager_main() {
   local choice action default_action=permissions default_index index php_version php_branch server_ip
-  local terminal_rows menu_height
+  local terminal_rows menu_height RISH_LANG=ru
 
   RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
   export RISH_HOME
-  GREEN='\033[0;32m'
-  YELLOW='\033[0;33m'
-  WHITE='\033[0m'
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    source "$RISH_HOME/rish_config.sh" || return 1
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" || return 1
+  rish_load_messages common || return 1
+  rish_load_messages mc_menu || return 1
+  rish_load_messages user_management || return 1
+  rish_load_messages site_manager || return 1
+
+  GREEN=$'\033[0;32m'
+  YELLOW=$'\033[0;33m'
+  WHITE=$'\033[0m'
   source "${RISH_HOME}/windows.sh" || return 1
   source "${RISH_HOME}/php_helpers.sh" || return 1
   source "${RISH_HOME}/scripts/site_helpers.sh" || return 1
@@ -963,41 +978,37 @@ site_manager_main() {
   while true; do
     clear
     if ! site_manager_resolve_context; then
-      site_manager_message "$SM_WARNING"
+      site_manager_message "${MSG[$SM_WARNING_KEY]}"
       return 1
     fi
     site_manager_load_cms_context || :
     if ((SM_SITE_AVAILABLE || SM_DELETE_AVAILABLE)); then
-      printf 'Управление сайтом %b%s%b\n' "$GREEN" "$SM_SITE_NAME" "$WHITE"
+      printf '%s %b%s%b\n' "${MSG[mc.site]}" "$GREEN" "$SM_SITE_NAME" "$WHITE"
       if php_version="$(get_site_php_version "$SM_SITE_NAME")"; then
         php_branch="${php_version#php}"
-        printf 'Текущая версия PHP: %b%s.%s%b\n' "$GREEN" "${php_branch:0:1}" "${php_branch:1}" "$WHITE"
+        printf '%s %b%s.%s%b\n' "${MSG[site.php_version]}" "$GREEN" "${php_branch:0:1}" "${php_branch:1}" "$WHITE"
       else
-        echo "Текущая версия PHP: не определена"
+        printf '%s %s\n' "${MSG[site.php_version]}" "${MSG[site.undetermined]}"
       fi
       server_ip=$(ip route get 1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }') || server_ip=""
-      printf 'IP сервера: %b%s%b\n' "$YELLOW" "${server_ip:-не определён}" "$WHITE"
+      printf '%s: %b%s%b\n' "${MSG[mc.ip]}" "$YELLOW" "${server_ip:-${MSG[mc.ip_unknown]}}" "$WHITE"
       site_manager_print_site_info
       site_manager_print_apache_info
     else
-      echo "Управление сайтом"
+      printf '%s\n' "${MSG[mc.site]}"
     fi
     echo
     if ((SM_OUTSIDE_CONTEXT)); then
-      echo "Сайт не выбран. Здесь можно создать новый сайт."
-      echo
-      echo "Для управления существующим сайтом:"
-      echo "1. Выйдите из этого меню."
-      echo "2. В MC откройте /var/www/<пользователь>/www"
-      echo "   и установите курсор на папку нужного сайта."
-      echo "3. Нажмите F2 и выберите «Управление сайтом»."
-      echo
-      echo "Для быстрого перехода к сайтам и другим папкам"
-      printf '%s\n' 'нажмите в MC Ctrl+\ — откроется список закладок каталогов.'
-      echo
+      printf '%s\n\n' "${MSG[site.no_site]}"
+      printf '%s\n' "${MSG[site.instructions]}"
+      printf '1. %s\n' "${MSG[site.leave]}"
+      printf '2. %s\n   %s\n' "${MSG[site.open_www]}" "${MSG[site.select_folder]}"
+      printf -- "3. ${MSG[site.open_menu]}\n\n" F2 "${MSG[mc.site]}"
+      printf '%s\n' "${MSG[site.shortcuts]}"
+      printf -- "${MSG[site.hotlist]}\n\n" 'Ctrl+\'
     fi
-    if [[ -n "$SM_WARNING" ]]; then
-      printf '%s\n\n' "$SM_WARNING"
+    if [[ -n "$SM_WARNING_KEY" ]]; then
+      printf '%s\n\n' "${MSG[$SM_WARNING_KEY]}"
     fi
     site_manager_build_menu
     default_index=0
@@ -1024,7 +1035,7 @@ site_manager_main() {
 
     # Пока открыто меню, сайт или признаки включённых модулей могли измениться.
     if ! site_manager_resolve_context; then
-      site_manager_message "$SM_WARNING"
+      site_manager_message "${MSG[$SM_WARNING_KEY]}"
       return 1
     fi
     case "$action" in
@@ -1035,7 +1046,7 @@ site_manager_main() {
             if site_manager_user_is_available "$SM_SELECTED_USER"; then
               bash "${RISH_HOME}/create_site.sh" "" "$SM_CREATE_DIRECTORY"
             else
-              site_manager_message "Пользователь или каталог назначения изменился. Выберите пользователя заново."
+              site_manager_message "${MSG[site.user_changed]}"
             fi
           fi
         else

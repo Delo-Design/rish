@@ -1533,7 +1533,7 @@ phpmyadmin_version() {
   if [[ -n "$version" ]]; then
     printf '%s' "$version"
   else
-    printf 'unknown version'
+    printf '%s' "${MSG[site.unknown_version]}"
   fi
 }
 
@@ -1547,7 +1547,7 @@ detect_phpmyadmin_installations() {
     dir_is_phpmyadmin "$candidate" || continue
 
     if [[ "$candidate" == "$site_path" ]]; then
-      relative_path="корень сайта"
+      relative_path="${MSG[site.phpmyadmin_root]}"
     else
       relative_path="${candidate#"$site_path"/}"
     fi
@@ -1612,7 +1612,6 @@ cms_prepare_context() {
   local canonical_directory document_root canonical_root
   local manifest="administrator/manifests/files/joomla.xml"
 
-  cms_initialize_runtime || return 1
   directory="${1:-}"
   directory="${directory%/}"
   folder="${2:-}"
@@ -1699,35 +1698,32 @@ cms_prepare_context() {
 }
 
 cms_build_actions() {
-  local first_entry
+  local first_entry token
 
-  CMS_ACTION_LABELS=()
   CMS_ACTION_TOKENS=()
   if ((site_is_joomla == 1)); then
-    CMS_ACTION_LABELS+=("Проверить расширения Joomla")
     CMS_ACTION_TOKENS+=(audit_joomla_extensions)
     if ((site_has_joomla_cli == 1)); then
-      CMS_ACTION_LABELS+=("Обновление Joomla")
       CMS_ACTION_TOKENS+=(update_joomla)
       if ((site_supports_joomla_user_cli == 1)); then
-        CMS_ACTION_LABELS+=("Управление пользователями Joomla")
         CMS_ACTION_TOKENS+=(manage_joomla_users)
       fi
-      CMS_ACTION_LABELS+=("Выполнить CLI команду Joomla")
       CMS_ACTION_TOKENS+=(run_manual_joomla_cli_command)
     fi
   fi
   if [[ -f "${joomla_path:-$site_path}/configuration.php" ]]; then
-    CMS_ACTION_LABELS+=("Настроить Joomla configuration.php")
     CMS_ACTION_TOKENS+=(fix_joomla_site_configuration)
   fi
   if first_entry="$(find "$site_path" -mindepth 1 -maxdepth 1 -printf x -quit 2>/dev/null)" &&
     [[ -z "$first_entry" ]]; then
-    CMS_ACTION_LABELS+=("Установка Joomla" "Установка WordPress" "Установка OpenCart")
     CMS_ACTION_TOKENS+=(install_joomla install_wordpress install_opencart)
   fi
-  CMS_ACTION_LABELS+=("Установка/обновление phpMyAdmin")
   CMS_ACTION_TOKENS+=(install_phpmyadmin)
+
+  CMS_ACTION_LABELS=()
+  for token in "${CMS_ACTION_TOKENS[@]}"; do
+    CMS_ACTION_LABELS+=("${MSG[site.cms.$token]}")
+  done
 }
 
 cms_describe() {
@@ -1785,7 +1781,16 @@ cms_print_info() {
 }
 
 cms_main() {
-  local choice action selected_directory selected_name
+  local choice action selected_directory selected_name RISH_LANG=ru
+
+  cms_initialize_runtime || return 1
+  # Keep stdout reserved for the NUL-delimited records in --describe mode.
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    source "$RISH_HOME/rish_config.sh" >/dev/null || return 1
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" >/dev/null || return 1
+  rish_load_messages common >/dev/null || return 1
+  rish_load_messages site_manager >/dev/null || return 1
 
   case "${1:-}" in
     --describe)
@@ -1814,9 +1819,9 @@ cms_main() {
   clear
   cms_print_info
   echo
-  echo "Выберите действие:"
+  printf '%s\n' "${MSG[common.choose_action]}"
   cms_build_actions
-  vertical_menu "current" 2 0 30 "${CMS_ACTION_LABELS[@]}" "Выйти"
+  vertical_menu "current" 2 0 30 "${CMS_ACTION_LABELS[@]}" "${MSG[common.exit]}"
   choice=$?
   if ((choice == 255 || choice >= ${#CMS_ACTION_TOKENS[@]})); then
     echo "Выход. Никаких действий произведено не было."

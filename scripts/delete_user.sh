@@ -324,7 +324,7 @@ DeleteUser() {
     printf '%s\n' "${MSG[delete.prepare]}"
     echo
     printf -- "  1. ${MSG[delete.open_menu]}\n" "${YELLOW}F2${WHITE}"
-    printf -- "     ${MSG[delete.select_site]}\n" "${YELLOW}${MSG[mc.site]}${WHITE}" "${YELLOW}${MSG[delete.delete_site]}${WHITE}"
+    printf -- "     ${MSG[delete.select_site]}\n" "${YELLOW}${MSG[mc.site]}${WHITE}" "${YELLOW}${MSG[common.delete_site]}${WHITE}"
     printf '     %s\n' "${MSG[delete.remove_sites]}"
     echo
     printf -- "  2. ${MSG[delete.select_databases]}\n" "${YELLOW}${MSG[mc.databases]}${WHITE}"

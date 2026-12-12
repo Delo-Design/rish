@@ -211,12 +211,12 @@ function describe_site_apache() {
       certificate$'\t'*)
         detail="${row#*$'\t'}"
         case "${detail%%$'\t'*}" in
-          missing) label="файл сертификата не найден" ;;
+          missing) label="${MSG[site.cert.missing]}" ;;
           letsencrypt) label="Let’s Encrypt" ;;
           selectel) label="Selectel" ;;
-          unreadable) label="не удалось прочитать сертификат" ;;
-          unknown_issuer) label="издатель не указан" ;;
-          self_signed) label="самоподписанный" ;;
+          unreadable) label="${MSG[site.cert.unreadable]}" ;;
+          unknown_issuer) label="${MSG[site.cert.unknown_issuer]}" ;;
+          self_signed) label="${MSG[site.cert.self_signed]}" ;;
           issuer) label="${detail#*$'\t'}" ;;
           *) continue ;;
         esac
@@ -230,6 +230,14 @@ function describe_site_apache() {
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" && "${1:-}" == "--describe-site" ]]; then
   [[ $# == 2 ]] || exit 1
+  RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || exit 1
+  RISH_LANG=ru
+  # Reserve stdout for the alias and certificate records.
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    source "$RISH_HOME/rish_config.sh" >/dev/null || exit 1
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" >/dev/null || exit 1
+  rish_load_messages site_manager >/dev/null || exit 1
   describe_site_apache "$2"
   exit $?
 fi
