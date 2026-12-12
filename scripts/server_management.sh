@@ -127,7 +127,7 @@ ServerManagementMenu() {
       cursor_to $((${rim} + 2)) 1
       ;;
     7)
-      rish_server_management_open_module php_remove.sh || return 1
+      rish_server_management_open_module php_remove.sh pause-on-error || return 1
       ;;
     8)
       if [[ -f "${RISH_HOME}/scripts/composer_manager.sh" ]]; then
