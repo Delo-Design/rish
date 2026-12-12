@@ -225,3 +225,8 @@ MSG[common.symlink_forbidden]='Символическая ссылка недо�
 MSG[common.root_owner_required]='Владельцем %s должен быть root.'
 MSG[common.parent_not_directory]='Родительский путь не является каталогом: %s'
 MSG[common.writable_by_others]='Группа или другие пользователи могут записывать в %s.'
+
+MSG[common.ip_address]='IP-адрес'
+MSG[common.list]='Список'
+MSG[common.line_one_network]='строка %s: требуется один IP-адрес или подсеть в формате CIDR'
+MSG[common.line_invalid_network]='строка %s: неверный IP-адрес или подсеть'

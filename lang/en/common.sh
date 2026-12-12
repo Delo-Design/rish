@@ -225,3 +225,8 @@ MSG[common.symlink_forbidden]='Symbolic links are not allowed: %s'
 MSG[common.root_owner_required]='The owner of %s must be root.'
 MSG[common.parent_not_directory]='Parent path is not a directory: %s'
 MSG[common.writable_by_others]='The group or other users have write access to %s.'
+
+MSG[common.ip_address]='IP address'
+MSG[common.list]='List'
+MSG[common.line_one_network]='line %s: enter one IP address or CIDR range'
+MSG[common.line_invalid_network]='line %s: invalid IP address or CIDR range'
