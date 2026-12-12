@@ -632,7 +632,9 @@ user_actions_menu() {
         ;;
       1)
         clear
-        DeleteUser "$user"
+        if rish_load_messages delete_user; then
+          DeleteUser "$user"
+        fi
         wait_for_user_menu
         return 3
         ;;

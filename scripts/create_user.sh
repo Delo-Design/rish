@@ -51,14 +51,14 @@ rollback_failed_user_creation() {
 
   if ((mariadb_user_created)); then
     if ! mariadb -e "DROP USER IF EXISTS '${user}'@'localhost';"; then
-      printf -- "${MSG[create.rollback.database]}\n" "${RED}'${user}'@'localhost'${WHITE}"
+      printf -- "${MSG[common.remove_database]}\n" "${RED}'${user}'@'localhost'${WHITE}"
       rollback_failed=1
     fi
   fi
 
   if ((!authorized_keys_file_existed)); then
     if ! rm -f -- "$authorized_keys_file"; then
-      printf -- "${MSG[create.rollback.keys]}\n" "${RED}${authorized_keys_file}${WHITE}"
+      printf -- "${MSG[common.remove_keys]}\n" "${RED}${authorized_keys_file}${WHITE}"
       rollback_failed=1
     fi
   fi
@@ -66,7 +66,7 @@ rollback_failed_user_creation() {
   if id "$user" >/dev/null 2>&1; then
     if id -nG apache 2>/dev/null | tr ' ' '\n' | grep -Fxq "$user"; then
       if ! gpasswd -d apache "$user" >/dev/null 2>&1; then
-        printf -- "${MSG[create.rollback.membership]}\n" "${RED}apache${WHITE}" "${RED}${user}${WHITE}"
+        printf -- "${MSG[common.remove_membership]}\n" "${RED}apache${WHITE}" "${RED}${user}${WHITE}"
         rollback_failed=1
       fi
     fi
@@ -77,7 +77,7 @@ rollback_failed_user_creation() {
       userdel --remove "$user" >/dev/null 2>&1 || true
     fi
     if id "$user" >/dev/null 2>&1; then
-      printf -- "${MSG[create.rollback.linux]}\n" "${RED}${user}${WHITE}"
+      printf -- "${MSG[common.remove_linux]}\n" "${RED}${user}${WHITE}"
       rollback_failed=1
     fi
   fi
@@ -86,18 +86,18 @@ rollback_failed_user_creation() {
     group_members="$(getent group "$user" | awk -F: '{print $4}')"
     if [[ -z "$group_members" ]]; then
       if ! groupdel "$user" >/dev/null 2>&1; then
-        printf -- "${MSG[create.rollback.group]}\n" "${RED}${user}${WHITE}"
+        printf -- "${MSG[common.remove_group]}\n" "${RED}${user}${WHITE}"
         rollback_failed=1
       fi
     else
-      printf -- "${MSG[create.rollback.group_members]}\n" "${RED}${user}${WHITE}" "$group_members"
+      printf -- "${MSG[common.remove_group_members]}\n" "${RED}${user}${WHITE}" "$group_members"
       rollback_failed=1
     fi
   fi
 
   if ((!user_root_existed)); then
     if ! rm -rf -- "/var/www/${user}"; then
-      printf -- "${MSG[create.rollback.directory]}\n" "${RED}/var/www/${user}${WHITE}"
+      printf -- "${MSG[common.remove_directory]}\n" "${RED}/var/www/${user}${WHITE}"
       rollback_failed=1
     fi
   fi
