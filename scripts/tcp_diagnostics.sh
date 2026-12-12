@@ -19,7 +19,7 @@ import time
 
 COUNTERS = ('ListenOverflows', 'ListenDrops')
 STATES = {'ESTAB': 'ESTABLISHED', 'SYN-RECV': 'SYN-RECV'}
-INTERVAL = 5
+SS_TIMEOUT = 4
 
 
 def kernel_sample():
@@ -47,9 +47,9 @@ def socket_sample(port):
     environment.pop('COLUMNS', None)
     result = subprocess.run(command, env=environment,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            encoding='utf-8', errors='replace', timeout=4)
+                            encoding='utf-8', errors='replace', timeout=SS_TIMEOUT)
     if result.returncode or result.stderr.strip():
-        raise RuntimeError('Не удалось получить список TCP-сокетов через ss.')
+        raise RuntimeError(msg['tcp.ss.failed'])
 
     listeners = []
     peers = {state: Counter() for state in STATES}
@@ -74,6 +74,10 @@ def socket_sample(port):
 
 def paint(text, color):
     return palette[color] + text + palette['reset'] if palette else text
+
+
+def decimal(value):
+    return '{:.1f}'.format(value).replace('.', msg['tcp.decimal'])
 
 
 def table(headers, rows, right, width):
@@ -102,8 +106,10 @@ def screen(lines):
         print('screen\t' + ('  ' + line if line else '-'))
 
 
-port, previous, mode, width, height, color_enabled = sys.argv[1:]
-width, height = int(width), int(height)
+port, previous, mode, width, height, color_enabled, interval, *messages = sys.argv[1:]
+width, height, interval = int(width), int(height), int(interval)
+# Decode the original UTF-8 bytes even when Python uses an ASCII locale for argv.
+msg = {key: os.fsencode(text).decode('utf-8') for key, text in zip(messages[::2], messages[1::2])}
 palette = {'green': '\033[0;32m', 'yellow': '\033[0;33m', 'red': '\033[0;31m',
            'bold': '\033[1m', 'reset': '\033[0m'} if color_enabled == '1' else {}
 stamp, values = kernel_sample()
@@ -113,17 +119,17 @@ socket_error = ''
 try:
     listeners, peers = socket_sample(port)
 except subprocess.TimeoutExpired:
-    socket_error = 'Команда ss не ответила за 4 секунды.'
+    socket_error = msg['tcp.ss.timeout'] % SS_TIMEOUT
 except OSError:
-    socket_error = 'Не удалось запустить ss.'
+    socket_error = msg['tcp.ss.unavailable']
 except RuntimeError as error:
     socket_error = str(error)
 except (ValueError, KeyError):
-    socket_error = 'Не удалось разобрать вывод ss для выбранного порта.'
+    socket_error = msg['tcp.ss.invalid']
 
 if mode == 'once':
     previous_stamp, previous_values = stamp, values
-    time.sleep(max(0, stamp + INTERVAL - time.monotonic()))
+    time.sleep(max(0, stamp + interval - time.monotonic()))
     stamp, values = kernel_sample()
 elif previous:
     previous_stamp, *previous_values = previous.split()
@@ -134,43 +140,44 @@ else:
 
 print('sample\t{} {}'.format(stamp, ' '.join('-' if value is None else str(value) for value in values)))
 timestamp = captured_at.strftime('%H:%M:%S' if mode == 'monitor' else '%Y-%m-%d %H:%M:%S %z')
-screen([paint('TCP-соединения', 'bold') + '  ' + paint(port + '/tcp', 'green') +
-        '    Обновлено ' + timestamp])
+screen([paint(msg['tcp.title'], 'bold') + '  ' + paint(port + '/tcp', 'green') +
+        '    ' + msg['tcp.updated'] % timestamp])
 
 if socket_error:
     print('incomplete\t1')
-    screen(['', paint('Очередь приёма и соединения', 'bold'), paint(socket_error, 'yellow')])
+    screen(['', paint(msg['tcp.queue.combined'], 'bold'), paint(socket_error, 'yellow')])
 else:
-    screen(['', paint('Очередь приёма', 'bold')])
+    screen(['', paint(msg['tcp.queue.title'], 'bold')])
 
 queue_lines = 1
 if listeners:
     listener_rows = []
     for local, recv, send in listeners:
-        status, tone = 'Свободна', 'green'
+        status, tone = msg['tcp.queue.available'], 'green'
         if recv > send:
-            status, tone = 'Заполнена', 'red'
+            status, tone = msg['tcp.queue.full'], 'red'
         elif recv == send and recv > 0:
-            status, tone = 'На пределе', 'yellow'
+            status, tone = msg['tcp.queue.at_limit'], 'yellow'
         listener_rows.append(((local, 'green'), (str(recv), tone), (str(send), ''), (status, tone)))
     # Put a full accept queue first when several sockets listen on this port.
     listener_rows.sort(key=lambda row: {'red': 0, 'yellow': 1, 'green': 2}[row[3][1]])
     queue_slots = max(2, height - 25)
     limited = mode == 'monitor' and len(listener_rows) > queue_slots
     visible = listener_rows[:queue_slots - 1] if limited else listener_rows
-    header, line, rows = table(('Локальный адрес', 'В очереди', 'Лимит', 'Состояние'),
-                               visible, (1, 2), width - 3)
+    headers = (msg['tcp.queue.address'], msg['tcp.queue.queued'], msg['tcp.queue.limit'], msg['tcp.state'])
+    header, line, rows = table(headers, visible, (1, 2), width - 3)
     screen([header, line, *rows])
     if limited:
-        screen(['Слушающих сокетов показано {} из {}.'.format(len(visible), len(listener_rows))])
+        screen([msg['tcp.queue.shown'] % (len(visible), len(listener_rows))])
     queue_lines = 2 + len(visible) + limited
 elif not socket_error:
-    screen([paint('Порт не прослушивается', 'yellow')])
+    screen([paint(msg['tcp.queue.not_listening'], 'yellow')])
 
 if not socket_error:
-    screen(['', paint('Соединения', 'bold'),
-            'Установлено ' + paint(str(sum(peers['ESTAB'].values())), 'green') +
-            '  ·  Ожидают подтверждения ' + paint(str(sum(peers['SYN-RECV'].values())), 'green')])
+    established = paint(str(sum(peers['ESTAB'].values())), 'green')
+    pending = paint(str(sum(peers['SYN-RECV'].values())), 'green')
+    screen(['', paint(msg['tcp.peers.title'], 'bold'),
+            msg['tcp.peers.established'] % established + '  ·  ' + msg['tcp.peers.pending'] % pending])
 peer_rows = []
 for state, counts in peers.items():
     label = STATES[state]
@@ -180,11 +187,11 @@ for state, counts in peers.items():
         entries = (item for item in counts.items() if item[0][0] == family)
         top.extend(nsmallest(3, entries, key=lambda item: (-item[1], item[0][1])))
     for (_, address), count in sorted(top, key=lambda item: (-item[1], item[0][1])):
-        percent = ('{:.1f} %'.format(100 * count / total)).replace('.', ',')
+        percent = decimal(100 * count / total) + ' %'
         peer_rows.append(((address, 'green'), (label, ''), (str(count), ''), (percent, '')))
 
 if peer_rows:
-    headers = ('IP-адрес', 'Состояние', 'Количество', 'Доля')
+    headers = (msg['tcp.peers.address'], msg['tcp.state'], msg['tcp.peers.count'], msg['tcp.peers.share'])
     if mode == 'once':
         visible = peer_rows
     else:
@@ -205,25 +212,26 @@ if peer_rows:
     for row, cells in zip(rows, peer_rows):
         print('peer\t{}\t{}'.format(cells[0][0], row))
 elif not socket_error:
-    screen(['Нет соединений для показа по IP.'])
+    screen([msg['tcp.peers.empty']])
 
 counter_rows = []
-labels = ('Переполнения очереди', 'Отброшено при приёме')
+labels = (msg['tcp.kernel.overflows'], msg['tcp.kernel.drops'])
 for name, value, earlier in zip(labels, values, previous_values):
     if value is None:
-        change, tone = 'нет данных', 'yellow'
+        change, tone = msg['tcp.kernel.unavailable'], 'yellow'
     elif previous_stamp is None:
-        change, tone = 'первый замер', 'yellow'
+        change, tone = msg['tcp.kernel.first'], 'yellow'
     elif earlier is None or value < earlier:
-        change, tone = 'нет данных', 'yellow'
+        change, tone = msg['tcp.kernel.unavailable'], 'yellow'
     else:
         change, tone = '+{}'.format(value - earlier), 'yellow' if value > earlier else 'green'
     counter_rows.append(((name, ''), (change, tone)))
-interval = ' за {:.1f} с'.format(stamp - previous_stamp).replace('.', ',') if previous_stamp is not None else ''
-header, line, rows = table(('Показатель', 'Прирост'), counter_rows, (1,), width - 3)
-screen(['', paint('Счётчики ядра' + interval, 'bold'), header, line, *rows, '',
-        'Счётчики общие для всех портов текущего сетевого пространства имён.'])
-print('delay\t{}'.format(max(50, int(1000 * (stamp + INTERVAL - time.monotonic())))))
+title = msg['tcp.kernel.title']
+if previous_stamp is not None:
+    title = msg['tcp.kernel.interval'] % decimal(stamp - previous_stamp)
+header, line, rows = table((msg['tcp.kernel.counter'], msg['tcp.kernel.change']), counter_rows, (1,), width - 3)
+screen(['', paint(title, 'bold'), header, line, *rows, '', msg['tcp.kernel.note']])
+print('delay\t{}'.format(max(50, int(1000 * (stamp + interval - time.monotonic())))))
 PY
 }
 
@@ -270,7 +278,7 @@ rish_tcp_live_key() {
 rish_tcp_read_port() {
   local key status typed=''
 
-  printf '  TCP-порт (1–65535) · Esc — выход\n  '
+  printf '  %s\n  ' "${MSG[tcp.port_prompt]}"
   while true; do
     status=0
     rish_tcp_key key || status=$?
@@ -294,43 +302,62 @@ rish_tcp_read_port() {
 }
 
 rish_tcp_main() {
-  local mode=monitor port sample type value label previous='' delay notice='' choice action read_status address new_port rish_home
+  local RISH_HOME RISH_LANG=ru
+  local mode=monitor port sample type value label previous='' delay notice='' choice action read_status address new_port
   local color=0 width=80 height=24 dimensions peer_header incomplete green='' yellow='' bold='' reset=''
+  local key interval=5 https_label http_label
+  local -a messages=()
   local -a report=() peer_labels=() peer_addresses=() labels actions
+
+  RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
+  if [[ -f "${RISH_HOME}/rish_config.sh" ]]; then
+    source "${RISH_HOME}/rish_config.sh" || return 1
+  fi
+  source "${RISH_HOME}/scripts/i18n.sh" || return 1
+  rish_load_messages common || return 1
+  rish_load_messages tcp || return 1
 
   case "${1:-}" in
     --once) mode=once; shift ;;
-    -h|--help) printf 'Использование: bash %s [--once] [порт]\n' "$0"; return 0 ;;
+    -h|--help) printf -- "${MSG[tcp.usage]}\n" "$0"; return 0 ;;
   esac
   if (($# > 1)) || ! port=$(rish_tcp_port "${1-443}"); then
-    printf 'Укажите TCP-порт от 1 до 65535.\n' >&2
+    printf '%s\n' "${MSG[tcp.invalid_port]}" >&2
     return 2
   fi
   if ! command -v ss >/dev/null || ! command -v python3 >/dev/null; then
-    printf 'Для диагностики требуются ss (iproute) и python3.\n' >&2
+    printf '%s\n' "${MSG[tcp.dependencies]}" >&2
     return 1
   fi
   if [[ "$mode" == monitor ]]; then
     if [[ ! -t 0 || ! -t 1 ]]; then
-      printf 'Для наблюдения нужен терминал. Для одного замера используйте --once.\n' >&2
+      printf '%s\n' "${MSG[tcp.terminal_required]}" >&2
       return 1
     fi
-    rish_home=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P) || return 1
-    source "$rish_home/windows.sh" || return 1
+    source "${RISH_HOME}/windows.sh" || return 1
+    printf -v https_label -- "${MSG[tcp.menu.port]}" 443
+    printf -v http_label -- "${MSG[tcp.menu.port]}" 80
     color=1
     green=$'\033[0;32m' yellow=$'\033[0;33m' bold=$'\033[1m' reset=$'\033[0m'
   fi
 
+  # Готовим один раз. Python получает ключ и текст отдельными аргументами.
+  for key in "${!MSG[@]}"; do
+    [[ "$key" == tcp.* ]] || continue
+    messages+=("$key" "${MSG[$key]}")
+  done
+
   while true; do
     report=() peer_labels=() peer_addresses=()
     incomplete=0
-    delay=5000
+    delay=$((interval * 1000))
     if [[ "$mode" == monitor ]] && dimensions=$(stty size 2>/dev/null); then
       read -r height width <<<"$dimensions"
       ((height > 0)) || height=24
       ((width > 0)) || width=80
     fi
-    if sample=$(rish_tcp_sample "$port" "$previous" "$mode" "$width" "$height" "$color" 2>&1); then
+    if sample=$(rish_tcp_sample "$port" "$previous" "$mode" "$width" "$height" "$color" \
+      "$interval" "${messages[@]}" 2>&1); then
       while IFS=$'\t' read -r type value label; do
         case "$type" in
           sample) previous="$value" ;;
@@ -350,15 +377,14 @@ rish_tcp_main() {
     else
       if [[ "$mode" == once ]]; then printf '%s\n' "$sample" >&2; return 1; fi
       previous=''
-      report=("  TCP-соединения  ${green}${port}/tcp${reset}" "" "  ${yellow}${sample}${reset}")
+      report=("  ${MSG[tcp.title]}  ${green}${port}/tcp${reset}" "" "  ${yellow}${sample}${reset}")
     fi
     if [[ "$mode" == once ]]; then printf '%s\n' "${report[@]}"; return "$incomplete"; fi
 
     clear
     printf '%s\n' "${report[@]}"
     if [[ -n "$notice" ]]; then printf '\n  %s\n' "$notice"; notice=''; fi
-    printf '\n  Обновление каждые 5 с · %sEnter%s — действия · %sEsc%s — выход\n' \
-      "$bold" "$reset" "$bold" "$reset"
+    printf -- "\n  ${MSG[tcp.footer]}\n" "$interval" "${bold}Enter${reset}" "${bold}Esc${reset}"
     read_status=0
     rish_tcp_live_key "$delay" || read_status=$?
     case "$read_status" in
@@ -369,14 +395,14 @@ rish_tcp_main() {
 
     while true; do
       clear
-      printf '\n  TCP-соединения  %s%s/tcp%s   %sПауза%s\n\n' "$green" "$port" "$reset" "$yellow" "$reset"
-      labels=("Продолжить наблюдение" "Порт 443" "Порт 80" "Другой порт")
+      printf '\n  %s  %s   %s\n\n' "${MSG[tcp.title]}" "${green}${port}/tcp${reset}" "${yellow}${MSG[tcp.paused]}${reset}"
+      labels=("${MSG[tcp.menu.resume]}" "$https_label" "$http_label" "${MSG[tcp.menu.custom]}")
       actions=(continue 443 80 custom_port)
       if ((${#peer_addresses[@]})); then
-        labels+=("Выбрать IP для блокировки")
+        labels+=("${MSG[tcp.menu.block]}")
         actions+=(block)
       fi
-      labels+=("Выход")
+      labels+=("${MSG[common.exit]}")
       actions+=(exit)
       choice=0
       vertical_menu current 2 0 26 default=0 "${labels[@]}" || choice=$?
@@ -389,26 +415,26 @@ rish_tcp_main() {
           rish_tcp_read_port || read_status=$?
           if ((read_status == 2)); then return 0; fi
           if ((read_status == 0)); then port="$new_port"; break; fi
-          printf 'Укажите TCP-порт от 1 до 65535.\n'
+          printf '%s\n' "${MSG[tcp.invalid_port]}"
           choice=0
-          vertical_menu current 2 0 20 "Нажмите Enter" || choice=$?
+          vertical_menu current 2 0 20 "${MSG[common.press_enter]}" || choice=$?
           if ((choice == 255)); then return 0; fi
           ;;
         block)
           clear
-          printf '\n  Временная блокировка\n  Выберите IP, затем укажите срок и подтвердите блокировку.\n\n'
+          printf '\n  %s\n  %s\n\n' "${MSG[tcp.block.title]}" "${MSG[tcp.block.prompt]}"
           printf '    %s\n' "$peer_header"
           choice=0
-          vertical_menu current 2 10 20 "default=${#peer_labels[@]}" "${peer_labels[@]}" "Выход" || choice=$?
+          vertical_menu current 2 10 20 "default=${#peer_labels[@]}" "${peer_labels[@]}" "${MSG[common.exit]}" || choice=$?
           ((choice < ${#peer_addresses[@]})) || return 0
           address=${peer_addresses[choice]}
           clear
-          if bash "$rish_home/scripts/firewall_management.sh" block-from-monitor "$address"; then
-            notice="Временное правило для ${green}${address}${reset} подтверждено."
+          if bash "${RISH_HOME}/scripts/firewall_management.sh" block-from-monitor "$address"; then
+            printf -v notice -- "${MSG[tcp.block.confirmed]}" "${green}${address}${reset}"
             break
           elif [[ $? != 2 ]]; then
             choice=0
-            vertical_menu current 2 0 20 "Нажмите Enter" || choice=$?
+            vertical_menu current 2 0 20 "${MSG[common.press_enter]}" || choice=$?
             if ((choice == 255)); then return 0; fi
           fi
           ;;
