@@ -1,6 +1,10 @@
 # shellcheck shell=bash disable=SC2034,SC2154
 MSG[common.yes]='Yes'
 MSG[common.no]='No'
+MSG[common.temp_dir_failed]='Could not create a temporary directory.'
+MSG[common.backup_failed]='Could not back up %s.'
+MSG[common.write_failed]='Could not write %s.'
+MSG[common.details]='Details: %s'
 MSG[common.done]='Done'
 MSG[common.step_failed]='Step %s failed.'
 MSG[common.continue]='Continue'

@@ -641,31 +641,25 @@ function check_existing_vhost_php_available() {
 }
 
 function offer_local_self_signed_ssl() {
-  local site_name="$1"
+  local site_name="$1" script="$RISH_HOME/scripts/certs.sh"
 
-  echo
-  # shellcheck disable=SC1091
-  if ! source "${RISH_HOME}/scripts/certs.sh"; then
-    echo -e "Не удалось подключить скрипт: ${RED}${RISH_HOME}/scripts/certs.sh${WHITE}"
+  printf '\n'
+  # shellcheck source=scripts/certs.sh
+  if [[ ! -r "$script" ]] || ! source "$script"; then
+    printf -- "${MSG[common.load_failed]}\n" "${RED}$script${WHITE}" >&2
     return 1
   fi
 
-  if self_signed_cert_exists_for_site "$site_name"; then
-    if ! create_self_signed_cert_for_site "$site_name"; then
-      echo -e "Клонирование сайта завершено, но самоподписанный SSL-сертификат ${RED}не создан${WHITE}."
-      return 1
+  if ! self_signed_cert_exists_for_site "$site_name"; then
+    printf -- "${MSG[certs.clone_question]}\n" "${GREEN}$(format_site_name_label "$site_name")${WHITE}"
+    if ! vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+      printf '%s\n' "${MSG[certs.clone_skipped]}"
+      return 0
     fi
-    return 0
-  fi
-
-  echo -e "Создать самоподписанный ${GREEN}SSL${WHITE} сертификат для локального сайта ${GREEN}$(format_site_name_label "$site_name")${WHITE}?"
-  if ! vertical_menu "current" 2 0 5 "Да" "Нет"; then
-    echo "Self-signed SSL не создан."
-    return 0
   fi
 
   if ! create_self_signed_cert_for_site "$site_name"; then
-    echo -e "Клонирование сайта завершено, но самоподписанный SSL-сертификат ${RED}не создан${WHITE}."
+    printf '%s\n' "${MSG[certs.clone_failed]}" >&2
     return 1
   fi
 }

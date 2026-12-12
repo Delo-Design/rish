@@ -242,26 +242,61 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" && "${1:-}" == "--describe-site" ]]; then
   exit $?
 fi
 
-source /root/rish/windows.sh
+# При клонировании уже загружены настройки, windows.sh и переводы мастера сайта.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]] || ! declare -F rish_load_messages >/dev/null; then
+  RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || { return 1 2>/dev/null || exit 1; }
+  RISH_LANG=ru
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    source "$RISH_HOME/rish_config.sh" || { return 1 2>/dev/null || exit 1; }
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" || { return 1 2>/dev/null || exit 1; }
+  source "$RISH_HOME/windows.sh" || { return 1 2>/dev/null || exit 1; }
+fi
+rish_load_messages common && rish_load_messages apache &&
+  rish_load_messages site_manager && rish_load_messages certs || { return 1 2>/dev/null || exit 1; }
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+WHITE=$'\033[0m'
+YELLOW=$'\033[0;33m'
 
-function collect_vhost_aliases() {
-  local vhost="$1"
-  local result_var="$2"
-  local -n aliases_ref="$result_var"
-
-  mapfile -t aliases_ref < <(awk '
-    BEGIN{IGNORECASE=1}
-    $1=="ServerAlias"{
-      for(i=2;i<=NF;i++){
-        if ($i ~ /^#/) break;
-        print $i;
+# В меню, аргументах Certbot и SAN самоподписанного сертификата нужен один список.
+certificate_domains() {
+  local vhost="$1" fallback="$2" domains
+  local -n primary_ref="$3" aliases_ref="$4"
+  domains="$(awk -v fallback="$fallback" '
+    function name(value) {
+      gsub(/^["\047]|["\047]$/, "", value)
+      sub(/^[^:]+:\/\//, "", value)
+      sub(/:[0-9]+$/, "", value)
+      sub(/\.$/, "", value)
+      return tolower(value)
+    }
+    tolower($1) == "<virtualhost" && ++blocks > 1 { exit }
+    tolower($1) == "servername" && NF > 1 { primary = name($2) }
+    tolower($1) == "serveralias" {
+      for (i = 2; i <= NF && $i !~ /^#/; i++) {
+        value = name($i)
+        if (value ~ /^[a-z0-9_][a-z0-9_.-]*$/ && !seen[value]++) aliases[++count] = value
       }
-    }' "$vhost")
+    }
+    END {
+      if (primary == "") primary = name(fallback)
+      if (primary !~ /^[a-z0-9_][a-z0-9_.-]*$/) exit 1
+      print primary
+      for (i = 1; i <= count; i++) if (aliases[i] != primary) print aliases[i]
+    }
+  ' "$vhost")" || {
+    printf -- "${MSG[certs.no_site]}\n" "${RED}$fallback${WHITE}" >&2
+    return 1
+  }
+  local -a names=()
+  mapfile -t names <<< "$domains"
+  # Обе ссылки возвращают значения в переменные вызывающей функции.
+  # shellcheck disable=SC2034
+  primary_ref="${names[0]}"
+  # shellcheck disable=SC2034
+  aliases_ref=("${names[@]:1}")
 }
 
 function self_signed_cert_exists_for_site() {
@@ -280,10 +315,9 @@ function selectel_certificate_sites() {
 
   for vhost_file in /etc/httpd/conf.d/*-selectel-ssl.conf; do
     [[ -f "$vhost_file" ]] || continue
-    if grep -Fqx '# Managed by RISH Selectel certificate integration.' "$vhost_file" &&
-      grep -Eq '^[[:space:]]*SSLCertificateFile[[:space:]]+/etc/pki/tls/rish/selectel/' "$vhost_file" &&
-      grep -Eq '^[[:space:]]*SSLCertificateKeyFile[[:space:]]+/etc/pki/tls/rish/selectel/' "$vhost_file"; then
-      site_name="$(awk 'tolower($1)=="servername" && NF>1 {print $2; exit}' "$vhost_file")"
+    site_name="${vhost_file##*/}"
+    if selectel_certificate_is_configured_for_site "${site_name%-selectel-ssl.conf}"; then
+      site_name="$(apache_vhost_directive_value "$vhost_file" ServerName)"
       [[ -n "$site_name" ]] || site_name="${vhost_file##*/}"
       site_name="${site_name%-selectel-ssl.conf}"
       if [[ -z "${seen_sites[${site_name,,}]:-}" ]]; then
@@ -305,7 +339,7 @@ function format_certificate_sites() {
     result+="${sites[$index]}"
   done
   if ((${#sites[@]} > limit)); then
-    result+=", и ещё $((${#sites[@]} - limit))"
+    result+=", $(printf -- "${MSG[certs.more]}" "$((${#sites[@]} - limit))")"
   fi
   printf '%s' "$result"
 }
@@ -318,6 +352,7 @@ function selectel_certificate_is_configured_for_site() {
   [[ -f "$vhost_file" ]] || return 1
   grep -Fqx '# Managed by RISH Selectel certificate integration.' "$vhost_file" || return 1
   awk -v storage_prefix="$storage_prefix" '
+    {gsub(/^["\047]|["\047]$/, "", $2)}
     tolower($1)=="sslcertificatefile" && index($2, storage_prefix)==1 {certificate=1}
     tolower($1)=="sslcertificatekeyfile" && index($2, storage_prefix)==1 {private_key=1}
     END {exit !(certificate && private_key)}
@@ -332,10 +367,36 @@ function self_signed_certificate_is_configured_for_site() {
 
   [[ -f "$vhost_file" ]] || return 1
   awk -v certificate_file="$certificate_file" -v private_key_file="$private_key_file" '
+    {gsub(/^["\047]|["\047]$/, "", $2)}
     tolower($1)=="sslcertificatefile" && $2==certificate_file {certificate=1}
     tolower($1)=="sslcertificatekeyfile" && $2==private_key_file {private_key=1}
     END {exit !(certificate && private_key)}
   ' "$vhost_file"
+}
+
+# Удаляем файл целиком, поэтому в нём не должно быть других сайтов или пар ключей.
+certs_check_ssl_vhost() {
+  local file="$1" site="$2"
+  if ! awk -v site="$site" '
+    tolower($1) == "<virtualhost" {
+      if (++blocks != 1 || $0 !~ /:443([[:space:]]|>)/) exit 1
+      inside = 1
+    }
+    tolower($1) ~ /^<\/virtualhost>?$/ { closed++; inside = 0 }
+    inside && tolower($1) == "servername" {
+      gsub(/^["\047]|["\047]$/, "", $2)
+      sub(/^[^:]+:\/\//, "", $2)
+      sub(/:[0-9]+$/, "", $2)
+      sub(/\.$/, "", $2)
+      if (++names != 1 || tolower($2) != tolower(site)) exit 1
+    }
+    inside && tolower($1) == "sslcertificatefile" { certs++ }
+    inside && tolower($1) == "sslcertificatekeyfile" { keys++ }
+    END { if (blocks != 1 || closed != 1 || inside || names != 1 || certs != 1 || keys != 1) exit 1 }
+  ' "$file"; then
+    printf -- "${MSG[certs.ambiguous_vhost]}\n" "${YELLOW}$file${WHITE}" "${YELLOW}$site${WHITE}" >&2
+    return 1
+  fi
 }
 
 function apache_vhost_directive_value() {
@@ -343,7 +404,7 @@ function apache_vhost_directive_value() {
   local directive="$2"
 
   awk -v directive="$directive" '
-    tolower($1)==tolower(directive) {print $2; exit}
+    tolower($1)==tolower(directive) {gsub(/^["\047]|["\047]$/, "", $2); print $2; exit}
   ' "$vhost_file"
 }
 
@@ -362,7 +423,7 @@ function certbot_certificate_is_configured_for_site() {
 
   lineage_dir="${fullchain_file%/fullchain.pem}"
   lineage_name="${lineage_dir#/etc/letsencrypt/live/}"
-  [[ -n "$lineage_name" && "$lineage_name" != */* ]] || return 1
+  [[ -n "$lineage_name" && "$lineage_name" != */* && "$lineage_name" != . && "$lineage_name" != .. ]] || return 1
   [[ "$private_key_file" == "${lineage_dir}/privkey.pem" ]]
 }
 
@@ -401,40 +462,29 @@ function print_configured_certificate_type() {
     certificate_types+=("Selectel")
   fi
   if self_signed_certificate_is_configured_for_site "$site_name"; then
-    certificate_types+=("самоподписанный")
+    certificate_types+=("${MSG[site.cert.self_signed]}")
   fi
   if certbot_certificate_is_configured_for_site "$site_name"; then
     certificate_types+=("Let’s Encrypt")
   fi
 
   if ((${#certificate_types[@]} == 0)); then
-    echo -e "Сертификат: ${YELLOW}не настроен${WHITE}"
+    printf '%s %s\n' "${MSG[site.certificate]}" "${YELLOW}${MSG[certs.not_configured]}${WHITE}"
   elif ((${#certificate_types[@]} == 1)); then
     certificate_types_text="${certificate_types[0]}"
-    echo -e "Используется сертификат: ${YELLOW}${certificate_types_text}${WHITE}"
+    printf -- "${MSG[certs.configured]}\n" "${YELLOW}$certificate_types_text${WHITE}"
   else
     printf -v certificate_types_text '%s, ' "${certificate_types[@]}"
     certificate_types_text="${certificate_types_text%, }"
-    echo -e "Настроены SSL-конфигурации: ${YELLOW}${certificate_types_text}${WHITE}"
+    printf -- "${MSG[certs.multiple]}\n" "${YELLOW}$certificate_types_text${WHITE}"
   fi
   echo
 }
 
-function selectel_certificate_script_path() {
-  local selectel_certificate_script="/root/rish/scripts/certificates/selectel.sh"
-
-  if [[ ! -f "$selectel_certificate_script" ]]; then
-    selectel_certificate_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/certificates/selectel.sh"
-  fi
-  [[ -f "$selectel_certificate_script" ]] || return 1
-  printf '%s' "$selectel_certificate_script"
-}
-
 function run_selectel_certificate_command() {
-  local selectel_certificate_script
-
-  if ! selectel_certificate_script="$(selectel_certificate_script_path)"; then
-    echo "Не найден скрипт управления сертификатами Selectel." >&2
+  local selectel_certificate_script="$RISH_HOME/scripts/certificates/selectel.sh"
+  if [[ ! -f "$selectel_certificate_script" ]]; then
+    printf '%s\n' "${MSG[certs.selectel_missing]}" >&2
     return 1
   fi
   bash "$selectel_certificate_script" "$@"
@@ -448,25 +498,38 @@ function selectel_certificate_sync_is_ready() {
     systemctl is-active --quiet "$sync_timer" 2>/dev/null
 }
 
+# Пустой результат означает, что ссылок нет. Ошибка чтения запрещает замену или отзыв.
 function find_other_vhost_certificate_reference() {
-  local certificate_file="$1"
-  local private_key_file="$2"
-  local excluded_vhost="$3"
-  local vhost_file
-
+  local certificate_file="$1" private_key_file="$2" excluded_vhost="$3" vhost_file found
+  local alternate=""
+  if [[ "$certificate_file" == /etc/letsencrypt/live/*/fullchain.pem ]]; then
+    alternate="${certificate_file%/*}/cert.pem"
+  fi
   for vhost_file in /etc/httpd/conf.d/*.conf; do
     [[ -f "$vhost_file" && "$vhost_file" != "$excluded_vhost" ]] || continue
-    if awk -v certificate_file="$certificate_file" -v private_key_file="$private_key_file" '
-      tolower($1)=="sslcertificatefile" && $2==certificate_file {found=1}
-      tolower($1)=="sslcertificatekeyfile" && $2==private_key_file {found=1}
-      END {exit !found}
-    ' "$vhost_file"; then
+    if ! found="$(awk -v cert="$certificate_file" -v alt="$alternate" -v key="$private_key_file" '
+      {gsub(/^["\047]|["\047]$/, "", $2)}
+      tolower($1)=="sslcertificatefile" && ($2==cert || (alt!="" && $2==alt)) {print 1; exit}
+      tolower($1)=="sslcertificatekeyfile" && $2==key {print 1; exit}
+    ' "$vhost_file")"; then
+      printf '%s\n' "${MSG[certs.references_failed]}" >&2
+      return 1
+    fi
+    if [[ -n "$found" ]]; then
       printf '%s' "$vhost_file"
       return 0
     fi
   done
+  return 0
+}
 
-  return 1
+certificate_is_exclusive() {
+  local other_vhost
+  other_vhost="$(find_other_vhost_certificate_reference "$@")" || return 1
+  if [[ -n "$other_vhost" ]]; then
+    printf -- "${MSG[certs.shared]}\n" "${YELLOW}$other_vhost${WHITE}" >&2
+    return 1
+  fi
 }
 
 function remove_selectel_certificate_for_site() {
@@ -475,172 +538,212 @@ function remove_selectel_certificate_for_site() {
   run_selectel_certificate_command remove-local "$site_name"
 }
 
-function remove_self_signed_certificate_for_site() {
-  local site_name="$1"
-  local vhost_file="/etc/httpd/conf.d/${site_name}-ssl.conf"
-  local certificate_file="/etc/pki/tls/certs/${site_name}.crt"
-  local private_key_file="/etc/pki/tls/private/${site_name}.key"
-  local other_vhost=""
-  local temp_dir
-  local choice
-
-  if ! self_signed_certificate_is_configured_for_site "$site_name"; then
-    echo "Для этого сайта не найдена самоподписанная SSL-конфигурация RISH." >&2
-    return 1
-  fi
-  if ! command -v apachectl >/dev/null 2>&1 || ! command -v systemctl >/dev/null 2>&1; then
-    echo "Не найдены команды для проверки и перезагрузки Apache." >&2
-    return 1
-  fi
-
-  echo -e "Удалить самоподписанный сертификат с сайта ${YELLOW}${site_name}${WHITE}?"
-  echo "Сайт останется доступен по HTTP."
-  vertical_menu "current" 2 0 38 "Удалить с сайта" "Отмена"
-  choice=$?
-  [[ "$choice" == "0" ]] || return 0
-
-  other_vhost="$(find_other_vhost_certificate_reference \
-    "$certificate_file" "$private_key_file" "$vhost_file")" || other_vhost=""
-  temp_dir="$(mktemp -d)" || return 1
-  chmod 700 "$temp_dir" 2>/dev/null || true
-  cp -p "$vhost_file" "${temp_dir}/vhost.conf" || {
-    rm -rf -- "$temp_dir"
-    return 1
-  }
-  rm -f -- "$vhost_file" || {
-    rm -rf -- "$temp_dir"
-    return 1
-  }
-
-  if ! apachectl configtest || ! systemctl reload httpd; then
-    if cp -p "${temp_dir}/vhost.conf" "$vhost_file" &&
-      apachectl configtest >/dev/null 2>&1 &&
-      systemctl reload httpd >/dev/null 2>&1; then
-      echo "Не удалось применить удаление SSL-конфигурации; прежний vhost восстановлен." >&2
-      rm -rf -- "$temp_dir"
-    else
-      echo "Не удалось применить удаление SSL-конфигурации и полностью восстановить прежний vhost." >&2
-      echo -e "Резервная копия сохранена: ${YELLOW}${temp_dir}/vhost.conf${WHITE}" >&2
+# Каждая операция выполняется в своей подоболочке. Временный каталог доступен только root.
+certs_prepare_files() {
+  local file
+  for file in "$@"; do
+    if [[ -L "$file" || ( -e "$file" && ! -f "$file" ) ]]; then
+      printf -- "${MSG[certs.unsafe_file]}\n" "${RED}$file${WHITE}" >&2
+      return 1
     fi
-    return 1
-  fi
-
-  if [[ -n "$other_vhost" ]]; then
-    echo -e "Файлы сертификата сохранены: их использует ${YELLOW}${other_vhost}${WHITE}."
-  elif ! rm -f -- "$certificate_file" "$private_key_file"; then
-    rm -rf -- "$temp_dir"
-    echo "SSL-конфигурация удалена, но удалить файлы самоподписанного сертификата полностью не удалось." >&2
-    return 1
-  fi
-
-  rm -rf -- "$temp_dir"
-  echo -e "Самоподписанный сертификат удален с сайта ${GREEN}${site_name}${WHITE}."
+    if [[ -f "$file" ]] && ! cp -p -- "$file" "$cert_work/old-${file##*/}"; then
+      printf -- "${MSG[common.backup_failed]}\n" "${RED}$file${WHITE}" >&2
+      return 1
+    fi
+  done
 }
 
-function revoke_certbot_certificate_for_site() {
-  local site_name="$1"
-  local vhost_file="/etc/httpd/conf.d/${site_name}-le-ssl.conf"
-  local fullchain_file
-  local private_key_file
-  local lineage_dir
-  local lineage_name
-  local certificate_file
-  local certificate_end_date
-  local certificate_end_timestamp
-  local current_timestamp
-  local certificate_expired=0
-  local confirmation_label="Отозвать и удалить"
-  local other_vhost=""
-  local temp_dir
-  local choice
-  local required_command
-  local -a certbot_args=()
-
-  if ! certbot_certificate_is_configured_for_site "$site_name"; then
-    echo "Для этого сайта не найдена SSL-конфигурация Let’s Encrypt." >&2
+certs_restore_files() {
+  local reload="$1" file backup failed=0
+  trap '' INT TERM HUP
+  shift
+  for file in "$@"; do
+    backup="$cert_work/old-${file##*/}"
+    if [[ -f "$backup" ]]; then
+      if ! cp -p -- "$backup" "$file"; then
+        printf -- "${MSG[common.restore_failed]}\n" "${RED}$file${WHITE}" >&2
+        failed=1
+      fi
+    elif ! rm -f -- "$file"; then
+      printf -- "${MSG[common.remove_file]}\n" "${RED}$file${WHITE}" >&2
+      failed=1
+    fi
+  done
+  if ((reload && !failed)) && ! { apachectl configtest && systemctl reload httpd; }; then
+    failed=1
+  fi
+  if ((failed)); then
+    trap - EXIT
+    printf -- "${MSG[certs.restore_failed]}\n" "${YELLOW}$cert_work${WHITE}" >&2
     return 1
   fi
-  for required_command in certbot apachectl systemctl openssl date; do
-    if ! command -v "$required_command" >/dev/null 2>&1; then
-      echo -e "Не найдена необходимая команда ${YELLOW}${required_command}${WHITE}." >&2
+  printf '%s\n' "${MSG[certs.restored]}" >&2
+}
+
+certs_apply_files() {
+  local action="$1" file backup mode reload_attempted=0
+  local -a changed=()
+  shift
+  for file in "$@"; do
+    backup="$cert_work/old-${file##*/}"
+    if [[ -L "$file" ]] ||
+      { [[ -f "$backup" ]] && ! cmp -s "$backup" "$file"; } ||
+      [[ ! -f "$backup" && -e "$file" ]]; then
+      printf -- "${MSG[certs.changed]}\n" "${YELLOW}$file${WHITE}" >&2
       return 1
     fi
   done
 
+  trap 'certs_restore_files "$reload_attempted" "${changed[@]}"; exit 1' INT TERM HUP
+  for file in "$@"; do
+    # При перевыпуске проверяем неизменность SSL-конфигурации, но сохраняем все её настройки.
+    if [[ "$action" == renew && "$file" == *.conf ]]; then continue; fi
+    changed+=("$file")
+    if [[ "$action" == remove ]]; then
+      if ! rm -f -- "$file"; then
+        printf -- "${MSG[common.remove_file]}\n" "${RED}$file${WHITE}" >&2
+        certs_restore_files 0 "${changed[@]}"
+        return 1
+      fi
+    else
+      mode=644
+      [[ "$file" != *.key ]] || mode=600
+      if ! install -m "$mode" -- "$cert_work/${file##*/}" "$file"; then
+        printf -- "${MSG[common.write_failed]}\n" "${RED}$file${WHITE}" >&2
+        certs_restore_files 0 "${changed[@]}"
+        return 1
+      fi
+    fi
+  done
+
+  if ! apachectl configtest; then
+    printf '%s\n' "${MSG[apache.reload.config_error]}" >&2
+    certs_restore_files 0 "${changed[@]}"
+    return 1
+  fi
+  reload_attempted=1
+  if ! systemctl reload httpd; then
+    printf '%s\n' "${MSG[apache.reload.failed]}" >&2
+    certs_restore_files 1 "${changed[@]}"
+    return 1
+  fi
+  trap - INT TERM HUP
+  printf -- "${MSG[apache.reload.success]}\n" "${GREEN}Apache${WHITE}"
+}
+
+function remove_self_signed_certificate_for_site() (
+  local site_name="$1" cert_work other_vhost required_command
+  local vhost_file="/etc/httpd/conf.d/${site_name}-ssl.conf"
+  local certificate_file="/etc/pki/tls/certs/${site_name}.crt"
+  local private_key_file="/etc/pki/tls/private/${site_name}.key"
+
+  if ! self_signed_certificate_is_configured_for_site "$site_name"; then
+    printf '%s\n' "${MSG[certs.no_self]}" >&2
+    return 1
+  fi
+  certs_check_ssl_vhost "$vhost_file" "$site_name" || return 1
+  for required_command in apachectl systemctl; do
+    if ! command -v "$required_command" >/dev/null 2>&1; then
+      printf -- "${MSG[common.command_missing]}\n" "${RED}$required_command${WHITE}" >&2
+      return 1
+    fi
+  done
+
+  cert_work="$(mktemp -d)" || { printf '%s\n' "${MSG[common.temp_dir_failed]}" >&2; return 1; }
+  trap 'rm -rf -- "$cert_work"' EXIT
+  certs_prepare_files "$vhost_file" || return 1
+  printf -- "${MSG[certs.remove_question]}\n" "${YELLOW}$site_name${WHITE}"
+  printf '%s\n' "${MSG[certs.http_hint]}"
+  vertical_menu current 2 0 38 "${MSG[certs.remove_button]}" "${MSG[common.cancel]}" || return 0
+
+  other_vhost="$(find_other_vhost_certificate_reference "$certificate_file" "$private_key_file" "$vhost_file")" || return 1
+  certs_apply_files remove "$vhost_file" || return 1
+  if [[ -n "$other_vhost" ]]; then
+    printf -- "${MSG[certs.shared_kept]}\n" "${YELLOW}$other_vhost${WHITE}"
+  elif ! rm -f -- "$certificate_file" "$private_key_file"; then
+    printf '%s\n' "${MSG[certs.remove_failed]}" >&2
+    return 1
+  fi
+  printf -- "${MSG[certs.removed]}\n" "${GREEN}$site_name${WHITE}"
+)
+
+certbot_read_expiry() {
+  local end_date end_timestamp now
+  if ! end_date="$(openssl x509 -in "$1" -noout -enddate 2>/dev/null)" ||
+    [[ "$end_date" != notAfter=* ]] ||
+    ! end_timestamp="$(date -d "${end_date#notAfter=}" +%s 2>/dev/null)" ||
+    ! now="$(date +%s)"; then
+    printf -- "${MSG[certs.expiry_failed]}\n" "${YELLOW}$1${WHITE}" >&2
+    return 1
+  fi
+  printf -v "$2" '%s' "$((end_timestamp <= now))"
+}
+
+function revoke_certbot_certificate_for_site() (
+  local site_name="$1" fullchain_file private_key_file lineage_dir lineage_name
+  local vhost_file="/etc/httpd/conf.d/${site_name}-le-ssl.conf"
+  local certificate_file certificate_expired confirmation_label cert_work required_command
+  local -a certbot_args=()
+
+  if ! certbot_certificate_is_configured_for_site "$site_name"; then
+    printf '%s\n' "${MSG[certs.no_certbot]}" >&2
+    return 1
+  fi
+  certs_check_ssl_vhost "$vhost_file" "$site_name" || return 1
+  for required_command in certbot apachectl systemctl openssl date; do
+    if ! command -v "$required_command" >/dev/null 2>&1; then
+      printf -- "${MSG[common.command_missing]}\n" "${YELLOW}$required_command${WHITE}" >&2
+      return 1
+    fi
+  done
   fullchain_file="$(apache_vhost_directive_value "$vhost_file" SSLCertificateFile)"
   private_key_file="$(apache_vhost_directive_value "$vhost_file" SSLCertificateKeyFile)"
   lineage_dir="${fullchain_file%/fullchain.pem}"
   lineage_name="${lineage_dir##*/}"
-  certificate_file="${lineage_dir}/cert.pem"
+  certificate_file="$lineage_dir/cert.pem"
   if [[ ! -f "$certificate_file" ]]; then
-    echo -e "Не найден сертификат Certbot: ${YELLOW}${certificate_file}${WHITE}." >&2
+    printf -- "${MSG[common.file_missing]}\n" "${YELLOW}$certificate_file${WHITE}" >&2
     return 1
   fi
-  if ! certificate_end_date="$(openssl x509 -in "$certificate_file" -noout -enddate 2>/dev/null)" ||
-    [[ "$certificate_end_date" != notAfter=* ]] ||
-    ! certificate_end_timestamp="$(date -d "${certificate_end_date#notAfter=}" +%s 2>/dev/null)" ||
-    ! current_timestamp="$(date +%s)"; then
-    echo -e "Не удалось определить срок действия сертификата Certbot: ${YELLOW}${certificate_file}${WHITE}." >&2
+
+  cert_work="$(mktemp -d)" || { printf '%s\n' "${MSG[common.temp_dir_failed]}" >&2; return 1; }
+  trap 'rm -rf -- "$cert_work"' EXIT
+  certs_prepare_files "$vhost_file" || return 1
+  if ! cp -p -- "$certificate_file" "$cert_work/confirmed.pem"; then
+    printf -- "${MSG[common.backup_failed]}\n" "${RED}$certificate_file${WHITE}" >&2
     return 1
   fi
-  if ((certificate_end_timestamp <= current_timestamp)); then
-    certificate_expired=1
-  fi
-  if other_vhost="$(find_other_vhost_certificate_reference \
-    "$fullchain_file" "$private_key_file" "$vhost_file")"; then
-    echo -e "Сертификат Certbot также использует ${YELLOW}${other_vhost}${WHITE}." >&2
-    echo "Операция остановлена, чтобы не нарушить работу другого vhost." >&2
-    return 1
-  fi
+  certbot_read_expiry "$certificate_file" certificate_expired || return 1
+  certificate_is_exclusive "$fullchain_file" "$private_key_file" "$vhost_file" || return 1
 
   if ((certificate_expired)); then
-    echo -e "Удалить истёкший сертификат Let’s Encrypt для сайта ${YELLOW}${site_name}${WHITE}?"
-    echo "Срок действия сертификата истёк; отзыв не требуется."
-    confirmation_label="Удалить истёкший"
+    printf -- "${MSG[certs.expired_question]}\n" "${YELLOW}$site_name${WHITE}"
+    printf '%s\n' "${MSG[certs.expired_info]}"
+    confirmation_label="${MSG[certs.expired_button]}"
   else
-    echo -e "Отозвать и удалить сертификат Let’s Encrypt для сайта ${YELLOW}${site_name}${WHITE}?"
+    printf -- "${MSG[certs.revoke_question]}\n" "${YELLOW}$site_name${WHITE}"
+    confirmation_label="${MSG[certs.revoke_button]}"
   fi
-  echo "Сайт останется доступен по HTTP."
-  vertical_menu "current" 2 0 42 "$confirmation_label" "Отмена"
-  choice=$?
-  [[ "$choice" == "0" ]] || return 0
+  printf '%s\n' "${MSG[certs.http_hint]}"
+  vertical_menu current 2 0 42 "$confirmation_label" "${MSG[common.cancel]}" || return 0
 
-  temp_dir="$(mktemp -d)" || return 1
-  chmod 700 "$temp_dir" 2>/dev/null || true
-  cp -p "$vhost_file" "${temp_dir}/vhost.conf" || {
-    rm -rf -- "$temp_dir"
-    return 1
-  }
-  rm -f -- "$vhost_file" || {
-    rm -rf -- "$temp_dir"
-    return 1
-  }
-
-  if ! apachectl configtest || ! systemctl reload httpd; then
-    if cp -p "${temp_dir}/vhost.conf" "$vhost_file" &&
-      apachectl configtest >/dev/null 2>&1 &&
-      systemctl reload httpd >/dev/null 2>&1; then
-      echo "Не удалось применить удаление SSL-конфигурации; прежний vhost восстановлен." >&2
-      rm -rf -- "$temp_dir"
-    else
-      echo "Не удалось применить удаление SSL-конфигурации и полностью восстановить прежний vhost." >&2
-      echo -e "Резервная копия сохранена: ${YELLOW}${temp_dir}/vhost.conf${WHITE}" >&2
-    fi
+  # За время диалога Certbot мог обновить сертификат, а другой сайт — подключить его.
+  if ! cmp -s "$cert_work/confirmed.pem" "$certificate_file"; then
+    printf -- "${MSG[certs.changed]}\n" "${YELLOW}$certificate_file${WHITE}" >&2
     return 1
   fi
-
-  if ! certificate_end_date="$(openssl x509 -in "$certificate_file" -noout -enddate 2>/dev/null)" ||
-    [[ "$certificate_end_date" != notAfter=* ]] ||
-    ! certificate_end_timestamp="$(date -d "${certificate_end_date#notAfter=}" +%s 2>/dev/null)" ||
-    ! current_timestamp="$(date +%s)"; then
-    echo -e "Не удалось повторно определить срок действия сертификата Certbot: ${YELLOW}${certificate_file}${WHITE}." >&2
-    echo "SSL-конфигурация сайта удалена; сайт оставлен на HTTP." >&2
-    rm -rf -- "$temp_dir"
+  certificate_is_exclusive "$fullchain_file" "$private_key_file" "$vhost_file" || return 1
+  certs_apply_files remove "$vhost_file" || return 1
+  if ! certbot_read_expiry "$certificate_file" certificate_expired; then
+    certs_restore_files 1 "$vhost_file"
     return 1
   fi
-  certificate_expired=0
-  if ((certificate_end_timestamp <= current_timestamp)); then
-    certificate_expired=1
+  if ! cmp -s "$cert_work/confirmed.pem" "$certificate_file"; then
+    printf -- "${MSG[certs.changed]}\n" "${YELLOW}$certificate_file${WHITE}" >&2
+    certs_restore_files 1 "$vhost_file"
+    return 1
+  fi
+  if ((certificate_expired)); then
     certbot_args=(delete --cert-name "$lineage_name" --non-interactive)
   else
     certbot_args=(revoke --cert-path "$certificate_file" --delete-after-revoke --non-interactive)
@@ -648,28 +751,24 @@ function revoke_certbot_certificate_for_site() {
 
   if ! certbot "${certbot_args[@]}"; then
     if ((certificate_expired)); then
-      echo "Не удалось полностью удалить истёкший сертификат Certbot." >&2
-      echo "SSL-конфигурация сайта удалена; сайт оставлен на HTTP." >&2
+      printf '%s\n' "${MSG[certs.expired_failed]}" "${MSG[certs.http_only]}" >&2
     else
-      echo "Не удалось полностью отозвать и удалить сертификат Certbot." >&2
-      echo "SSL-конфигурация сайта удалена; сайт оставлен на HTTP, поскольку состояние отзыва неизвестно." >&2
+      printf '%s\n' "${MSG[certs.revoke_failed]}" "${MSG[certs.revoke_unknown]}" >&2
     fi
     if [[ -f "$certificate_file" ]]; then
-      echo -e "Lineage Certbot сохранен в ${YELLOW}${lineage_dir}${WHITE} для повторной попытки." >&2
+      printf -- "${MSG[certs.retry]}\n" "${YELLOW}$lineage_dir${WHITE}" >&2
     else
-      echo "Файлы lineage уже удалены. Проверьте журнал Certbot, чтобы уточнить результат операции." >&2
+      printf '%s\n' "${MSG[certs.check_log]}" >&2
     fi
-    rm -rf -- "$temp_dir"
     return 1
   fi
 
-  rm -rf -- "$temp_dir"
   if ((certificate_expired)); then
-    echo -e "Истёкший сертификат Let’s Encrypt удален для сайта ${GREEN}${site_name}${WHITE}."
+    printf -- "${MSG[certs.expired_removed]}\n" "${GREEN}$site_name${WHITE}"
   else
-    echo -e "Сертификат Let’s Encrypt отозван и удален для сайта ${GREEN}${site_name}${WHITE}."
+    printf -- "${MSG[certs.revoked]}\n" "${GREEN}$site_name${WHITE}"
   fi
-}
+)
 
 function remove_configured_certificate_for_site() {
   local site_name="$1"
@@ -680,28 +779,28 @@ function remove_configured_certificate_for_site() {
 
   if selectel_certificate_is_configured_for_site "$site_name"; then
     actions+=("selectel")
-    labels+=("Удалить локальный сертификат Selectel")
+    labels+=("${MSG[certs.remove_selectel]}")
   fi
   if self_signed_certificate_is_configured_for_site "$site_name"; then
     actions+=("self-signed")
-    labels+=("Удалить самоподписанный сертификат")
+    labels+=("${MSG[certs.remove_self]}")
   fi
   if certbot_certificate_is_configured_for_site "$site_name"; then
     actions+=("certbot")
-    labels+=("Отозвать и удалить сертификат Let’s Encrypt")
+    labels+=("${MSG[certs.remove_certbot]}")
   fi
 
   if ((${#actions[@]} == 0)); then
-    echo -e "Для сайта ${YELLOW}${site_name}${WHITE} не найдена поддерживаемая SSL-конфигурация."
+    printf -- "${MSG[certs.unsupported]}\n" "${YELLOW}$site_name${WHITE}"
     return 0
   fi
 
   if ((${#actions[@]} == 1)); then
     action="${actions[0]}"
   else
-    echo -e "Для сайта ${YELLOW}${site_name}${WHITE} найдено несколько SSL-конфигураций."
-    vertical_menu "current" 2 0 52 "${labels[@]}" "Отмена"
-    choice=$?
+    printf -- "${MSG[certs.choose_remove]}\n" "${YELLOW}$site_name${WHITE}"
+    choice=0
+    vertical_menu current 2 0 52 "${labels[@]}" "${MSG[common.cancel]}" || choice=$?
     if ((choice == 255 || choice >= ${#actions[@]})); then
       return 0
     fi
@@ -740,17 +839,17 @@ function print_selectel_certificate_sync_warning() {
 
   if command -v systemctl >/dev/null 2>&1 &&
     systemctl is-failed --quiet "$sync_service" 2>/dev/null; then
-    echo -e "Последняя автоматическая синхронизация сертификатов Selectel ${YELLOW}завершилась ошибкой${WHITE}."
-    followup_message="Подробности: journalctl -u ${sync_service}"
+    printf '%s\n' "${MSG[certs.sync_failed]}"
+    printf -v followup_message -- "${MSG[common.details]}" "journalctl -u $sync_service"
   elif command -v systemctl >/dev/null 2>&1 &&
     systemctl is-enabled --quiet "$sync_timer" 2>/dev/null; then
-    echo -e "Автоматическая синхронизация сертификатов Selectel ${YELLOW}включена, но timer не активен${WHITE}."
+    printf '%s\n' "${MSG[certs.sync_inactive]}"
   else
-    echo -e "Автоматическая синхронизация сертификатов Selectel ${YELLOW}не включена${WHITE}."
-    followup_message="Включить её можно в основном меню сертификатов."
+    printf '%s\n' "${MSG[certs.sync_off]}"
+    followup_message="${MSG[certs.sync_hint]}"
   fi
   sites_text="$(format_certificate_sites "${selectel_sites[@]}")"
-  echo -e "SSL-конфигурации Selectel найдены для: ${YELLOW}${sites_text}${WHITE}."
+  printf -- "${MSG[certs.sync_sites]}\n" "${YELLOW}$sites_text${WHITE}"
   [[ -z "$followup_message" ]] || echo "$followup_message"
   echo
 }
@@ -775,221 +874,152 @@ function print_certbot_certificate_renewal_warning() {
   fi
 
   if ! command -v certbot >/dev/null 2>&1; then
-    echo -e "Для установленных сертификатов Let’s Encrypt команда ${YELLOW}certbot не найдена${WHITE}."
+    printf -- "${MSG[certs.renew_missing]}\n" "${YELLOW}certbot${WHITE}"
   elif ! command -v systemctl >/dev/null 2>&1; then
-    echo -e "Не удалось проверить автоматическое обновление Certbot: команда ${YELLOW}systemctl не найдена${WHITE}."
+    printf -- "${MSG[certs.renew_check]}\n" "${YELLOW}systemctl${WHITE}"
   elif ! systemctl cat "$renew_timer" >/dev/null 2>&1; then
-    echo -e "Для установленных сертификатов Let’s Encrypt timer ${YELLOW}${renew_timer} не найден${WHITE}."
+    printf -- "${MSG[certs.renew_timer]}\n" "${YELLOW}$renew_timer${WHITE}"
   elif systemctl is-failed --quiet "$renew_service" 2>/dev/null; then
-    echo -e "Последнее автоматическое обновление сертификатов Certbot ${YELLOW}завершилось ошибкой${WHITE}."
-    followup_message="Подробности: journalctl -u ${renew_service}"
+    printf '%s\n' "${MSG[certs.renew_failed]}"
+    printf -v followup_message -- "${MSG[common.details]}" "journalctl -u $renew_service"
   elif systemctl is-enabled --quiet "$renew_timer" 2>/dev/null; then
-    echo -e "Автоматическое обновление сертификатов Certbot ${YELLOW}включено, но timer не активен${WHITE}."
+    printf '%s\n' "${MSG[certs.renew_inactive]}"
   else
-    echo -e "Для установленных сертификатов Certbot автоматическое обновление ${YELLOW}не включено${WHITE}."
-    followup_message="Включить timer: systemctl enable --now ${renew_timer}"
+    printf '%s\n' "${MSG[certs.renew_off]}"
+    printf -v followup_message -- "${MSG[certs.renew_hint]}" "systemctl enable --now $renew_timer"
   fi
   sites_text="$(format_certificate_sites "${certbot_sites[@]}")"
-  echo -e "SSL-конфигурации Certbot найдены для: ${YELLOW}${sites_text}${WHITE}."
-  echo "Автоматическое обновление этих сертификатов требует внимания."
+  printf -- "${MSG[certs.renew_sites]}\n" "${YELLOW}$sites_text${WHITE}"
+  printf '%s\n' "${MSG[certs.renew_attention]}"
   [[ -z "$followup_message" ]] || echo "$followup_message"
   echo
 }
 
-function create_self_signed_cert_for_site() {
-  local site_name="$1"
+render_self_signed_vhost() {
+  local vhost="$1" key_file="$2" cert_file="$3"
+  awk -v key="$key_file" -v cert="$cert_file" '
+    tolower($1) == "<virtualhost" {
+      if (++blocks > 1 || !sub(/:80[[:space:]]*>/, ":443>")) exit 1
+    }
+    tolower($1) == "serversignature" { signature = tolower($2) }
+    tolower($0) ~ /^[[:space:]]*<\/virtualhost[[:space:]]*>/ {
+      if (signature != "off") print "ServerSignature Off"
+      print "SSLCertificateFile " cert
+      print "SSLCertificateKeyFile " key
+      closed++
+    }
+    {print}
+    END {if (blocks != 1 || closed != 1) exit 1}
+  ' "$vhost"
+}
+
+function create_self_signed_cert_for_site() (
+  local site_name="$1" server_name cert_work choice=0 action=install
   local vhost="/etc/httpd/conf.d/${site_name}.conf"
-  local server_name
-  local ttssl="${site_name}-ssl.conf"
-  local tmpcfg="rish_temp_file_for_creating_selfsigned_cert.txt"
-  local openssl_error_file="rish_temp_file_for_openssl_error.txt"
   local key_file="/etc/pki/tls/private/${site_name}.key"
   local cert_file="/etc/pki/tls/certs/${site_name}.crt"
-  local ssl_conf="/etc/httpd/conf.d/${ttssl}"
-  local choice
-  local old_pwd
-  local rc=0
-  local i
-  local d
-  local a
-  local -a aliases_flat=()
+  local ssl_conf="/etc/httpd/conf.d/${site_name}-ssl.conf"
+  local i=1 domain
   local -a aliases=()
-  local -a all_dns=()
-  declare -A seen=()
-  declare -A dns_seen=()
 
-  if [[ ! -f "$vhost" ]]; then
-    echo -e "${RED}${site_name}${WHITE} это не сайт (не vhost)"
+  if [[ -z "$site_name" || "$site_name" == */* || ! -f "$vhost" ]]; then
+    printf -- "${MSG[certs.no_site]}\n" "${RED}$site_name${WHITE}" >&2
     return 1
   fi
+  if [[ -f "$ssl_conf" ]]; then
+    if ! self_signed_certificate_is_configured_for_site "$site_name"; then
+      printf -- "${MSG[certs.foreign]}\n" "${YELLOW}$ssl_conf${WHITE}" >&2
+      return 1
+    fi
+    certs_check_ssl_vhost "$ssl_conf" "$site_name" || return 1
+    action=renew
+    vhost="$ssl_conf"
+  fi
 
-  if [[ -f "$key_file" || -f "$cert_file" || -f "$ssl_conf" ]]; then
-    echo -e "Для сайта ${GREEN}${site_name}${WHITE} уже найден самоподписанный SSL:"
-    [[ -f "$cert_file" ]] && echo -e "  сертификат: ${YELLOW}${cert_file}${WHITE}"
-    [[ -f "$key_file" ]] && echo -e "  ключ: ${YELLOW}${key_file}${WHITE}"
-    [[ -f "$ssl_conf" ]] && echo -e "  vhost: ${YELLOW}${ttssl}${WHITE}"
-    vertical_menu "current" 2 0 38 \
-      "Перевыпустить сертификат" \
-      "Оставить существующий" \
-      "Выйти"
-    choice=$?
+  cert_work="$(mktemp -d)" || { printf '%s\n' "${MSG[common.temp_dir_failed]}" >&2; return 1; }
+  trap 'rm -rf -- "$cert_work"' EXIT
+  certs_prepare_files "$key_file" "$cert_file" "$ssl_conf" || return 1
+  if self_signed_cert_exists_for_site "$site_name"; then
+    printf -- "${MSG[certs.existing]}\n" "${GREEN}$site_name${WHITE}"
+    [[ ! -f "$cert_file" ]] || printf -- "  ${MSG[certs.certificate]}\n" "${YELLOW}$cert_file${WHITE}"
+    [[ ! -f "$key_file" ]] || printf -- "  ${MSG[certs.key]}\n" "${YELLOW}$key_file${WHITE}"
+    [[ ! -f "$ssl_conf" ]] || printf -- "  ${MSG[certs.vhost]}\n" "${YELLOW}${ssl_conf##*/}${WHITE}"
+    vertical_menu current 2 0 38 "${MSG[certs.reissue]}" "${MSG[certs.keep]}" "${MSG[common.exit]}" || choice=$?
     case "$choice" in
-      0)
-        ;;
-      1)
-        echo "Существующий self-signed SSL оставлен без изменений."
-        return 0
-        ;;
-      *)
-        echo "Создание self-signed SSL отменено."
-        return 0
-        ;;
+      0) ;;
+      1) printf '%s\n' "${MSG[certs.kept]}"; return 0 ;;
+      *) printf '%s\n' "${MSG[certs.cancelled]}"; return 0 ;;
     esac
   fi
 
-  server_name="$(awk 'BEGIN{IGNORECASE=1} $1=="ServerName"{print $2; exit}' "$vhost")"
-  [[ -z "$server_name" ]] && server_name="$site_name"
+  certificate_is_exclusive "$cert_file" "$key_file" "$ssl_conf" || return 1
+  certificate_domains "$vhost" "$site_name" server_name aliases || return 1
+  if [[ "$action" == install ]] && ! render_self_signed_vhost "$vhost" "$key_file" "$cert_file" >"$cert_work/${ssl_conf##*/}"; then
+    printf -- "${MSG[certs.invalid_vhost]}\n" "${YELLOW}$vhost${WHITE}" >&2
+    return 1
+  fi
 
-  collect_vhost_aliases "$vhost" aliases_flat
-  for a in "${aliases_flat[@]}"; do
-    [[ -z "$a" ]] && continue
-    [[ "$a" == "$server_name" ]] && continue
-    [[ "$a" == \** ]] && continue
-    if [[ -z "${seen[$a]}" ]]; then
-      aliases+=("$a")
-      seen["$a"]=1
-    fi
-  done
-
-  all_dns+=("$server_name")
-  dns_seen["$server_name"]=1
-  for a in "${aliases[@]}"; do
-    if [[ -z "${dns_seen[$a]}" ]]; then
-      all_dns+=("$a")
-      dns_seen["$a"]=1
-    fi
-  done
-
-  old_pwd="$PWD"
-  cd /etc/httpd/conf.d || return 1
-  rm -f "${site_name}-ssl"* "$openssl_error_file" 2>/dev/null
-
-  {
-    echo "[req]"
-    echo "distinguished_name = req_distinguished_name"
-    echo "x509_extensions = v3_req"
-    echo "prompt = no"
-    echo "[req_distinguished_name]"
-    echo "CN = ${server_name}"
-    echo "[v3_req]"
-    echo "keyUsage = critical, digitalSignature, keyAgreement"
-    echo "extendedKeyUsage = serverAuth"
-    echo "subjectAltName = @alt_names"
-    echo "[alt_names]"
-    i=1
-    for d in "${all_dns[@]}"; do
-      echo "DNS.$i = $d"
-      ((i++))
+  if ! {
+    printf '%s\n' '[req]' 'distinguished_name = req_distinguished_name' 'x509_extensions = v3_req' \
+      'prompt = no' '[req_distinguished_name]' "CN = $server_name" '[v3_req]' \
+      'keyUsage = critical, digitalSignature, keyAgreement' 'extendedKeyUsage = serverAuth' \
+      'subjectAltName = @alt_names' '[alt_names]'
+    for domain in "$server_name" "${aliases[@]}"; do
+      printf 'DNS.%s = %s\n' "$i" "$domain"
+      i=$((i + 1))
     done
-  } >"$tmpcfg"
+  } >"$cert_work/openssl.cnf"; then
+    printf -- "${MSG[common.write_failed]}\n" "${RED}$cert_work/openssl.cnf${WHITE}" >&2
+    return 1
+  fi
 
-  echo -e "Создаем самоподписанный SSL сертификат для сайта ${GREEN}${site_name}${WHITE}."
-  if ! openssl req -x509 -nodes \
-    -newkey rsa:2048 \
-    -keyout "$key_file" \
-    -out "$cert_file" \
-    -sha256 \
-    -days 3650 \
-    -subj "/CN=${server_name}" \
-    -config "$tmpcfg" \
-    2>"$openssl_error_file"; then
-    rm -f "$tmpcfg"
-    echo -e "Не удалось создать самоподписанный SSL-сертификат для ${RED}${site_name}${WHITE}."
-    if [[ -s "$openssl_error_file" ]]; then
-      echo -e "${YELLOW}openssl:${WHITE}"
-      sed 's/^/  /' "$openssl_error_file"
+  printf -- "${MSG[certs.create]}\n" "${GREEN}$site_name${WHITE}"
+  if ! openssl req -x509 -nodes -newkey rsa:2048 \
+    -keyout "$cert_work/${key_file##*/}" -out "$cert_work/${cert_file##*/}" \
+    -sha256 -days 3650 -subj "/CN=$server_name" -config "$cert_work/openssl.cnf" \
+    2>"$cert_work/openssl.log"; then
+    printf -- "${MSG[certs.create_failed]}\n" "${RED}$site_name${WHITE}" >&2
+    if [[ -s "$cert_work/openssl.log" ]]; then
+      printf '  %s\n' 'OpenSSL:' >&2
+      sed 's/^/  /' "$cert_work/openssl.log" >&2
     fi
-    rm -f "$openssl_error_file"
-    cd "$old_pwd" || true
     return 1
   fi
 
-  rm -f "$tmpcfg" "$openssl_error_file"
-
-  if ! cp "${site_name}.conf" "$ttssl"; then
-    cd "$old_pwd" || true
-    return 1
-  fi
-  sed -E -i 's#(<VirtualHost[[:space:]]+)([^>]*):80>#\1\2:443>#g' "$ttssl"
-  sed -i "/<\/VirtualHost>/i ServerSignature Off\nSSLCertificateFile /etc/pki/tls/certs/${site_name}.crt\nSSLCertificateKeyFile /etc/pki/tls/private/${site_name}.key" "$ttssl"
-
-  if apachectl configtest; then
-    systemctl reload httpd
-    echo "Сервер перезагружен."
-  else
-    echo -e "Сервер не был перезагружен. ${RED}Ошибка${WHITE} в конфигурации Apache."
-    rc=1
-  fi
-
-  if [[ "$rc" -eq 0 ]]; then
-    echo -e "Самоподписанный SSL сертификат для сайта ${GREEN}${site_name}${WHITE} создан."
-  fi
-
-  cd "$old_pwd" || true
-  return "$rc"
-}
+  certs_apply_files "$action" "$key_file" "$cert_file" "$ssl_conf" || return 1
+  printf -- "${MSG[certs.created]}\n" "${GREEN}$site_name${WHITE}"
+)
 
 certs() {
   RISH_CERTS_EXIT_WITHOUT_PAUSE=0
   clear
-  local site_name="$1"
+  local site_name="$1" server_name alias action choice=0
   local vhost="/etc/httpd/conf.d/${site_name}.conf"
+  local -a aliases=() certificate_menu_actions=() certificate_menu_items=()
+  local -a installed_selectel_sites=()
+  local has_configured_certificate=0 uses_selectel_certificate=0 has_self_signed=0
 
-  echo -e "Сертификат для сайта ${GREEN}${site_name}${WHITE}"
-  echo
-
-  if [[ ! -f "$vhost" ]]; then
-    echo -e "${RED}${site_name}${WHITE} это не сайт (не vhost)"
+  printf -- "${MSG[certs.title]}\n\n" "${GREEN}$site_name${WHITE}"
+  if [[ -z "$site_name" || "$site_name" == */* || ! -f "$vhost" ]]; then
+    printf -- "${MSG[certs.no_site]}\n" "${RED}$site_name${WHITE}" >&2
     return 1
   fi
+  if self_signed_certificate_is_configured_for_site "$site_name"; then
+    has_configured_certificate=1
+    has_self_signed=1
+    vhost="/etc/httpd/conf.d/${site_name}-ssl.conf"
+  fi
+  certificate_domains "$vhost" "$site_name" server_name aliases || return 1
 
-  # ---- 1) ServerName ----
-  local server_name
-  local -a aliases_flat=()
-  server_name=$(awk 'BEGIN{IGNORECASE=1} $1=="ServerName"{print $2; exit}' "$vhost")
-  [[ -z "$server_name" ]] && server_name="$site_name"
-
-  # ---- 2) ServerAlias: извлекаем по словам до комментария, учитываем несколько алиасов в строке ----
-  collect_vhost_aliases "$vhost" aliases_flat
-
-  # ---- 3) Нормализуем: без дублей, без wildcard, без самого server_name ----
-  declare -A seen=()
-  declare -a aliases=()
-  for a in "${aliases_flat[@]}"; do
-    [[ -z "$a" ]] && continue
-    [[ "$a" == "$server_name" ]] && continue
-    [[ "$a" == \** ]] && continue     # wildcard не берём для HTTP-01
-    if [[ -z "${seen[$a]}" ]]; then
-      aliases+=("$a")
-      seen["$a"]=1
-    fi
-  done
-
-  # ---- 4) Вывод списка с подсветкой ----
-  echo "Основной домен:"
-  echo -e "${GREEN}${server_name}${WHITE}"
-  echo
-  echo "Список алиасов:"
-  if ((${#aliases[@]}==0)); then
-    echo "—"
+  printf '%s\n%s\n\n%s\n' "${MSG[certs.domain]}" "${GREEN}$server_name${WHITE}" "${MSG[site.aliases]}"
+  if ((${#aliases[@]} == 0)); then
+    printf '%s\n' '—'
   else
     for alias in "${aliases[@]}"; do
-      if [[ "$alias" == *".${server_name}" ]]; then
-        # подсветка хвоста (поддомен базового домена)
-        local prefix="${alias%.$server_name}"
-        echo -e "${prefix}.${GREEN}${server_name}${WHITE}"
+      if [[ "$alias" == *".$server_name" ]]; then
+        printf '%s.%s\n' "${alias%."$server_name"}" "${GREEN}$server_name${WHITE}"
       else
-        echo "$alias"
+        printf '%s\n' "$alias"
       fi
     done
   fi
@@ -999,74 +1029,54 @@ certs() {
   print_selectel_certificate_sync_warning
   print_certbot_certificate_renewal_warning
 
-  # ---- 5) Меню ----
-  local action
-  local choice
-  local has_configured_certificate=0
-  local certbot_available=0
-  local has_selectel_certificates=0
-  local uses_selectel_certificate=0
-  local -a certificate_menu_actions=()
-  local -a certificate_menu_items=()
-  local -a installed_selectel_sites=()
-
   mapfile -t installed_selectel_sites < <(selectel_certificate_sites)
-  if command -v certbot >/dev/null 2>&1; then
-    certbot_available=1
-  fi
-  if ((${#installed_selectel_sites[@]} > 0)); then
-    has_selectel_certificates=1
-  fi
   if selectel_certificate_is_configured_for_site "$site_name"; then
     has_configured_certificate=1
     uses_selectel_certificate=1
   fi
-  if self_signed_certificate_is_configured_for_site "$site_name" ||
-    certbot_certificate_is_configured_for_site "$site_name"; then
+  if certbot_certificate_is_configured_for_site "$site_name"; then
     has_configured_certificate=1
   fi
+
   if ((has_configured_certificate == 0)); then
-    if ((certbot_available == 1)); then
+    if command -v certbot >/dev/null 2>&1; then
       certificate_menu_items+=(
-        "Certbot: получить для www.${site_name} и ${site_name}"
-        "Certbot: получить только для ${site_name}"
-        "Certbot: получить для всех алиасов и ${site_name}"
+        "$(printf -- "${MSG[certs.menu_www]}" "$site_name" "$site_name")"
+        "$(printf -- "${MSG[certs.menu_site]}" "$site_name")"
+        "$(printf -- "${MSG[certs.menu_aliases]}" "$server_name")"
       )
-      certificate_menu_actions+=(
-        certbot-www
-        certbot-site
-        certbot-aliases
-      )
+      certificate_menu_actions+=(certbot-www certbot-site certbot-aliases)
     else
-      echo -e "Certbot: ${YELLOW}не установлен${WHITE}; варианты Let’s Encrypt недоступны."
-      echo
+      printf '%s\n\n' "${MSG[certs.certbot_unavailable]}"
     fi
-    certificate_menu_items+=("Создать самоподписанный для всех алиасов")
-    certificate_menu_actions+=(self-signed)
-    certificate_menu_items+=("Скачать и установить сертификат Selectel")
-    certificate_menu_actions+=(selectel-install)
-  elif ((uses_selectel_certificate == 1)); then
-    certificate_menu_items+=("Переустановить сертификат Selectel")
+    certificate_menu_items+=("${MSG[certs.menu_self]}" "${MSG[certs.menu_selectel]}")
+    certificate_menu_actions+=(self-signed selectel-install)
+  elif ((uses_selectel_certificate)); then
+    certificate_menu_items+=("${MSG[certs.menu_reinstall]}")
     certificate_menu_actions+=(selectel-install)
   fi
-  if ((has_selectel_certificates == 1)); then
+
+  if ((${#installed_selectel_sites[@]})); then
     if selectel_certificate_sync_is_ready; then
-      certificate_menu_items+=("Выключить автоматическую синхронизацию Selectel")
+      certificate_menu_items+=("${MSG[certs.sync_disable]}")
       certificate_menu_actions+=(selectel-sync-disable)
     else
-      certificate_menu_items+=("Включить автоматическую синхронизацию Selectel")
+      certificate_menu_items+=("${MSG[certs.sync_enable]}")
       certificate_menu_actions+=(selectel-sync-enable)
     fi
   fi
-  if ((has_configured_certificate == 1)); then
-    certificate_menu_items+=("Удалить/отозвать сертификат для ${site_name}")
+  if ((has_configured_certificate)); then
+    certificate_menu_items+=("$(printf -- "${MSG[certs.menu_remove]}" "$site_name")")
     certificate_menu_actions+=(remove)
   fi
-  certificate_menu_items+=("Выйти")
+  if ((has_self_signed)); then
+    certificate_menu_items+=("${MSG[certs.menu_reissue]}")
+    certificate_menu_actions+=(self-signed)
+  fi
+  certificate_menu_items+=("${MSG[common.exit]}")
   certificate_menu_actions+=(exit)
 
-  vertical_menu "current" 2 0 6 "${certificate_menu_items[@]}"
-  choice=$?
+  vertical_menu current 2 0 6 "${certificate_menu_items[@]}" || choice=$?
   if ((choice == 255 || choice >= ${#certificate_menu_actions[@]})); then
     RISH_CERTS_EXIT_WITHOUT_PAUSE=1
     return 0
@@ -1081,22 +1091,14 @@ certs() {
     certbot --apache -d "$site_name"
     ;;
   certbot-aliases)
-    # все алиасы из конфига + базовый, без дублей
-    declare -A used=()
-    declare -a args=()
-    used["$server_name"]=1
-    args+=(-d "$server_name")
-    for a in "${aliases[@]}"; do
-      if [[ -z "${used[$a]}" ]]; then
-        args+=(-d "$a")
-        used["$a"]=1
-      fi
+    local -a args=(-d "$server_name")
+    for alias in "${aliases[@]}"; do
+      args+=(-d "$alias")
     done
     certbot --apache "${args[@]}"
     ;;
   self-signed)
     create_self_signed_cert_for_site "$site_name"
-    echo
     ;;
   selectel-install)
     run_selectel_certificate_command install "$site_name"
@@ -1117,12 +1119,11 @@ certs() {
   esac
 }
 
-# Если идёт прямой вызов — выполняем функцию.
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-  certs "$1"
-  certs_status=$?
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  certs_status=0
+  certs "${1:-}" || certs_status=$?
   if [[ "${RISH_CERTS_EXIT_WITHOUT_PAUSE:-0}" != 1 ]]; then
-    vertical_menu "current" 2 0 5 "Нажмите Enter"
+    vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
   fi
   exit "$certs_status"
 fi

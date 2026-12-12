@@ -1,6 +1,10 @@
 # shellcheck shell=bash disable=SC2034,SC2154
 MSG[common.yes]='Да'
 MSG[common.no]='Нет'
+MSG[common.temp_dir_failed]='Не удалось создать временный каталог.'
+MSG[common.backup_failed]='Не удалось создать резервную копию файла %s.'
+MSG[common.write_failed]='Не удалось записать файл %s.'
+MSG[common.details]='Подробности: %s'
 MSG[common.done]='Готово'
 MSG[common.step_failed]='Ошибка на шаге %s.'
 MSG[common.continue]='Продолжить'
