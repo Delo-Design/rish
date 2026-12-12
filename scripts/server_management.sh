@@ -62,6 +62,7 @@ rish_server_management_open_module() {
 ServerManagementMenu() {
   local context_directory="$1"
   local choice=0
+  local dns_domains dns_bak_domains dns_choice keep_current keep_backup
   local -a options=(
     "${MSG[server.menu.apache]}"
     "${MSG[server.menu.tcp]}"
@@ -181,60 +182,59 @@ ServerManagementMenu() {
         dns_bak_domains="$(rish_dns_domain_count "$RISH_DNS_LEGACY_DISABLED_DIR")"
 
         clear
-        echo -e "Одновременно найдены текущие и резервные настройки ${GREEN}DNS${WHITE}."
+        printf -- "${MSG[server.dns.both]}\n" "${GREEN}DNS${WHITE}"
         echo
-        echo -e "Текущие настройки: ${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}"
-        echo -e "Папок доменов: ${GREEN}${dns_domains}${WHITE}"
+        printf -- "${MSG[server.dns.current]}\n" "${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}"
+        printf -- "${MSG[server.dns.count]}\n" "${GREEN}${dns_domains}${WHITE}"
         echo
-        echo -e "Резервные настройки: ${YELLOW}${RISH_DNS_LEGACY_DISABLED_DIR}${WHITE}"
-        echo -e "Папок доменов: ${GREEN}${dns_bak_domains}${WHITE}"
+        printf -- "${MSG[server.dns.backup]}\n" "${YELLOW}${RISH_DNS_LEGACY_DISABLED_DIR}${WHITE}"
+        printf -- "${MSG[server.dns.count]}\n" "${GREEN}${dns_bak_domains}${WHITE}"
         echo
-        echo "Выберите, какие настройки сохранить в постоянном каталоге DNS:"
-        vertical_menu "current" 2 0 48 \
-          "Сохранить текущие настройки (доменов: ${dns_domains})" \
-          "Сохранить резервные настройки (доменов: ${dns_bak_domains})" \
-          "Отмена"
+        printf '%s\n' "${MSG[server.dns.choose]}"
+        printf -v keep_current -- "${MSG[server.dns.keep_current]}" "$dns_domains"
+        printf -v keep_backup -- "${MSG[server.dns.keep_backup]}" "$dns_bak_domains"
+        vertical_menu "current" 2 0 48 "$keep_current" "$keep_backup" "${MSG[common.cancel]}"
         dns_choice=$?
 
         case "$dns_choice" in
         0)
           echo
-          echo -e "Резервные настройки ${YELLOW}${RISH_DNS_LEGACY_DISABLED_DIR}${WHITE} будут удалены."
-          echo "Продолжить?"
-          vertical_menu "current" 2 0 5 "Нет" "Да"
+          printf -- "${MSG[server.dns.delete_backup]}\n" "${YELLOW}${RISH_DNS_LEGACY_DISABLED_DIR}${WHITE}"
+          printf '%s\n' "${MSG[common.continue_question]}"
+          vertical_menu "current" 2 0 5 "${MSG[common.no]}" "${MSG[common.yes]}"
           if (($? == 1)); then
             if rm -rf -- "$RISH_DNS_LEGACY_DISABLED_DIR" &&
               rish_dns_management_disable; then
               rish_dns_management_mark_migration_completed
-              echo -e "Текущие настройки сохранены в ${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}."
+              printf -- "${MSG[server.dns.current_saved]}\n" "${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}"
             else
-              echo -e "Не удалось привести настройки ${RED}DNS${WHITE} к единому состоянию." >&2
+              printf -- "${MSG[server.dns.resolve_failed]}\n" "${RED}DNS${WHITE}" >&2
             fi
           else
-            echo "Настройки DNS не изменены."
+            printf '%s\n' "${MSG[server.dns.unchanged]}"
           fi
           ;;
         1)
           echo
-          echo -e "Текущие настройки ${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE} будут удалены."
-          echo -e "Резервные настройки будут перенесены в ${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}."
-          echo "Продолжить?"
-          vertical_menu "current" 2 0 5 "Нет" "Да"
+          printf -- "${MSG[server.dns.delete_current]}\n" "${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}"
+          printf -- "${MSG[server.dns.move_backup]}\n" "${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}"
+          printf '%s\n' "${MSG[common.continue_question]}"
+          vertical_menu "current" 2 0 5 "${MSG[common.no]}" "${MSG[common.yes]}"
           if (($? == 1)); then
             if rm -rf -- "$RISH_DNS_RUNTIME_DIR" &&
               mv -- "$RISH_DNS_LEGACY_DISABLED_DIR" "$RISH_DNS_RUNTIME_DIR" &&
               rish_dns_management_disable; then
               rish_dns_management_mark_migration_completed
-              echo -e "Резервные настройки сохранены в ${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}."
+              printf -- "${MSG[server.dns.backup_saved]}\n" "${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}"
             else
-              echo -e "Не удалось привести настройки ${RED}DNS${WHITE} к единому состоянию." >&2
+              printf -- "${MSG[server.dns.resolve_failed]}\n" "${RED}DNS${WHITE}" >&2
             fi
           else
-            echo "Настройки DNS не изменены."
+            printf '%s\n' "${MSG[server.dns.unchanged]}"
           fi
           ;;
         *)
-          echo "Настройки DNS не изменены."
+          printf '%s\n' "${MSG[server.dns.unchanged]}"
           ;;
         esac
       elif [[ -d "$RISH_DNS_LEGACY_DISABLED_DIR" ]]; then
@@ -242,55 +242,55 @@ ServerManagementMenu() {
           rish_dns_management_disable
           rish_dns_management_mark_migration_completed
         else
-          echo -e "Не удалось восстановить настройки DNS в ${RED}${RISH_DNS_RUNTIME_DIR}${WHITE}." >&2
+          printf -- "${MSG[server.dns.restore_failed]}\n" "${RED}${RISH_DNS_RUNTIME_DIR}${WHITE}" >&2
         fi
       fi
 
       if [[ -d "$RISH_DNS_LEGACY_DISABLED_DIR" ]]; then
-        vertical_menu "current" 2 0 5 "Нажмите Enter"
+        vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
         continue
       fi
 
       dns_domains="$(rish_dns_domain_count "$RISH_DNS_RUNTIME_DIR")"
       clear
       if rish_dns_management_is_enabled; then
-        echo -e "Управление ${GREEN}DNS${WHITE} включено."
-        echo -e "Папок доменов: ${GREEN}${dns_domains}${WHITE}"
+        printf -- "${MSG[server.dns.enabled]}\n" "${GREEN}DNS${WHITE}"
+        printf -- "${MSG[server.dns.count]}\n" "${GREEN}${dns_domains}${WHITE}"
         echo
-        echo -e "Отключить управление ${RED}DNS${WHITE}?"
-        echo "Настройки и credentials останутся в постоянном каталоге."
-        vertical_menu "current" 2 0 5 "Нет" "Да"
+        printf -- "${MSG[server.dns.disable_question]}\n" "${RED}DNS${WHITE}"
+        printf '%s\n' "${MSG[server.dns.credentials]}"
+        vertical_menu "current" 2 0 5 "${MSG[common.no]}" "${MSG[common.yes]}"
         if (($? == 1)); then
           if rish_dns_management_disable; then
-            echo -e "Управление ${GREEN}DNS${WHITE} отключено."
-            echo -e "Настройки сохранены в ${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}."
+            printf -- "${MSG[server.dns.disabled]}\n" "${GREEN}DNS${WHITE}"
+            printf -- "${MSG[server.dns.saved]}\n" "${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}"
           else
-            echo -e "Не удалось отключить управление ${RED}DNS${WHITE}." >&2
+            printf -- "${MSG[server.dns.disable_failed]}\n" "${RED}DNS${WHITE}" >&2
           fi
         else
-          echo "Настройки DNS не изменены."
+          printf '%s\n' "${MSG[server.dns.unchanged]}"
         fi
       else
-        echo -e "Управление ${GREEN}DNS${WHITE} отключено."
+        printf -- "${MSG[server.dns.disabled]}\n" "${GREEN}DNS${WHITE}"
         if [[ -d "$RISH_DNS_RUNTIME_DIR" ]]; then
-          echo -e "Сохранено папок доменов: ${GREEN}${dns_domains}${WHITE}"
+          printf -- "${MSG[server.dns.saved_count]}\n" "${GREEN}${dns_domains}${WHITE}"
         fi
         echo
-        echo -e "Включить управление ${GREEN}DNS${WHITE}?"
-        vertical_menu "current" 2 0 5 "Нет" "Да"
+        printf -- "${MSG[server.dns.enable_question]}\n" "${GREEN}DNS${WHITE}"
+        vertical_menu "current" 2 0 5 "${MSG[common.no]}" "${MSG[common.yes]}"
         if (($? == 1)); then
           if rish_dns_management_enable; then
             rish_dns_management_mark_migration_completed
-            echo -e "Управление ${GREEN}DNS${WHITE} включено."
-            echo -e "Пункт ${GREEN}DNS${WHITE} появится в меню MC для каталогов сайтов."
+            printf -- "${MSG[server.dns.enabled]}\n" "${GREEN}DNS${WHITE}"
+            printf -- "${MSG[server.dns.site_menu]}\n" "${GREEN}DNS${WHITE}"
           else
-            echo -e "Не удалось включить управление ${RED}DNS${WHITE}." >&2
+            printf -- "${MSG[server.dns.enable_failed]}\n" "${RED}DNS${WHITE}" >&2
           fi
         else
-          echo "Настройки DNS не изменены."
+          printf '%s\n' "${MSG[server.dns.unchanged]}"
         fi
       fi
-      vertical_menu "current" 2 0 5 "Нажмите Enter"
+      vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
       ;;
     11)
       if [[ -f "${RISH_HOME}/scripts/external_dns.sh" ]]; then

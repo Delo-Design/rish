@@ -202,7 +202,10 @@ for archive in /root/rish/phpMyAdmin-*-all-languages.tar.gz; do
   fi
 done
 
+source /root/rish/scripts/i18n.sh || exit 1
+
 if ! check_step "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"; then
+  RISH_HOME=/root/rish rish_load_messages server_management || exit 1
   rish_dns_management_migrate_legacy_state
   dns_migration_status=$?
   case "$dns_migration_status" in
@@ -210,11 +213,12 @@ if ! check_step "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"; then
       mark_step_completed "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"
       ;;
     2)
-      echo -e "${YELLOW}Одновременно найдены /root/rish/dns и /root/rish/dns_bak.${WHITE}"
-      echo "Выберите сохраняемые настройки через меню управления сервером."
+      printf -- "${MSG[server.dns_conflict]}\n" "${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}" \
+        "${YELLOW}${RISH_DNS_LEGACY_DISABLED_DIR}${WHITE}"
+      printf '%s\n' "${MSG[server.dns_choose]}"
       ;;
     *)
-      echo -e "${RED}Не удалось перенести состояние управления DNS.${WHITE}"
+      printf '%s\n' "${MSG[server.dns_migration_error]}" >&2
       exit 1
       ;;
   esac
@@ -518,7 +522,6 @@ if ! check_step "$STEP"; then
   fi
 fi
 
-source /root/rish/scripts/i18n.sh || exit 1
 RISH_HOME=/root/rish rish_load_messages ssh || exit 1
 
 print_sftp_key_location() {

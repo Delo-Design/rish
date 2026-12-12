@@ -178,7 +178,13 @@ if ! rish_initialize_split_screen; then
   exit 1
 fi
 
+RISH_LANG=ru
+# shellcheck source=/dev/null
+source "$config_file" || exit 1
+source "${RISH_HOME}/scripts/i18n.sh" || exit 1
+
 if ! check_step "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"; then
+  rish_load_messages server_management || exit 1
   rish_dns_management_migrate_legacy_state
   dns_migration_status=$?
   case "$dns_migration_status" in
@@ -186,11 +192,12 @@ if ! check_step "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"; then
       mark_step_completed "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"
       ;;
     2)
-      echo -e "${YELLOW}Одновременно найдены /root/rish/dns и /root/rish/dns_bak.${WHITE}"
-      echo "Выберите сохраняемые настройки через меню управления сервером."
+      printf -- "${MSG[server.dns_conflict]}\n" "${YELLOW}${RISH_DNS_RUNTIME_DIR}${WHITE}" \
+        "${YELLOW}${RISH_DNS_LEGACY_DISABLED_DIR}${WHITE}"
+      printf '%s\n' "${MSG[server.dns_choose]}"
       ;;
     *)
-      echo -e "${RED}Не удалось перенести состояние управления DNS.${WHITE}"
+      printf '%s\n' "${MSG[server.dns_migration_error]}" >&2
       exit 1
       ;;
   esac
@@ -630,13 +637,6 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     mark_step_completed "$STEP"
   fi
 
-  RISH_LANG=ru
-  # shellcheck source=/dev/null
-  if ! source "$config_file"; then
-    RemoveRim
-    exit 1
-  fi
-
   STEP=800
   Down
   if ! check_step "$STEP"; then
@@ -909,8 +909,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     mark_step_completed "$STEP"
   fi
 
-  if ! source "${RISH_HOME}/scripts/i18n.sh" ||
-    ! rish_load_messages common || ! rish_load_messages php_install; then
+  if ! rish_load_messages common || ! rish_load_messages php_install; then
     RemoveRim
     exit 1
   fi
