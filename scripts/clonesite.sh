@@ -1169,9 +1169,10 @@ function clone_site_core() {
   fi
 
   if [[ "$rc" -eq 0 && "$CLONE_COPY_FILES" == "1" ]]; then
-    fix_site_configuration "$CLONE_LOCAL_PATH" "$CLONE_LOCAL_SITE"
-
-    if [[ "${LocalServer:-false}" == "true" ]]; then
+    if ! fix_site_configuration "$CLONE_LOCAL_PATH" "$CLONE_LOCAL_SITE"; then
+      printf -- "${MSG[joomla_configuration.clone_failed]}\n" "$YELLOW$CLONE_LOCAL_SITE$WHITE" >&2
+      rc=1
+    elif [[ "${LocalServer:-false}" == "true" ]]; then
       offer_local_self_signed_ssl "$CLONE_LOCAL_SITE" || rc=1
     elif [[ -n "$CLONE_REMOTE_SSL_FILES" ]]; then
       echo
@@ -1289,27 +1290,20 @@ function CloneSite() {
 }
 
 function clone_site_menu() {
-  local choice
+  local choice rc=0
 
   clear
   echo "Выберите сценарий клонирования:"
   vertical_menu "current" 2 0 45 "Клонирование сайта" "Клонирование сайта с исключением выбранных папок" "Клонирование только базы данных сайта" "Выйти"
   choice=$?
   case "$choice" in
-    0)
-      CloneSite
-      vertical_menu "current" 2 0 5 "Нажмите Enter"
-      ;;
-    1)
-      CloneSite "Exclude"
-      vertical_menu "current" 2 0 5 "Нажмите Enter"
-      ;;
-    2)
-      CloneSite "Mysql"
-      vertical_menu "current" 2 0 5 "Нажмите Enter"
-      ;;
+    0) CloneSite || rc=$? ;;
+    1) CloneSite "Exclude" || rc=$? ;;
+    2) CloneSite "Mysql" || rc=$? ;;
     *) return 0 ;;
   esac
+  vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
+  return "$rc"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

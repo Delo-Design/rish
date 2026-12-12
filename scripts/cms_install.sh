@@ -1350,28 +1350,24 @@ detect_phpmyadmin_installations() {
 }
 
 fix_joomla_site_configuration() {
-  local config_path="${joomla_path:-$site_path}"
-  local config_parent="${config_path%/*}"
-  local config_name="${config_path##*/}"
+  local config_path="${joomla_path:-$site_path}" rc=0
 
-  if [[ ! -f "${config_path}/configuration.php" ]]; then
-    echo
-    echo -e "В выбранной папке нет файла ${GREEN}configuration.php${WHITE}."
-    echo "Папка не выглядит как сайт Joomla."
+  rish_load_messages joomla_configuration || return 1
+  if [[ ! -f "$config_path/configuration.php" ]]; then
+    printf -- "${MSG[common.file_missing]}\n" "$RED$config_path/configuration.php$WHITE"
     wait_for_enter
-    return
+    return 1
   fi
 
-  echo
-  echo -e "Сайт распознан как созданный на основе ${GREEN}Joomla${WHITE}."
-  echo -e "Вы хотите внести изменения в файл ${GREEN}configuration.php${WHITE}, чтобы сайт работал корректно?"
-  if vertical_menu "current" 2 0 5 "Да" "Нет"; then
-    fix_joomla_configuration "$config_parent" "$config_name" "$folder"
-    echo
+  printf '\n%s\n' "${MSG[joomla_configuration.detected]}"
+  printf -- "${MSG[joomla_configuration.confirm]}\n" "${GREEN}configuration.php$WHITE"
+  if vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+    fix_joomla_configuration "${config_path%/*}" "${config_path##*/}" "$folder" || rc=$?
   else
-    echo -e "Никаких изменений в файл ${GREEN}configuration.php${WHITE} не вносилось."
+    printf -- "${MSG[joomla_configuration.unchanged]}\n" "${GREEN}configuration.php$WHITE"
   fi
   wait_for_enter
+  return "$rc"
 }
 
 cms_initialize_runtime() {

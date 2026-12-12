@@ -230,66 +230,109 @@ function import_database_file() {
   echo -e "База данных ${GREEN}${dbname}${WHITE} успешно импортирована."
 }
 
+# Читаем configuration.php как текст. Пароль не попадает в аргументы процесса.
+function write_joomla_configuration() {
+  local config_file="$1" user="$2" db_name="$3" database_pass="$4"
+
+  python3 -I - "$config_file" "$user" "$db_name" 3<<<"$database_pass" <<'PY'
+import os
+import re
+import stat
+import sys
+import tempfile
+
+path, user, database = sys.argv[1:]
+root = os.path.dirname(path)
+with os.fdopen(3, encoding="utf-8") as secret:
+    password = secret.readline().rstrip("\n")
+
+values = {
+    "user": user, "password": password, "db": database, "host": "localhost",
+    "log_path": root + "/administrator/logs", "tmp_path": root + "/tmp",
+    "live_site": "",
+}
+# Меняем только строковые значения указанных свойств, сохраняя остальные поля и комментарии.
+assignment = re.compile(
+    r"^([ \t]*(?:(?:public|var)[ \t]+)?\$(" + "|".join(values) + r")[ \t]*=[ \t]*)"
+    r"""('(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*")(?=[ \t]*;)""",
+    re.MULTILINE,
+)
+previous = {}
+
+def replace(match):
+    prefix, key, old = match.groups()
+    if key in previous:
+        sys.exit(2)
+    previous[key] = old
+    value = values[key].replace("\\", "\\\\").replace("'", "\\'")
+    return prefix + "'" + value + "'"
+
+try:
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        sys.exit(2)
+    with open(path, encoding="utf-8", newline="") as src:
+        updated = assignment.sub(replace, src.read())
+    if not password or values.keys() - previous.keys() - {"live_site"}:
+        sys.exit(2)
+
+    # Закрытая папка на той же файловой системе. Исходный файл меняется одним rename.
+    with tempfile.TemporaryDirectory(dir=root, prefix=".rish-config-") as work:
+        new_file = os.path.join(work, "configuration.php")
+        with open(new_file, "x", encoding="utf-8", newline="") as out:
+            out.write(updated)
+        os.chown(new_file, info.st_uid, info.st_gid)
+        os.chmod(new_file, stat.S_IMODE(info.st_mode))
+        os.replace(new_file, path)
+except UnicodeError:
+    sys.exit(2)
+except OSError:
+    sys.exit(1)
+
+if "live_site" not in previous:
+    print("missing")
+elif previous["live_site"] in ("''", '""'):
+    print("empty")
+else:
+    print("reset")
+PY
+}
+
 function fix_joomla_configuration() {
-  local site_path="$1"
-  local site_name="$2"
-  local db_name="${3:-$site_name}"
+  local site_path="$1" site_name="$2" db_name="${3:-$2}"
+  local site_full_path="$site_path/$site_name"
+  local config_file="$site_full_path/configuration.php"
+  local user="${site_path#/var/www/}" database_pass credentials_file live_state rc=0
 
-  local config_file="${site_path}/${site_name}/configuration.php"
-  local site_full_path="${site_path}/${site_name}"
-
-  echo -e "Настройка файла ${GREEN}configuration.php${WHITE}..."
-
-  local user="${site_path#/var/www/}"
   user="${user%%/*}"
-
-  local database_pass=""
-  local credentials_file
-
-  credentials_file="$(rish_credentials_file "$user")" || return 1
-  if ! database_pass="$(read_user_credential "$user" "MariaDB" "Password")" || [[ -z "$database_pass" ]]; then
-    echo -e "${RED}Не удалось прочитать пароль базы данных:${WHITE} ${credentials_file}"
+  printf -- "${MSG[joomla_configuration.configuring]}\n" "${GREEN}configuration.php$WHITE"
+  if ! credentials_file="$(rish_credentials_file "$user")" ||
+    ! database_pass="$(read_user_credential "$user" MariaDB Password)" || [[ -z "$database_pass" ]]; then
+    printf -- "${MSG[joomla_configuration.credentials_failed]}\n" "$RED${credentials_file:-$user}$WHITE" >&2
     return 1
   fi
 
-  sed -i "s|\$password.*$|\$password = '${database_pass}';|" "$config_file"
-  echo -e "Пароль базы данных обновлен."
-
-  sed -i "s|\$user.*$|\$user = '${user}';|" "$config_file"
-  echo -e "Имя пользователя БД: ${GREEN}${user}${WHITE}"
-
-  sed -i "s|\$db .*$|\$db = '${db_name}';|" "$config_file"
-  echo -e "Имя базы данных: ${GREEN}${db_name}${WHITE}"
-
-  sed -i "s|\$log_path .*$|\$log_path = '${site_full_path}/administrator/logs';|" "$config_file"
-  echo -e "log_path: ${GREEN}${site_full_path}/administrator/logs${WHITE}"
-
-  sed -i "s|\$tmp_path .*$|\$tmp_path = '${site_full_path}/tmp';|" "$config_file"
-  echo -e "tmp_path: ${GREEN}${site_full_path}/tmp${WHITE}"
-
-  sed -i "s|\$host.*$|\$host = 'localhost';|" "$config_file"
-  echo -e "Хост базы данных установлен в: ${GREEN}localhost${WHITE}"
-
-  local live_site_line=""
-  local live_site_value=""
-
-  live_site_line="$(grep -m 1 '^[[:space:]]*\(public[[:space:]]\+\)\?\$live_site[[:space:]]*=' "$config_file" || true)"
-  if [[ -z "$live_site_line" ]]; then
-    echo -e "Строка ${YELLOW}live_site${WHITE} не найдена."
-  elif printf '%s\n' "$live_site_line" | grep -q "^[[:space:]]*\\(public[[:space:]]\\+\\)\\?\\\$live_site[[:space:]]*=[[:space:]]*''"; then
-    echo -e "${YELLOW}live_site${WHITE} пустой, сброс не требуется."
-  else
-    live_site_value="$(printf '%s\n' "$live_site_line" | sed -n "s/^[[:space:]]*\\(public[[:space:]]\\+\\)\\?\\\$live_site[[:space:]]*=[[:space:]]*'\\([^']*\\)'.*/\\2/p")"
-    if ! sed -i "s|\$live_site[[:space:]]*=.*$|\$live_site = '';|" "$config_file"; then
-      echo -e "Не удалось сбросить ${RED}live_site${WHITE}."
-      return 1
-    fi
-    if [[ -n "$live_site_value" ]]; then
-      echo -e "${YELLOW}live_site${WHITE} сброшен: ${GREEN}${live_site_value}${WHITE} -> пусто."
-    else
-      echo -e "${YELLOW}live_site${WHITE} сброшен."
-    fi
+  live_state="$(write_joomla_configuration "$config_file" "$user" "$db_name" "$database_pass")" || rc=$?
+  if ((rc == 2)); then
+    printf -- "${MSG[joomla_configuration.invalid]}\n" "$RED$config_file$WHITE" >&2
+    return 1
+  elif ((rc != 0)); then
+    printf -- "${MSG[common.write_failed]}\n" "$RED$config_file$WHITE" >&2
+    return 1
   fi
+
+  printf '%s\n' "${MSG[joomla_configuration.password_updated]}"
+  printf -- "${MSG[joomla_configuration.db_user]}\n" "$GREEN$user$WHITE"
+  printf -- "${MSG[joomla_configuration.db_name]}\n" "$GREEN$db_name$WHITE"
+  printf -- "${MSG[joomla_configuration.db_host]}\n" "${GREEN}localhost$WHITE"
+  printf -- "${MSG[joomla_configuration.logs]}\n" "$GREEN$site_full_path/administrator/logs$WHITE"
+  printf -- "${MSG[joomla_configuration.tmp]}\n" "$GREEN$site_full_path/tmp$WHITE"
+  case "$live_state" in
+    missing) printf '%s\n' "${MSG[joomla_configuration.live_missing]}" ;;
+    empty) printf '%s\n' "${MSG[joomla_configuration.live_empty]}" ;;
+    reset) printf '%s\n' "${MSG[joomla_configuration.live_reset]}" ;;
+  esac
+  printf -- "${MSG[joomla_configuration.updated]}\n" "$GREEN$config_file$WHITE"
 }
 
 function rish_joomla_root_from_public_directory() {
@@ -363,8 +406,14 @@ function fix_site_configuration() {
   local -a vhost_options=()
   local -A bound_roots=() apache_roots=()
 
+  rish_load_messages joomla_configuration || return 1
   if [[ ! -f "$full_path/configuration.php" ]]; then
-    echo -e "CMS config для автоматической настройки не найден в ${YELLOW}${full_path}${WHITE}."
+    printf -- "${MSG[joomla_configuration.not_found]}\n" "$YELLOW$full_path$WHITE"
+    return 0
+  fi
+  # У других CMS тоже встречается configuration.php. У старых Joomla может не быть манифеста.
+  if [[ ! -f "$full_path/administrator/manifests/files/joomla.xml" ]] &&
+    ! grep -Eq '^[[:space:]]*class[[:space:]]+JConfig([[:space:]{]|$)' "$full_path/configuration.php"; then
     return 0
   fi
 
@@ -381,11 +430,11 @@ function fix_site_configuration() {
 
   echo
   if ((${#public_paths[@]})); then
-    echo -e "CMS определена как ${GREEN}Joomla с отдельной публичной папкой${WHITE}."
+    printf '%s\n' "${MSG[joomla_configuration.separate]}"
   else
-    echo -e "CMS определена как ${GREEN}Joomla${WHITE} - выполняем настройку..."
+    printf '%s\n' "${MSG[joomla_configuration.detected]}"
   fi
-  fix_joomla_configuration "$site_path" "$site_name" || return
+  fix_joomla_configuration "$site_path" "$site_name" || return 1
   ((${#public_paths[@]})) || return 0
 
   for vhost_file in /etc/httpd/conf.d/*.conf; do
@@ -419,10 +468,9 @@ function fix_site_configuration() {
     printf '\n'
   fi
   for public_path in "${public_paths[@]}"; do
-    printf 'Публичная папка Joomla: %b%s%b\n' "$public_path_color" "$public_path" "$WHITE"
+    printf -- "${MSG[joomla_configuration.public_folder]}\n" "$public_path_color$public_path$WHITE"
     if [[ "${bound_roots[$public_path]}" != "$joomla_root" ]]; then
-      printf 'В %b%s%b указаны абсолютные пути исходной установки. Проверьте их и ссылки на публичные файлы.\n' \
-        "$YELLOW" "$public_path/defines.php" "$WHITE"
+      printf -- "${MSG[joomla_configuration.original_paths]}\n" "$YELLOW$public_path/defines.php$WHITE"
     fi
   done
 
@@ -434,11 +482,11 @@ function fix_site_configuration() {
     fi
     if ((${#apache_roots[@]})); then
       for document_root in "${apache_roots[@]}"; do
-        printf 'Текущий DocumentRoot: %b%s%b\n' "$YELLOW" "$document_root" "$WHITE"
+        printf -- "${MSG[joomla_configuration.current_root]}\n" "$YELLOW$document_root$WHITE"
       done
     else
-      echo 'Не удалось определить текущий DocumentRoot.'
+      printf '%s\n' "${MSG[joomla_configuration.unknown_root]}"
     fi
-    echo 'Укажите нужную папку через F2 → Публичная папка сайта (DocumentRoot).'
+    printf '%s\n' "${MSG[joomla_configuration.choose_root]}"
   fi
 }

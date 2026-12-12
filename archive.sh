@@ -12,10 +12,10 @@ fi
 # shellcheck source=scripts/backup_source.sh
 source "${SCRIPT_DIR}/scripts/backup_source.sh" || exit 1
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+WHITE=$'\033[0m'
+YELLOW=$'\033[0;33m'
 CURSORUP='\033[1A'
 ERASEUNTILLENDOFLINE='\033[K'
 
@@ -1429,27 +1429,30 @@ function restore_site() {
   if [[ -t 0 && -t 1 ]]; then
     public_folder_result=restore_public_folder
   fi
-  fix_site_configuration "$site_path" "$site_name" "$public_folder_result" || return 1
+  if ! fix_site_configuration "$site_path" "$site_name" "$public_folder_result"; then
+    printf -- "${MSG[joomla_configuration.restore_failed]}\n" "$YELLOW$site_name$WHITE" >&2
+    return 1
+  fi
   if [[ -n "$restore_public_folder" ]]; then
     ret=0
     restore_site_offer_document_root "$site_path" "$site_name" "$restore_public_folder" || ret=$?
     if ((ret != 0)); then
-      local restored_parts='Файлы'
       if ((has_database)); then
-        restored_parts='Файлы и база данных'
-      fi
-      printf '%s сайта %b%s%b восстановлены.\n' "$restored_parts" "$GREEN" "$site_name" "$WHITE"
-      if ((ret == 2)); then
-        echo 'Смена DocumentRoot отменена.'
+        printf -- "${MSG[common.site_files_db_restored]}\n" "$GREEN$site_name$WHITE"
       else
-        echo 'Сменить DocumentRoot не удалось.'
-        printf 'Публичная папка Joomla: %b%s%b\n' "$YELLOW" "$restore_public_folder" "$WHITE"
-        echo 'Для смены DocumentRoot используйте F2 → Публичная папка сайта (DocumentRoot).'
+        printf -- "${MSG[common.site_files_restored]}\n" "$GREEN$site_name$WHITE"
+      fi
+      if ((ret == 2)); then
+        printf '%s\n' "${MSG[common.root_cancelled]}"
+      else
+        printf '%s\n' "${MSG[common.root_failed]}"
+        printf -- "${MSG[joomla_configuration.public_folder]}\n" "$YELLOW$restore_public_folder$WHITE"
+        printf '%s\n' "${MSG[joomla_configuration.choose_root]}"
       fi
       return 0
     fi
   fi
-  echo -e "Сайт ${GREEN}${site_name}${WHITE} восстановлен."
+  printf -- "${MSG[common.site_restored]}\n" "$GREEN$site_name$WHITE"
 }
 
 function restore_db_auto() {
@@ -2262,6 +2265,13 @@ restore_remote_site() (
 
 # Если скрипт вызван напрямую — запускаем функцию
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  RISH_LANG=ru
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    source "$RISH_HOME/rish_config.sh" || exit 1
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" || exit 1
+  rish_load_messages common || exit 1
+
   if [[ "${1:-}" == "--no-dereference" ]]; then
     shift
     if [[ "$#" -ne 2 || -z "$1" || -z "$2" || "$1" == */* || "$1" == . || "$1" == .. ]]; then
@@ -2297,7 +2307,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
       fi
       restore_status=$?
     fi
-    vertical_menu "current" 2 0 5 "Нажмите Enter"
+    vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
     exit "$restore_status"
   elif [[ -f "$fullpath" ]]; then
     filename="$(basename "$fullpath")"
@@ -2316,5 +2326,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     archive "$2" "$1"
   fi
 
-  vertical_menu "current" 2 0 5 "Нажмите Enter"
+  operation_status=$?
+  vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
+  exit "$operation_status"
 fi
