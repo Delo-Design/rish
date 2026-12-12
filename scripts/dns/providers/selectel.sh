@@ -9,195 +9,107 @@ SELECTEL_TOKEN_REFRESH_MARGIN="${SELECTEL_TOKEN_REFRESH_MARGIN:-60}"
 SELECTEL_API_CONNECT_TIMEOUT="${SELECTEL_API_CONNECT_TIMEOUT:-10}"
 SELECTEL_API_MAX_TIME="${SELECTEL_API_MAX_TIME:-120}"
 
-selectel_config_has_credentials() {
+selectel_read_credentials() (
   local config_file="$1"
-
   [[ -f "$config_file" ]] || return 1
-  (
-    source "$config_file" >/dev/null 2>&1 || exit 1
-    [[ "${DNS_PROVIDER:-}" == "selectel" ]] || exit 1
-    [[ -n "${SELECTEL_USERNAME:-}" ]] || exit 1
-    [[ -n "${SELECTEL_PASSWORD:-}" ]] || exit 1
-    [[ -n "${SELECTEL_ACCOUNT_ID:-}" ]] || exit 1
-  )
-}
+  unset DNS_PROVIDER SELECTEL_USERNAME SELECTEL_PASSWORD SELECTEL_ACCOUNT_ID
+  # shellcheck source=/dev/null
+  source "$config_file" >/dev/null 2>&1 || return 1
+  [[ "${DNS_PROVIDER:-}" == selectel && -n "${SELECTEL_USERNAME:-}" &&
+    -n "${SELECTEL_PASSWORD:-}" && -n "${SELECTEL_ACCOUNT_ID:-}" ]] || return 1
+  printf '%s\0' "$SELECTEL_USERNAME" "$SELECTEL_PASSWORD" "$SELECTEL_ACCOUNT_ID"
+)
 
-selectel_find_saved_credentials_configs() {
-  local current_domain="$1"
-  local menu_limit=248
-  local truncated=0
-  local domain_dir
-  local domain_name
-  local saved_config
-  local active_config
-
-  SELECTEL_SAVED_CREDENTIAL_DOMAINS=()
-  SELECTEL_SAVED_CREDENTIAL_FILES=()
-  SELECTEL_SAVED_CREDENTIALS_TRUNCATED=0
-
-  for domain_dir in "${DNS_RUNTIME_DIR}/domains/"*; do
-    [[ -d "$domain_dir" ]] || continue
-    domain_name="${domain_dir##*/}"
-    [[ "$domain_name" != "$current_domain" ]] || continue
-    if ((${#SELECTEL_SAVED_CREDENTIAL_DOMAINS[@]} >= menu_limit)); then
-      truncated=1
-      continue
-    fi
-
-    saved_config="${domain_dir}/selectel.sh"
-    active_config="${domain_dir}/config.sh"
-    if selectel_config_has_credentials "$saved_config"; then
-      SELECTEL_SAVED_CREDENTIAL_DOMAINS+=("$domain_name")
-      SELECTEL_SAVED_CREDENTIAL_FILES+=("$saved_config")
-    elif selectel_config_has_credentials "$active_config"; then
-      SELECTEL_SAVED_CREDENTIAL_DOMAINS+=("$domain_name")
-      SELECTEL_SAVED_CREDENTIAL_FILES+=("$active_config")
-    fi
-  done
-  SELECTEL_SAVED_CREDENTIALS_TRUNCATED="$truncated"
+selectel_config_has_credentials() {
+  selectel_read_credentials "$1" >/dev/null
 }
 
 selectel_load_credentials_from_config() {
-  local config_file="$1"
-  local config_output
-
-  config_output="$(
-    (
-      source "$config_file" >/dev/null 2>&1 || exit 1
-      [[ "${DNS_PROVIDER:-}" == "selectel" ]] || exit 1
-      [[ -n "${SELECTEL_USERNAME:-}" ]] || exit 1
-      [[ -n "${SELECTEL_PASSWORD:-}" ]] || exit 1
-      [[ -n "${SELECTEL_ACCOUNT_ID:-}" ]] || exit 1
-      printf 'SELECTEL_SOURCE_USERNAME=%q\n' "$SELECTEL_USERNAME"
-      printf 'SELECTEL_SOURCE_PASSWORD=%q\n' "$SELECTEL_PASSWORD"
-      printf 'SELECTEL_SOURCE_ACCOUNT_ID=%q\n' "$SELECTEL_ACCOUNT_ID"
-    )
-  )" || return 1
-
-  eval "$config_output"
-  SELECTEL_USERNAME="$SELECTEL_SOURCE_USERNAME"
-  SELECTEL_PASSWORD="$SELECTEL_SOURCE_PASSWORD"
-  SELECTEL_ACCOUNT_ID="$SELECTEL_SOURCE_ACCOUNT_ID"
-}
-
-selectel_choose_saved_credentials() {
-  local domain="$1"
-  local selected_index
-  local config_index
-  local -a labels
-
-  selectel_find_saved_credentials_configs "$domain"
-  ((${#SELECTEL_SAVED_CREDENTIAL_DOMAINS[@]} > 0)) || return 2
-  if ((SELECTEL_SAVED_CREDENTIALS_TRUNCATED)); then
-    echo "Показаны первые 248 доменов с доступами Selectel."
-  fi
-
-  labels=("Ввести вручную")
-  for domain in "${SELECTEL_SAVED_CREDENTIAL_DOMAINS[@]}"; do
-    labels+=("Скопировать доступы из ${domain}")
-  done
-  labels+=("Отмена")
-
-  echo "Выберите способ настройки доступа Selectel:"
-  vertical_menu "current" 2 0 52 "${labels[@]}"
-  selected_index=$?
-  if ((selected_index == 255 || selected_index >= ${#labels[@]})); then
-    return 130
-  fi
-  if ((selected_index == 0)); then
-    return 2
-  fi
-  if ((selected_index == ${#labels[@]} - 1)); then
-    return 130
-  fi
-
-  config_index=$((selected_index - 1))
-  selectel_load_credentials_from_config "${SELECTEL_SAVED_CREDENTIAL_FILES[$config_index]}" || return 1
-  echo -e "Доступы Selectel скопированы из ${GREEN}${SELECTEL_SAVED_CREDENTIAL_DOMAINS[$config_index]}${WHITE}."
+  local -a credentials=()
+  mapfile -d '' -t credentials < <(selectel_read_credentials "$1")
+  ((${#credentials[@]} == 3)) || return 1
+  SELECTEL_USERNAME="${credentials[0]}"
+  SELECTEL_PASSWORD="${credentials[1]}"
+  SELECTEL_ACCOUNT_ID="${credentials[2]}"
 }
 
 provider_setup_config() {
   local domain="$1"
-  local select_status
-  local credentials_status
+  local select_status=0 credentials_status=0
 
   DNS_PROVIDER_ERROR=""
-
-  selectel_choose_saved_credentials "$domain"
-  credentials_status=$?
+  dns_choose_saved_credentials "$domain" selectel Selectel || credentials_status=$?
   case "$credentials_status" in
     0)
       ;;
     2)
-      rish_read_input SELECTEL_USERNAME "Сервисный пользователь (Enter - отмена): "
+      rish_read_input SELECTEL_USERNAME "$(printf -- "${MSG[dns.input]}" "${MSG[dns_selectel.service_user]}")"
       [[ -n "$SELECTEL_USERNAME" ]] || {
-        echo "Подключение отменено."
-        return 1
+        printf '%s\n' "${MSG[dns.cancelled]}"
+        return 130
       }
-      rish_read_visible_secret SELECTEL_PASSWORD "Пароль (Enter - отмена): "
+      rish_read_visible_secret SELECTEL_PASSWORD "$(printf -- "${MSG[dns.input]}" "${MSG[common.password]}")"
       [[ -n "$SELECTEL_PASSWORD" ]] || {
-        echo "Подключение отменено."
-        return 1
+        printf '%s\n' "${MSG[dns.cancelled]}"
+        return 130
       }
-      rish_read_input SELECTEL_ACCOUNT_ID "Account ID (Enter - отмена): "
+      rish_read_input SELECTEL_ACCOUNT_ID "$(printf -- "${MSG[dns.input]}" 'Account ID')"
       [[ -n "$SELECTEL_ACCOUNT_ID" ]] || {
-        echo "Подключение отменено."
-        return 1
+        printf '%s\n' "${MSG[dns.cancelled]}"
+        return 130
       }
       ;;
     130)
-      echo "Подключение отменено."
-      return 1
+      printf '%s\n' "${MSG[dns.cancelled]}"
+      return 130
       ;;
     *)
-      echo "Не удалось скопировать сохраненные доступы Selectel." >&2
+      printf -- "${MSG[dns.copy_failed]}\n" Selectel >&2
       return 1
       ;;
   esac
   selectel_clear_cached_token
 
-  selectel_choose_project "$domain"
-  select_status=$?
+  selectel_choose_project "$domain" || select_status=$?
   case "$select_status" in
     0)
       ;;
     130)
-      echo "Подключение отменено."
-      return 1
+      printf '%s\n' "${MSG[dns.cancelled]}"
+      return 130
       ;;
     11)
+      DNS_PROVIDER_ERROR="auth_failed"
       return 1
       ;;
     2)
-      selectel_read_project_name || return 1
+      selectel_read_project_name || return $?
       ;;
     *)
-      if [[ "${DNS_PROVIDER_ERROR:-}" == "auth_failed" ]]; then
-        return 1
-      fi
-      echo "Не удалось загрузить список проектов Selectel, введите проект вручную."
-      selectel_read_project_name || return 1
+      [[ "${DNS_PROVIDER_ERROR:-}" != auth_failed ]] || return 1
+      printf '%s\n' "${MSG[dns_selectel.project_fallback]}"
+      selectel_read_project_name || return $?
       ;;
   esac
 
   selectel_clear_cached_token
   provider_auth || return 1
 
-  selectel_choose_zone "$domain"
-  select_status=$?
+  select_status=0
+  selectel_choose_zone "$domain" || select_status=$?
   case "$select_status" in
     0)
       ;;
     130)
-      echo "Подключение отменено."
-      return 1
+      printf '%s\n' "${MSG[dns.cancelled]}"
+      return 130
       ;;
     2)
-      selectel_read_zone_name "$domain" || return 1
+      selectel_read_zone_name "$domain" || return $?
       ;;
     *)
-      echo "Не удалось загрузить список DNS-зон Selectel, введите зону вручную."
-      selectel_read_zone_name "$domain" || return 1
+      printf '%s\n' "${MSG[dns_selectel.zone_fallback]}"
+      selectel_read_zone_name "$domain" || return $?
       ;;
   esac
 }
@@ -249,9 +161,15 @@ selectel_load_cached_token() {
   local token_file
   local now
 
+  # Пока новое подключение не сохранено, токен доступен только в текущем сеансе.
+  if [[ "${DNS_CONNECTING:-0}" == 1 ]]; then
+    [[ -n "${SELECTEL_TOKEN:-}" ]]
+    return
+  fi
   token_file="$(selectel_token_cache_file)"
   [[ -f "$token_file" ]] || return 1
-  source "$token_file"
+  # shellcheck source=/dev/null
+  source "$token_file" || return 1
   [[ -n "${SELECTEL_TOKEN:-}" ]] || return 1
   [[ "${SELECTEL_TOKEN_EXPIRES_EPOCH:-}" =~ ^[0-9]+$ ]] || return 1
   [[ "${SELECTEL_TOKEN_USERNAME:-}" == "${SELECTEL_USERNAME:-}" ]] || return 1
@@ -267,28 +185,34 @@ selectel_load_cached_token() {
   return 1
 }
 
-selectel_save_cached_token() {
-  local token_file
+selectel_save_cached_token() (
+  local token_file tmp
+  umask 077
 
   [[ -n "${SELECTEL_TOKEN:-}" ]] || return 1
   [[ "${SELECTEL_TOKEN_EXPIRES_EPOCH:-}" =~ ^[0-9]+$ ]] || return 1
 
-  token_file="$(selectel_token_cache_file)"
-  mkdir -p "$(dirname "$token_file")" || return 1
+  # Синхронизация сертификатов может читать этот файл одновременно с меню DNS.
+  token_file="$(selectel_token_cache_file)" || return 1
+  [[ ! -d "$token_file" ]] || return 1
+  mkdir -p "${token_file%/*}" || return 1
+  tmp="$(TMPDIR="${token_file%/*}" mktemp)" || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  trap 'exit 1' INT TERM HUP
   {
-    echo "# RISH Selectel DNS token cache."
-    echo "SELECTEL_TOKEN=$(shell_quote "$SELECTEL_TOKEN")"
-    echo "SELECTEL_TOKEN_EXPIRES_EPOCH=$(shell_quote "$SELECTEL_TOKEN_EXPIRES_EPOCH")"
-    echo "SELECTEL_TOKEN_USERNAME=$(shell_quote "$SELECTEL_USERNAME")"
-    echo "SELECTEL_TOKEN_ACCOUNT_ID=$(shell_quote "$SELECTEL_ACCOUNT_ID")"
-    echo "SELECTEL_TOKEN_PROJECT_NAME=$(shell_quote "$SELECTEL_PROJECT_NAME")"
-  } > "$token_file"
-  chmod 600 "$token_file" 2>/dev/null || true
-}
+    printf '%s\n' '# RISH Selectel DNS token cache.' &&
+      printf 'SELECTEL_TOKEN=%q\nSELECTEL_TOKEN_EXPIRES_EPOCH=%q\n' "$SELECTEL_TOKEN" "$SELECTEL_TOKEN_EXPIRES_EPOCH" &&
+      printf 'SELECTEL_TOKEN_USERNAME=%q\nSELECTEL_TOKEN_ACCOUNT_ID=%q\nSELECTEL_TOKEN_PROJECT_NAME=%q\n' \
+        "$SELECTEL_USERNAME" "$SELECTEL_ACCOUNT_ID" "$SELECTEL_PROJECT_NAME"
+  } > "$tmp" || return 1
+  chmod 600 "$tmp" && mv -f -- "$tmp" "$token_file" || return 1
+  trap - EXIT
+)
 
 selectel_clear_cached_token() {
   SELECTEL_TOKEN=""
   SELECTEL_TOKEN_EXPIRES_EPOCH=0
+  [[ "${DNS_CONNECTING:-0}" != 1 ]] || return 0
   rm -f "$(selectel_token_cache_file)" 2>/dev/null || true
 }
 
@@ -519,8 +443,11 @@ selectel_fetch_token() {
   fi
   if [[ "$expires_epoch" =~ ^[0-9]+$ ]]; then
     SELECTEL_TOKEN_EXPIRES_EPOCH="$expires_epoch"
-    selectel_save_cached_token || true
+    if [[ "${DNS_CONNECTING:-0}" != 1 ]] && ! selectel_save_cached_token; then
+      printf -- "${MSG[common.write_failed]}\n" "$(selectel_token_cache_file)" >&2
+    fi
   fi
+  return 0
 }
 
 provider_auth() {
@@ -541,7 +468,10 @@ selectel_identity_api_get() {
     --max-time "$SELECTEL_API_MAX_TIME" \
     -H "X-Auth-Token: ${token}" \
     -H "Accept: application/json" \
-    "$(selectel_identity_base)${path}"
+    "$(selectel_identity_base)${path}" || {
+    dns_provider_error selectel_auth.request_failed 'Selectel Identity API'
+    return 1
+  }
 }
 
 selectel_projects_api() {
@@ -570,17 +500,17 @@ selectel_projects_api() {
 
   http_code="$(curl "${curl_args[@]}" "${SELECTEL_PROJECTS_API_BASE}${path}")" || {
     rm -f "$response_file"
-    echo -e "Не удалось выполнить запрос к ${YELLOW}Selectel Projects API${WHITE}." >&2
+    dns_provider_error selectel_auth.request_failed 'Selectel Projects API'
     return 1
   }
   if [[ "$http_code" == "401" || "$http_code" == "403" ]]; then
     rm -f "$response_file"
     DNS_PROVIDER_ERROR="account_access_denied"
-    echo -e "Selectel не разрешил управление проектами. Проверьте роль ${YELLOW}member${WHITE} и область доступа ${YELLOW}Аккаунт${WHITE}." >&2
+    printf -- "${MSG[dns_selectel.projects_denied]}\n" "${YELLOW}member${WHITE}" >&2
     return 1
   fi
   if [[ ! "$http_code" =~ ^2 ]]; then
-    echo -e "${YELLOW}Selectel Projects API${WHITE} вернул HTTP ${YELLOW}${http_code}${WHITE}." >&2
+    dns_provider_error selectel_auth.http 'Selectel Projects API' "${YELLOW}$http_code${WHITE}"
     selectel_print_api_error_body "$response_file"
     rm -f "$response_file"
     return 1
@@ -591,10 +521,10 @@ selectel_projects_api() {
 }
 
 selectel_read_project_name() {
-  rish_read_input SELECTEL_PROJECT_NAME "Проект (Enter - отмена): "
+  rish_read_input SELECTEL_PROJECT_NAME "$(printf -- "${MSG[dns.input]}" "${MSG[dns_selectel.project]}")"
   [[ -n "$SELECTEL_PROJECT_NAME" ]] || {
-    echo "Подключение отменено."
-    return 1
+    printf '%s\n' "${MSG[dns.cancelled]}"
+    return 130
   }
 }
 
@@ -605,14 +535,12 @@ selectel_find_project_name() {
 
   projects_json="$(selectel_projects_api GET "$token" "/projects")" || return 1
   if ! jq -e '.projects | type == "array"' <<< "$projects_json" >/dev/null 2>&1; then
-    echo -e "Selectel вернул некорректный список ${YELLOW}проектов${WHITE}." >&2
+    printf '%s\n' "${MSG[dns_selectel.projects_invalid]}" >&2
     return 1
   fi
   jq -r --arg project_name "$project_name" '
-    .projects[]?
-    | select(.enabled != false and .name == $project_name)
-    | .name
-  ' <<< "$projects_json" | head -n 1
+    first(.projects[]? | select(.enabled != false and .name == $project_name) | .name) // empty
+  ' <<< "$projects_json"
 }
 
 selectel_create_project() {
@@ -620,60 +548,55 @@ selectel_create_project() {
   local account_token="${2:-}"
   local project_name
   local token
-  local token_status
   local request_body
   local response
   local created_name
   local recovered_after_error=0
-  local choice
+  local choice=0
 
-  rish_read_input project_name "Новый проект (очистить и Enter - отмена): " "$domain"
+  rish_read_input project_name "${MSG[dns_selectel.project_input]}" "$domain"
   [[ -n "$project_name" ]] || return 2
   if ((${#project_name} > 64)); then
-    echo -e "Имя проекта должно содержать не больше ${YELLOW}64${WHITE} символов." >&2
+    printf -- "${MSG[dns_selectel.project_limit]}\n" "${YELLOW}64${WHITE}" >&2
     return 1
   fi
 
-  echo -e "Создать проект Selectel ${GREEN}${project_name}${WHITE}?"
-  vertical_menu "current" 2 0 30 "Отмена" "Создать проект"
-  choice=$?
+  printf -- "${MSG[dns_selectel.project_confirm]}\n" "${GREEN}$project_name${WHITE}"
+  vertical_menu current 2 0 30 "${MSG[common.cancel]}" "${MSG[dns_selectel.project_create]}" || choice=$?
   ((choice == 1)) || return 2
 
   if [[ -n "$account_token" ]]; then
     token="$account_token"
   else
-    token="$(selectel_fetch_token "" 0 "account")"
-    token_status=$?
-    ((token_status == 0)) || return 1
+    token="$(selectel_fetch_token "" 0 "account")" || return 1
   fi
   request_body="$(jq -n --arg name "$project_name" '{project: {name: $name}}')" || return 1
   if response="$(selectel_projects_api POST "$token" "/projects" "$request_body")"; then
-    created_name="$(jq -r '.project.name // empty' <<< "$response" 2>/dev/null)"
-  else
-    created_name="$(selectel_find_project_name "$token" "$project_name")" || return 1
-    recovered_after_error=1
+    created_name="$(jq -r '.project.name // empty' <<< "$response" 2>/dev/null)" || created_name=""
   fi
-  if [[ -z "$created_name" ]]; then
-    if ((recovered_after_error)); then
+  if [[ "${created_name:-}" != "$project_name" ]]; then
+    created_name="$(selectel_find_project_name "$token" "$project_name")" || return 1
+    if [[ -z "$created_name" ]]; then
+      printf -- "${MSG[dns_selectel.project_missing]}\n" "${YELLOW}$project_name${WHITE}" >&2
       return 1
     fi
-    created_name="$project_name"
+    recovered_after_error=1
   fi
 
   SELECTEL_PROJECT_NAME="$created_name"
   if ((recovered_after_error)); then
-    echo -e "Проект Selectel ${GREEN}${SELECTEL_PROJECT_NAME}${WHITE} найден после ошибки ответа и выбран."
+    printf -- "${MSG[dns_selectel.project_recovered]}\n" "${GREEN}$SELECTEL_PROJECT_NAME${WHITE}"
   else
-    echo -e "Проект Selectel ${GREEN}${SELECTEL_PROJECT_NAME}${WHITE} создан."
+    printf -- "${MSG[dns_selectel.project_created]}\n" "${GREEN}$SELECTEL_PROJECT_NAME${WHITE}"
   fi
 }
 
 selectel_choose_project() {
   local domain="$1"
   local token
-  local token_status
+  local token_status=0
   local account_token
-  local account_token_status
+  local account_token_status=0
   local can_create_project=0
   local project_creation_check_error=0
   local projects_json
@@ -682,11 +605,11 @@ selectel_choose_project() {
   local project_index_offset
   local manual_index
   local menu_limit=248
-  local -a project_names
+  local name
+  local -a project_names=()
   local -a labels
 
-  token="$(selectel_fetch_token "" 0)"
-  token_status=$?
+  token="$(selectel_fetch_token "" 0)" || token_status=$?
   if ((token_status == 11)); then
     return 11
   fi
@@ -695,23 +618,22 @@ selectel_choose_project() {
   fi
   projects_json="$(selectel_identity_api_get "$token" "/auth/projects")" || return 1
   if ! jq -e '.projects | type == "array"' <<< "$projects_json" >/dev/null 2>&1; then
-    echo -e "Selectel вернул некорректный список ${YELLOW}проектов${WHITE}." >&2
+    printf '%s\n' "${MSG[dns_selectel.projects_invalid]}" >&2
     return 1
   fi
   mapfile -t project_names < <(
     jq -r '
       .projects[]?
       | select(.enabled != false)
-      | .name // empty
+      | .name | strings | select(test("[[:cntrl:]]") | not)
     ' <<< "$projects_json" | awk 'NF' | LC_ALL=C sort -f
   )
   if ((${#project_names[@]} > menu_limit)); then
-    echo "Показаны первые ${menu_limit} проектов Selectel. Если нужного нет в списке, выберите ручной ввод."
+    printf -- "${MSG[dns_selectel.projects_truncated]}\n" "$menu_limit"
     project_names=("${project_names[@]:0:$menu_limit}")
   fi
 
-  account_token="$(selectel_fetch_token "" 0 "account" "member" 2>/dev/null)"
-  account_token_status=$?
+  account_token="$(selectel_fetch_token "" 0 "account" "member" 2>/dev/null)" || account_token_status=$?
   case "$account_token_status" in
     0)
       can_create_project=1
@@ -727,34 +649,40 @@ selectel_choose_project() {
     labels=()
     project_index_offset=0
     if ((can_create_project)); then
-      labels+=("Создать новый проект")
+      labels+=("${MSG[dns_selectel.project_new]}")
       project_index_offset=1
     fi
-    labels+=("${project_names[@]}")
+    for name in "${project_names[@]}"; do
+      # Параметры vertical_menu не должны сдвигать индексы реальных проектов.
+      case "$name" in
+        default=*|nomouse|"${MSG[dns_selectel.project_new]}"|"${MSG[dns.manual]}"|"${MSG[common.cancel]}") name=" $name" ;;
+      esac
+      labels+=("$name")
+    done
     if ((${#project_names[@]} > 0)); then
-      labels+=("Ввести вручную")
+      labels+=("${MSG[dns.manual]}")
       manual_index=$((project_index_offset + ${#project_names[@]}))
     elif ((can_create_project)); then
-      echo "В аккаунте Selectel нет доступных проектов."
+      printf '%s\n' "${MSG[dns_selectel.projects_empty]}"
     elif ((project_creation_check_error)); then
-      echo "Не удалось проверить права на создание проектов Selectel."
+      printf '%s\n' "${MSG[dns_selectel.projects_permissions]}"
     else
-      echo "Проекты Selectel недоступны для этого пользователя."
+      printf '%s\n' "${MSG[dns_selectel.projects_unavailable]}"
     fi
     if ((project_creation_check_error && ${#project_names[@]} > 0)); then
-      echo "Не удалось проверить права на создание проектов Selectel."
+      printf '%s\n' "${MSG[dns_selectel.projects_permissions]}"
     fi
-    labels+=("Отмена")
+    labels+=("${MSG[common.cancel]}")
 
-    echo "Выберите проект Selectel:"
-    vertical_menu "current" 2 0 42 "${labels[@]}"
-    selected_index=$?
+    printf '%s\n' "${MSG[dns_selectel.project_choose]}"
+    selected_index=0
+    vertical_menu current 2 "$(dns_menu_available_height 3)" 42 "${labels[@]}" || selected_index=$?
     if ((selected_index == 255)); then
       return 130
     fi
     if ((can_create_project && selected_index == 0)); then
-      selectel_create_project "$domain" "$account_token"
-      create_status=$?
+      create_status=0
+      selectel_create_project "$domain" "$account_token" || create_status=$?
       if ((create_status == 0)); then
         return 0
       fi
@@ -779,11 +707,16 @@ selectel_read_zone_name() {
   local domain="$1"
   local zone_name
 
-  rish_read_input zone_name "DNS-зона (очистить и Enter - отмена): " "$(dns_fqdn "$domain")"
+  rish_read_input zone_name "${MSG[dns_selectel.zone_input]}" "$(dns_fqdn "$domain")"
   [[ -n "$zone_name" ]] || {
-    echo "Подключение отменено."
-    return 1
+    printf '%s\n' "${MSG[dns.cancelled]}"
+    return 130
   }
+  zone_name="${zone_name,,}"
+  if ! validate_domain "${zone_name%.}"; then
+    printf -- "${MSG[dns_selectel.zone_invalid]}\n" "${YELLOW}$zone_name${WHITE}" >&2
+    return 1
+  fi
 
   DNS_ZONE_NAME="$(dns_fqdn "$zone_name")"
   DNS_ZONE_ID=""
@@ -796,61 +729,45 @@ selectel_create_zone() {
   local request_body
   local response
   local zones_json
-  local created_id
-  local created_name
-  local post_status
+  local created_id="" created_name=""
   local recovered_after_error=0
-  local choice
+  local choice=0
 
-  rish_read_input zone_name "Новая DNS-зона (очистить и Enter - отмена): " "${domain%.}"
+  rish_read_input zone_name "${MSG[dns_selectel.zone_new_input]}" "${domain%.}"
   [[ -n "$zone_name" ]] || return 2
+  zone_name="${zone_name,,}"
   zone_name="${zone_name%.}"
   if ! validate_domain "$zone_name"; then
-    echo -e "Некорректное имя DNS-зоны ${YELLOW}${zone_name}${WHITE}." >&2
+    printf -- "${MSG[dns_selectel.zone_invalid]}\n" "${YELLOW}$zone_name${WHITE}" >&2
     return 1
   fi
   zone_fqdn="$(dns_fqdn "$zone_name")"
 
-  echo -e "Создать DNS-зону Selectel ${GREEN}${zone_name}${WHITE}?"
-  vertical_menu "current" 2 0 30 "Отмена" "Создать DNS-зону"
-  choice=$?
+  printf -- "${MSG[dns_selectel.zone_confirm]}\n" "${GREEN}$zone_name${WHITE}"
+  vertical_menu current 2 0 30 "${MSG[common.cancel]}" "${MSG[dns_selectel.zone_create]}" || choice=$?
   ((choice == 1)) || return 2
 
   request_body="$(jq -n --arg name "$zone_fqdn" '{name: $name}')" || return 1
-  response="$(selectel_api POST "/zones" "$request_body")"
-  post_status=$?
-  if ((post_status == 0)); then
-    created_id="$(jq -r '.id // empty' <<< "$response" 2>/dev/null)"
-    created_name="$(jq -r '.name // empty' <<< "$response" 2>/dev/null)"
-  else
-    recovered_after_error=1
+  if response="$(selectel_api POST "/zones" "$request_body")"; then
+    created_id="$(jq -r '.id // empty' <<< "$response" 2>/dev/null)" || created_id=""
+    created_name="$(jq -r '.name // empty' <<< "$response" 2>/dev/null)" || created_name=""
   fi
-  if [[ -z "$created_id" || -z "$created_name" ]]; then
+  if [[ -z "$created_id" || "${created_name%.}" != "$zone_name" ]]; then
     zones_json="$(selectel_api GET "/zones?filter=${zone_fqdn}")" || return 1
-    while IFS=$'\t' read -r created_id created_name; do
-      [[ -n "$created_id" && -n "$created_name" ]] && break
-    done < <(
-      jq -r --arg zone_name "$zone_fqdn" '
-        .result[]?
-        | select(.id and .name == $zone_name)
-        | [.id, .name]
-        | @tsv
-      ' <<< "$zones_json"
-    )
-  fi
-  if [[ -z "$created_id" || -z "$created_name" ]]; then
-    if ((post_status == 0)); then
-      echo -e "Selectel вернул успешный ответ, но созданная DNS-зона ${YELLOW}${zone_name}${WHITE} не найдена." >&2
+    created_id="$(selectel_zone_id "$zone_fqdn" "$zones_json")" || return 1
+    if [[ -z "$created_id" ]]; then
+      printf -- "${MSG[dns_selectel.zone_missing]}\n" "${YELLOW}$zone_name${WHITE}" >&2
+      return 1
     fi
-    return 1
+    recovered_after_error=1
   fi
 
   DNS_ZONE_ID="$created_id"
-  DNS_ZONE_NAME="$created_name"
+  DNS_ZONE_NAME="$zone_fqdn"
   if ((recovered_after_error)); then
-    echo -e "DNS-зона Selectel ${GREEN}${DNS_ZONE_NAME%.}${WHITE} найдена после ошибки ответа и выбрана."
+    printf -- "${MSG[dns_selectel.zone_recovered]}\n" "${GREEN}${DNS_ZONE_NAME%.}${WHITE}"
   else
-    echo -e "DNS-зона Selectel ${GREEN}${DNS_ZONE_NAME%.}${WHITE} создана."
+    printf -- "${MSG[dns_selectel.zone_created]}\n" "${GREEN}${DNS_ZONE_NAME%.}${WHITE}"
   fi
 }
 
@@ -869,57 +786,57 @@ selectel_choose_zone() {
   local zone_name
   local zone_domain
   local target_domain
-  local -a zone_ids
-  local -a zone_names
+  local -a zone_ids=()
+  local -a zone_names=()
   local -a labels
 
   target_zone="$(dns_fqdn "$domain")"
   target_domain="${target_zone%.}"
   zones_json="$(selectel_api GET "/zones?limit=1000&sort_by=name.ascend")" || return 1
   if ! jq -e '.result | type == "array"' <<< "$zones_json" >/dev/null 2>&1; then
-    echo -e "Selectel вернул некорректный список ${YELLOW}DNS-зон${WHITE}." >&2
+    printf '%s\n' "${MSG[dns_selectel.zones_invalid]}" >&2
     return 1
   fi
   while IFS=$'\t' read -r zone_id zone_name; do
     [[ -n "$zone_id" && -n "$zone_name" ]] || continue
+    zone_domain="${zone_name,,}"
+    zone_domain="${zone_domain%.}"
+    validate_domain "$zone_domain" || continue
     if ((${#zone_names[@]} >= menu_limit)); then
       truncated=1
-      continue
+      break
     fi
     zone_ids+=("$zone_id")
     zone_names+=("$zone_name")
-    labels+=("$zone_name")
-    zone_domain="${zone_name%.}"
     if [[ "$target_domain" == "$zone_domain" || "$target_domain" == *".${zone_domain}" ]] && ((${#zone_domain} > default_match_length)); then
       default_index=$((${#zone_names[@]} - 1))
       default_match_length=${#zone_domain}
     fi
   done < <(
     jq -r '
-      [.result[]? | select(.id and .name)]
+      [.result[]? | select(.id and (.name | type == "string"))]
       | sort_by(.name | ascii_downcase)[]
-      | select(.id and .name)
       | [.id, .name]
       | @tsv
     ' <<< "$zones_json"
   )
   if ((truncated)); then
-    echo "Показаны первые ${menu_limit} DNS-зон Selectel. Если нужной нет в списке, выберите ручной ввод."
+    printf -- "${MSG[dns_selectel.zones_truncated]}\n" "$menu_limit"
   fi
 
   while true; do
-    labels=("${zone_names[@]}" "Создать новую DNS-зону")
+    labels=("${zone_names[@]}" "${MSG[dns_selectel.zone_new]}")
     if ((${#zone_names[@]} > 0)); then
-      labels+=("Ввести вручную")
+      labels+=("${MSG[dns.manual]}")
     else
-      echo -e "В проекте ${GREEN}${SELECTEL_PROJECT_NAME}${WHITE} нет DNS-зон."
+      printf -- "${MSG[dns_selectel.zones_empty]}\n" "${GREEN}$SELECTEL_PROJECT_NAME${WHITE}"
     fi
-    labels+=("Отмена")
+    labels+=("${MSG[common.cancel]}")
     create_index=${#zone_names[@]}
 
-    echo "Выберите DNS-зону Selectel:"
-    vertical_menu "current" 2 0 42 "default=${default_index}" "${labels[@]}"
-    selected_index=$?
+    printf '%s\n' "${MSG[dns_selectel.zone_choose]}"
+    selected_index=0
+    vertical_menu current 2 "$(dns_menu_available_height 3)" 42 "default=$default_index" "${labels[@]}" || selected_index=$?
     if ((selected_index == 255)); then
       return 130
     fi
@@ -929,8 +846,8 @@ selectel_choose_zone() {
       return 0
     fi
     if ((selected_index == create_index)); then
-      selectel_create_zone "$domain"
-      create_status=$?
+      create_status=0
+      selectel_create_zone "$domain" || create_status=$?
       if ((create_status == 0)); then
         return 0
       fi
@@ -957,7 +874,7 @@ selectel_api() {
   local -a curl_args
 
   if [[ -z "$SELECTEL_TOKEN" ]]; then
-    echo -e "${YELLOW}Selectel token${WHITE} не получен." >&2
+    printf '%s\n' "${MSG[dns_selectel.no_token]}" >&2
     return 1
   fi
 
@@ -976,7 +893,11 @@ selectel_api() {
     curl_args+=(-H "Content-Type: application/json" -d "$data")
   fi
 
-  http_code="$(curl "${curl_args[@]}" "${SELECTEL_DNS_API_BASE}${path}")"
+  http_code="$(curl "${curl_args[@]}" "${SELECTEL_DNS_API_BASE}${path}")" || {
+    rm -f "$response_file"
+    dns_provider_error selectel_auth.request_failed 'Selectel DNS API'
+    return 1
+  }
   if [[ "$http_code" == "401" || "$http_code" == "403" ]]; then
     rm -f "$response_file"
     selectel_clear_cached_token
@@ -986,11 +907,11 @@ selectel_api() {
       return
     fi
     DNS_PROVIDER_ERROR="auth_expired"
-    echo -e "${YELLOW}Selectel API${WHITE} вернул ${YELLOW}${http_code}${WHITE}: нет доступа или token истек." >&2
+    printf -- "${MSG[dns_selectel.denied]}\n" "${YELLOW}$http_code${WHITE}" >&2
     return 1
   fi
   if [[ ! "$http_code" =~ ^2 ]]; then
-    echo -e "${YELLOW}Selectel API${WHITE} вернул HTTP ${YELLOW}${http_code}${WHITE}." >&2
+    dns_provider_error selectel_auth.http 'Selectel DNS API' "${YELLOW}$http_code${WHITE}"
     selectel_print_api_error_body "$response_file"
     rm -f "$response_file"
     return 1
@@ -998,6 +919,17 @@ selectel_api() {
 
   cat "$response_file"
   rm -f "$response_file"
+}
+
+selectel_zone_id() {
+  local zone_name="$1" zones_json="$2"
+  if ! jq -e '.result | type == "array"' <<< "$zones_json" >/dev/null 2>&1; then
+    printf '%s\n' "${MSG[dns_selectel.zones_invalid]}" >&2
+    return 1
+  fi
+  jq -r --arg zone_name "$zone_name" '
+    first(.result[]? | select(.id and .name == $zone_name) | .id) // empty
+  ' <<< "$zones_json"
 }
 
 provider_find_zone() {
@@ -1014,17 +946,11 @@ provider_find_zone() {
   zone_name="${DNS_ZONE_NAME:-$(dns_fqdn "$domain")}"
   zone_name="$(dns_fqdn "$zone_name")"
   zones_json="$(selectel_api GET "/zones?filter=${zone_name}")" || return 1
-  zone_id="$(
-    jq -r --arg zone_name "$zone_name" '
-      .result[]
-      | select(.name == $zone_name)
-      | .id
-    ' <<< "$zones_json" | head -n 1
-  )"
+  zone_id="$(selectel_zone_id "$zone_name" "$zones_json")" || return 1
 
   if [[ -z "$zone_id" ]]; then
     DNS_PROVIDER_ERROR="zone_not_found"
-    echo -e "DNS-зона ${YELLOW}${zone_name}${WHITE} в Selectel не найдена." >&2
+    printf -- "${MSG[dns.zone_not_found]}\n" "${YELLOW}$zone_name${WHITE}" Selectel >&2
     return 1
   fi
 
@@ -1039,13 +965,13 @@ selectel_list_records_json() {
   local rrsets_count
 
   rrsets_json="$(selectel_api GET "/zones/${zone_id}/rrset?limit=1000&sort_by=name.ascend&sort_by=type.ascend")" || return 1
-  rrsets_count="$(jq -r '.count // (.result | length) // 0' <<< "$rrsets_json" 2>/dev/null)"
+  rrsets_count="$(jq -r 'select(.result | type == "array") | .count // (.result | length)' <<< "$rrsets_json" 2>/dev/null)"
   [[ "$rrsets_count" =~ ^[0-9]+$ ]] || {
-    echo -e "Selectel вернул некорректное количество DNS-записей." >&2
+    printf -- "${MSG[dns.records_invalid]}\n" Selectel >&2
     return 1
   }
   if ((rrsets_count > 1000)); then
-    echo -e "В DNS-зоне больше ${YELLOW}1000${WHITE} групп записей. Операция отменена." >&2
+    printf -- "${MSG[dns_selectel.records_limit]}\n" "${YELLOW}1000${WHITE}" >&2
     return 1
   fi
   printf '%s' "$rrsets_json"

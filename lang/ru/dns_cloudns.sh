@@ -1,0 +1,11 @@
+# shellcheck shell=bash disable=SC2034,SC2154
+MSG[dns_cloudns.server_ip]='IP-адрес сервера: %s'
+MSG[dns_cloudns.no_ip]='Не удалось определить IP-адрес сервера.'
+MSG[dns_cloudns.choose_auth]='Выберите тип API-доступа ClouDNS:'
+MSG[dns_cloudns.auth_id]='Пользователь API (auth-id)'
+MSG[dns_cloudns.sub_auth_id]='Субпользователь API (sub-auth-id)'
+MSG[dns_cloudns.sub_auth_user]='Субпользователь API (sub-auth-user)'
+MSG[dns_cloudns.password]='Пароль API'
+MSG[dns_cloudns.id_missing]='Для входа в ClouDNS укажите один из параметров %s, %s или %s.'
+MSG[dns_cloudns.auth_failed]='ClouDNS отклонил данные авторизации.'
+MSG[dns_cloudns.records_limit]='В DNS-зоне больше %s записей. Операция отменена.'

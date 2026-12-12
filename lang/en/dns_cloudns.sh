@@ -1,0 +1,11 @@
+# shellcheck shell=bash disable=SC2034,SC2154
+MSG[dns_cloudns.server_ip]='Server IP address: %s'
+MSG[dns_cloudns.no_ip]='Could not determine the server IP address.'
+MSG[dns_cloudns.choose_auth]='Select the ClouDNS API access type:'
+MSG[dns_cloudns.auth_id]='API user (auth-id)'
+MSG[dns_cloudns.sub_auth_id]='API sub-user (sub-auth-id)'
+MSG[dns_cloudns.sub_auth_user]='API sub-user (sub-auth-user)'
+MSG[dns_cloudns.password]='API password'
+MSG[dns_cloudns.id_missing]='To sign in to ClouDNS, set one of %s, %s or %s.'
+MSG[dns_cloudns.auth_failed]='ClouDNS rejected the credentials.'
+MSG[dns_cloudns.records_limit]='The DNS zone contains more than %s records. Operation cancelled.'

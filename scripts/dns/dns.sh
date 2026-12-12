@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-YELLOW='\033[0;33m'
-WHITE='\033[0m'
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+YELLOW=$'\033[0;33m'
+WHITE=$'\033[0m'
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RISH_HOME="${RISH_HOME:-/root/rish}"
-DNS_RUNTIME_DIR="${DNS_RUNTIME_DIR:-/root/rish/dns}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || { return 1 2>/dev/null || exit 1; }
+RISH_HOME="${RISH_HOME:-${SCRIPT_DIR%/scripts/dns}}"
+DNS_RUNTIME_DIR="${DNS_RUNTIME_DIR:-$RISH_HOME/dns}"
 DNS_PROVIDER_ERROR=""
 DNS_RECORD_CACHE_LOADED=0
 DNS_RECORD_MENU_LIMIT=247
 DNS_RECORD_MENU_TOTAL_ROWS=0
 DNS_RECORD_MENU_TRUNCATED=0
 DNS_MENU_DEFAULT_INDEX=0
-DNS_PROVIDER_CONNECTION_READY=0
 LAST_DNS_MENU_Y=0
 LAST_DNS_MENU_ACTION_X=0
 LAST_DNS_MENU_RIGHT_X=0
@@ -27,19 +26,35 @@ DNS_RECORD_INFO_PREVIOUS_HUP_TRAP=""
 DNS_RECORD_INFO_LEFT_WIDTH=50
 DNS_RECORD_INFO_RIGHT_WIDTH=70
 
-if [[ -f "${RISH_HOME}/windows.sh" ]]; then
-  source "${RISH_HOME}/windows.sh"
-else
-  source "${SCRIPT_DIR}/../../windows.sh"
+# При вызове из скриптов сертификатов сохраняем уже загруженный словарь.
+if [[ "${DNS_SKIP_MAIN:-0}" != 1 ]]; then
+  RISH_LANG=ru
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "$RISH_HOME/rish_config.sh" >/dev/null || exit 1
+  fi
+  # shellcheck source=scripts/i18n.sh
+  source "$RISH_HOME/scripts/i18n.sh" || exit 1
+  rish_load_messages common && rish_load_messages dns && rish_load_messages selectel_auth &&
+    rish_load_messages dns_selectel && rish_load_messages dns_cloudns || exit 1
 fi
 
-source "${SCRIPT_DIR}/zonefile.sh"
+if [[ -f "$RISH_HOME/windows.sh" ]]; then
+  # shellcheck source=windows.sh
+  source "$RISH_HOME/windows.sh" || { return 1 2>/dev/null || exit 1; }
+else
+  # shellcheck source=windows.sh
+  source "$SCRIPT_DIR/../../windows.sh" || { return 1 2>/dev/null || exit 1; }
+fi
+
+# shellcheck source=scripts/dns/zonefile.sh
+source "$SCRIPT_DIR/zonefile.sh" || { return 1 2>/dev/null || exit 1; }
 
 rish_read_input() {
   local result_var="$1"
   local prompt="$2"
   local default_value="${3-}"
-  local read_value
+  local read_value=""
   local readline_prompt
 
   readline_prompt=$'\001\033[0m\002'"${prompt}"$'\001\033[0;32m\002'
@@ -55,7 +70,7 @@ rish_read_input() {
 rish_read_visible_secret() {
   local result_var="$1"
   local prompt="$2"
-  local read_value
+  local read_value=""
   local readline_prompt
 
   readline_prompt=$'\001\033[0m\002'"${prompt}"$'\001\033[0;32m\002'
@@ -66,7 +81,7 @@ rish_read_visible_secret() {
 }
 
 wait_for_enter() {
-  vertical_menu "current" 2 0 5 "Нажмите Enter"
+  vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
 }
 
 dns_menu_available_height() {
@@ -94,20 +109,26 @@ dns_menu_available_height() {
 }
 
 fail() {
-  echo -e "$1" >&2
+  printf -- "$1\n" "${@:2}" >&2
   wait_for_enter
   exit 1
 }
 
-show_dns_status() {
-  local message="$1"
+dns_provider_label() {
+  case "$1" in
+    selectel) printf '%s' Selectel ;;
+    cloudns) printf '%s' ClouDNS ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
 
+show_dns_status() {
   clear
-  echo -e "Сайт: ${GREEN}${DNS_DOMAIN}${WHITE}"
-  echo -e "DNS-зона: ${GREEN}${DNS_ZONE_NAME}${WHITE}"
-  echo -e "Provider: ${YELLOW}${DNS_PROVIDER}${WHITE}"
-  echo
-  echo -e "$message"
+  printf '%s: %s\n' \
+    "${MSG[dns.site]}" "${GREEN}$DNS_DOMAIN${WHITE}" \
+    "${MSG[dns.zone]}" "${GREEN}${DNS_ZONE_NAME:-—}${WHITE}" \
+    "${MSG[dns.provider]}" "${YELLOW}$(dns_provider_label "$DNS_PROVIDER")${WHITE}"
+  printf '\n%s\n' "$1"
 }
 
 build_dns_info_box_lines() {
@@ -187,8 +208,8 @@ get_current_dns_nameservers() {
 
 print_dns_zone_summary() {
   local -a nameservers=()
-  local -a left_labels=("Сайт" "DNS-зона" "Provider" "Записей")
-  local -a left_values=("$DNS_DOMAIN" "$DNS_ZONE_NAME" "$DNS_PROVIDER" "$DNS_RECORD_MENU_TOTAL_ROWS")
+  local -a left_labels=("${MSG[dns.site]}" "${MSG[dns.zone]}" "${MSG[dns.provider]}" "${MSG[dns.count]}")
+  local -a left_values=("$DNS_DOMAIN" "$DNS_ZONE_NAME" "$(dns_provider_label "$DNS_PROVIDER")" "$DNS_RECORD_MENU_TOTAL_ROWS")
   local -a left_colors=("$GREEN" "$GREEN" "$YELLOW" "$YELLOW")
   local -a left_content=()
   local -a right_content=()
@@ -211,7 +232,7 @@ print_dns_zone_summary() {
   fi
 
   if ! get_current_dns_nameservers "$DNS_ZONE_NAME" nameservers; then
-    nameserver_status="не удалось получить"
+    nameserver_status="${MSG[dns.ns_failed]}"
   fi
 
   if ((${#nameservers[@]} > 0)); then
@@ -238,8 +259,8 @@ print_dns_zone_summary() {
   while ((${#left_content[@]} < rows)); do left_content+=(""); done
   while ((${#right_content[@]} < rows)); do right_content+=(""); done
 
-  build_dns_info_box_lines left_lines "Выбранная DNS-зона" "${left_content[@]}"
-  build_dns_info_box_lines right_lines "Текущие публичные NS домена" "${right_content[@]}"
+  build_dns_info_box_lines left_lines "${MSG[dns.selected_zone]}" "${left_content[@]}"
+  build_dns_info_box_lines right_lines "${MSG[dns.public_ns]}" "${right_content[@]}"
 
   for i in "${!left_labels[@]}"; do
     color_dns_box_content_line left_lines "$i" "${left_content[i]}" \
@@ -253,12 +274,12 @@ print_dns_zone_summary() {
 
   needed_columns=$((1 + ${#left_lines[0]} + 2 + ${#right_lines[0]}))
   if [[ "$terminal_columns" =~ ^[0-9]+$ ]] && ((terminal_columns > 0 && needed_columns > terminal_columns)); then
-    printf ' %b\n' "${left_lines[@]}"
+    printf ' %s\n' "${left_lines[@]}"
     echo
-    printf ' %b\n' "${right_lines[@]}"
+    printf ' %s\n' "${right_lines[@]}"
   else
     for i in "${!left_lines[@]}"; do
-      printf ' %b  %b\n' "${left_lines[$i]}" "${right_lines[$i]}"
+      printf ' %s  %s\n' "${left_lines[$i]}" "${right_lines[$i]}"
     done
   fi
 
@@ -272,7 +293,7 @@ require_command() {
   local command_name="$1"
 
   if ! command -v "$command_name" >/dev/null 2>&1; then
-    fail "Команда ${command_name} не найдена."
+    fail "${MSG[common.command_missing]}" "$command_name"
   fi
 }
 
@@ -369,64 +390,117 @@ shell_quote() {
   printf '%q' "$value"
 }
 
-save_domain_config() {
-  local domain="$1"
-  local config_dir
-  local config_file
+# Подключение проверяется до записи. Сначала готовим оба файла рядом с ними,
+# а config.sh заменяем последним, чтобы сбой не оставил активным непроверенный профиль.
+save_domain_config() (
+  local domain="$1" previous="$2" action="$3" dir active saved old work
+  local rollback=0
+  umask 077
+  dir="$(dns_config_dir "$domain")"
+  active="$dir/config.sh"
+  saved="$dir/$DNS_PROVIDER.sh"
+  mkdir -p "$dir" || return 1
+  work="$(mktemp -d "$dir/.rish-dns.XXXXXXXX")" || return 1
+  dns_finish_save() {
+    trap '' INT TERM HUP
+    if ((rollback)); then
+      if [[ -f "$work/backup" ]]; then
+        mv -f "$work/backup" "$saved" || {
+          printf -- "${MSG[common.backup_file]}\n" "$work/backup" >&2
+          return 1
+        }
+      else
+        rm -f -- "$saved"
+      fi
+    fi
+    rm -rf -- "$work"
+  }
+  trap dns_finish_save EXIT
+  trap 'exit 1' INT TERM HUP
 
-  config_dir="$(dns_config_dir "$domain")"
-  config_file="$(dns_config_file "$domain")"
-  mkdir -p "$config_dir" || return 1
+  [[ ! -d "$active" && ! -d "$saved" ]] || return 1
+  # Даже сохранённое подключение могло получить новый ID при проверке зоны.
   {
-    echo "# RISH DNS runtime config. Secrets are stored locally on this server."
-    echo "DNS_PROVIDER=$(shell_quote "$DNS_PROVIDER")"
-    echo "DNS_DOMAIN=$(shell_quote "$DNS_DOMAIN")"
-    echo "DNS_ZONE_NAME=$(shell_quote "$DNS_ZONE_NAME")"
-    echo "DNS_ZONE_ID=$(shell_quote "$DNS_ZONE_ID")"
-    echo "DNS_DEFAULT_TTL=$(shell_quote "${DNS_DEFAULT_TTL:-3600}")"
-    echo
-    provider_write_config
-  } > "$config_file"
-  chmod 600 "$config_file" 2>/dev/null || true
-  archive_active_domain_config "$domain"
+    printf '%s\n' '# RISH DNS runtime config. Secrets are stored locally on this server.' &&
+      printf 'DNS_PROVIDER=%q\nDNS_DOMAIN=%q\nDNS_ZONE_NAME=%q\nDNS_ZONE_ID=%q\nDNS_DEFAULT_TTL=%q\n\n' \
+        "$DNS_PROVIDER" "$domain" "$DNS_ZONE_NAME" "$DNS_ZONE_ID" "${DNS_DEFAULT_TTL:-3600}" &&
+      provider_write_config
+  } >"$work/active" || return 1
+  chmod 600 "$work/active" || return 1
+
+  # Старые установки могли хранить только config.sh.
+  if [[ -n "$previous" && "$previous" != "$DNS_PROVIDER" ]]; then
+    old="$dir/$previous.sh"
+    if [[ ! -e "$old" ]]; then
+      cp "$active" "$work/old" && chmod 600 "$work/old" && mv -f "$work/old" "$old" || return 1
+    fi
+  fi
+  if [[ "$action" != saved ]]; then
+    cp "$work/active" "$work/saved" && chmod 600 "$work/saved" || return 1
+    if [[ -f "$saved" ]]; then
+      cp -p "$saved" "$work/backup" || return 1
+    fi
+    rollback=1
+    mv -f "$work/saved" "$saved" || return 1
+  fi
+  mv -f "$work/active" "$active" || return 1
+  rollback=0
+)
+
+dns_reset_connection() {
+  DNS_DOMAIN="$1"
+  DNS_PROVIDER=""
+  DNS_ZONE_NAME=""
+  DNS_ZONE_ID=""
+  DNS_DEFAULT_TTL=3600
+  DNS_PROVIDER_ERROR=""
+  unset SELECTEL_USERNAME SELECTEL_PASSWORD SELECTEL_ACCOUNT_ID SELECTEL_PROJECT_NAME \
+    SELECTEL_TOKEN SELECTEL_TOKEN_EXPIRES_EPOCH CLOUDNS_AUTH_ID CLOUDNS_SUB_AUTH_ID \
+    CLOUDNS_SUB_AUTH_USER CLOUDNS_AUTH_PASSWORD
 }
 
 load_domain_config() {
-  local domain="$1"
-  local config_file
-
-  config_file="$(dns_config_file "$domain")"
+  local domain="$1" config_file
+  config_file="${2:-$(dns_config_file "$domain")}"
   [[ -f "$config_file" ]] || return 1
-  source "$config_file"
-  DNS_DOMAIN="${DNS_DOMAIN:-$domain}"
+  dns_reset_connection "$domain"
+  # shellcheck source=/dev/null
+  source "$config_file" || return 1
+  [[ "$DNS_DOMAIN" == "$domain" && ( "$DNS_PROVIDER" == selectel || "$DNS_PROVIDER" == cloudns ) ]] || return 1
   DNS_DEFAULT_TTL="${DNS_DEFAULT_TTL:-3600}"
 }
 
-archive_active_domain_config() {
-  local domain="$1"
-  local config_file
-  local provider_config_file
+dns_choose_saved_credentials() {
+  local current_domain="$1" provider="$2" title="$3"
+  local dir domain file label choice=0 limit=248
+  local -a labels=("${MSG[dns.manual]}") files=() domains=()
 
-  config_file="$(dns_config_file "$domain")"
-  [[ -f "$config_file" && -n "${DNS_PROVIDER:-}" ]] || return 0
-  provider_config_file="$(dns_provider_config_file "$domain" "$DNS_PROVIDER")"
-  mkdir -p "$(dns_config_dir "$domain")" || return 1
-  cp "$config_file" "$provider_config_file" || return 1
-  chmod 600 "$provider_config_file" 2>/dev/null || true
-}
+  for dir in "$DNS_RUNTIME_DIR/domains/"*; do
+    [[ -d "$dir" ]] || continue
+    domain="${dir##*/}"
+    [[ "$domain" != "$current_domain" ]] && validate_domain "$domain" || continue
+    file="$dir/$provider.sh"
+    if ! "${provider}_config_has_credentials" "$file"; then
+      file="$dir/config.sh"
+      "${provider}_config_has_credentials" "$file" || continue
+    fi
+    if ((${#files[@]} >= limit)); then
+      printf -- "${MSG[dns.credentials_limit]}\n" "$limit" "$title"
+      break
+    fi
+    printf -v label -- "${MSG[dns.copy_credentials]}" "$domain"
+    labels+=("$label")
+    domains+=("$domain")
+    files+=("$file")
+  done
 
-activate_saved_provider_config() {
-  local domain="$1"
-  local provider="$2"
-  local config_file
-  local provider_config_file
-
-  config_file="$(dns_config_file "$domain")"
-  provider_config_file="$(dns_provider_config_file "$domain" "$provider")"
-  [[ -f "$provider_config_file" ]] || return 1
-  mkdir -p "$(dns_config_dir "$domain")" || return 1
-  cp "$provider_config_file" "$config_file" || return 1
-  chmod 600 "$config_file" 2>/dev/null || true
+  ((${#files[@]})) || return 2
+  printf -- "${MSG[dns.choose_credentials]}\n" "$title"
+  vertical_menu current 2 "$(dns_menu_available_height 8)" 52 "${labels[@]}" "${MSG[common.cancel]}" || choice=$?
+  ((choice > 0)) || return 2
+  ((choice <= ${#files[@]})) || return 130
+  "${provider}_load_credentials_from_config" "${files[choice - 1]}" || return 1
+  printf -- "${MSG[dns.credentials_copied]}\n" "$title" "${GREEN}${domains[choice - 1]}${WHITE}"
 }
 
 # Сертификаты уже загрузили словарь. При прямом запуске DNS читаем его только
@@ -458,6 +532,8 @@ load_provider() {
     wait_for_enter
     exit 1
   fi
+  # Эти возможности есть не у каждого провайдера.
+  unset -f provider_import_rrset_limit provider_export_type_supported
   # shellcheck source=/dev/null
   source "$provider_file"
 }
@@ -565,7 +641,7 @@ show_record_name_expansion() {
 }
 
 record_value_label() {
-  local value="$1"
+  local value="${1//[[:cntrl:]]/ }"
 
   if ((${#value} > 72)); then
     printf '%s...' "${value:0:69}"
@@ -672,7 +748,7 @@ find_best_dns_zone() {
 
   rm -f "$result_file" "$error_file"
   DNS_PROVIDER_ERROR="zone_not_found"
-  echo -e "DNS-зона для ${YELLOW}${domain}${WHITE} или его родительских доменов у провайдера ${YELLOW}${DNS_PROVIDER}${WHITE} не найдена." >&2
+  printf -- "${MSG[dns.zone_missing]}\n" "${YELLOW}$domain${WHITE}" "${YELLOW}$(dns_provider_label "$DNS_PROVIDER")${WHITE}" >&2
   return 1
 }
 
@@ -782,272 +858,197 @@ validate_provider_append_limits() {
   done < "$records_file"
 }
 
-show_connect_provider_menu() {
-  local domain="$1"
-  local choice
-  local selected_action
-  local selected_provider
-  local -a labels=()
-  local -a actions=()
-  local -a providers=()
-
-  DNS_PROVIDER_CONNECTION_READY=0
-  if [[ -f "$(dns_provider_config_file "$domain" "selectel")" ]]; then
-    labels+=("Выбрать сохраненный Selectel")
-    actions+=("select")
-    providers+=("selectel")
-  fi
-  if [[ -f "$(dns_provider_config_file "$domain" "cloudns")" ]]; then
-    labels+=("Выбрать сохраненный ClouDNS")
-    actions+=("select")
-    providers+=("cloudns")
-  fi
-  labels+=("Подключить Selectel" "Подключить ClouDNS" "Выйти")
-  actions+=("connect" "connect" "exit")
-  providers+=("selectel" "cloudns" "")
-
-  clear
-  echo -e "DNS для домена ${GREEN}${domain}${WHITE}"
-  echo "Provider еще не подключен."
-  if ((${#labels[@]} > 3)); then
-    echo
-    echo "Сохраненные подключения можно выбрать без повторного ввода доступов."
-  fi
-  echo
-  vertical_menu "current" 2 0 32 "${labels[@]}"
-  choice=$?
-  if ((choice == 255 || choice >= ${#labels[@]})); then
-    exit 0
-  fi
-
-  selected_action="${actions[$choice]}"
-  selected_provider="${providers[$choice]}"
-  case "$selected_action" in
-    select)
-      if activate_saved_provider_config "$domain" "$selected_provider"; then
-        return 0
-      fi
-      echo -e "Не удалось выбрать сохраненное подключение ${YELLOW}${selected_provider}${WHITE}." >&2
-      wait_for_enter
-      return 1
-      ;;
-    connect)
-      connect_provider "$domain" "$selected_provider"
-      ;;
-    exit)
-      exit 0
-      ;;
-  esac
-}
-
 connect_provider() {
-  local domain="$1"
-  local provider="$2"
-  local zone_info
+  local domain="$1" provider="$2" action="$3" previous="$4" label file status=0
+  # Во время проверки providers/selectel.sh работает с токеном в памяти.
+  # shellcheck disable=SC2034
+  local DNS_CONNECTING=1
 
-  clear
-  DNS_PROVIDER="$provider"
-  DNS_DOMAIN="$domain"
-  DNS_ZONE_ID=""
-  DNS_ZONE_NAME=""
-  DNS_DEFAULT_TTL="3600"
-
-  load_provider "$DNS_PROVIDER"
-  echo -e "Подключение DNS-провайдера ${GREEN}${DNS_PROVIDER}${WHITE} для ${GREEN}${domain}${WHITE}"
-  echo
-  provider_setup_config "$domain" || return 1
-
-  echo
-  echo -e "Проверяем доступ и ищем DNS-зону для ${GREEN}$(dns_fqdn "$domain")${WHITE}..."
-  provider_auth || {
-    wait_for_enter
-    return 1
-  }
-  zone_info="$(find_best_dns_zone "$domain")" || {
-    wait_for_enter
-    return 1
-  }
-  DNS_ZONE_ID="${zone_info%%$'\t'*}"
-  DNS_ZONE_NAME="${zone_info#*$'\t'}"
-  echo -e "Доступ к DNS-провайдеру ${GREEN}${DNS_PROVIDER}${WHITE} подтвержден."
-  echo -e "Сайт: ${GREEN}${DNS_DOMAIN}${WHITE}"
-  echo -e "DNS-зона найдена: ${GREEN}${DNS_ZONE_NAME}${WHITE}"
-
-  if save_domain_config "$domain"; then
-    echo -e "Настройки сохранены: ${YELLOW}$(dns_config_file "$domain")${WHITE}"
-    echo -e "DNS-провайдер ${GREEN}${DNS_PROVIDER}${WHITE} подключен к ${GREEN}${domain}${WHITE}."
+  label="$(dns_provider_label "$provider")"
+  file="$(dns_provider_config_file "$domain" "$provider")"
+  if [[ "$action" == saved ]]; then
+    if [[ "$previous" == "$provider" && ! -f "$file" ]]; then
+      file="$(dns_config_file "$domain")"
+    fi
+    if ! load_domain_config "$domain" "$file" || [[ "$DNS_PROVIDER" != "$provider" ]]; then
+      printf -- "${MSG[dns.saved_failed]}\n" "$label" >&2
+      return 1
+    fi
+    # При явном выборе проверяем доступ к зоне заново, даже если раньше знали её ID.
+    DNS_ZONE_ID=""
+    load_provider "$provider" || return 1
+    show_dns_status "${MSG[dns.connecting]}"
   else
-    echo -e "Не удалось сохранить настройки DNS." >&2
-    wait_for_enter
+    if [[ "$provider" == selectel && -f "$file" ]]; then
+      dns_when_selectel_unused "$domain" true || return 1
+    fi
+    dns_reset_connection "$domain"
+    DNS_PROVIDER="$provider"
+    load_provider "$provider" || return 1
+    clear
+    printf -- "${MSG[dns.setup]}\n\n" "${GREEN}$label${WHITE}" "${GREEN}$domain${WHITE}"
+    provider_setup_config "$domain" || return $?
+    printf -- "\n${MSG[dns.checking]}\n" "${GREEN}$(dns_fqdn "$domain")${WHITE}"
+  fi
+
+  provider_prepare || return 1
+  if [[ "$provider" == selectel && "$action" != saved ]]; then
+    dns_when_selectel_unused "$domain" save_domain_config "$domain" "$previous" "$action" || status=$?
+  else
+    save_domain_config "$domain" "$previous" "$action" || status=$?
+  fi
+  if ((status != 0)); then
+    ((status == 2)) && return 1
+    printf '%s\n' "${MSG[dns.save_failed]}" >&2
     return 1
   fi
-  wait_for_enter
-  DNS_PROVIDER_CONNECTION_READY=1
+  if [[ "$provider" == selectel ]]; then
+    if [[ "${SELECTEL_TOKEN_EXPIRES_EPOCH:-0}" != 0 ]]; then
+      selectel_save_cached_token || printf -- "${MSG[common.write_failed]}\n" "$(selectel_token_cache_file)" >&2
+    elif [[ "$action" != saved ]]; then
+      rm -f -- "$(selectel_token_cache_file)"
+    fi
+  fi
+  if [[ "$action" == saved ]]; then
+    printf -- "${MSG[dns.activated]}\n" "${GREEN}$label${WHITE}"
+  else
+    printf -- "${MSG[dns.verified]}\n" "${GREEN}$label${WHITE}"
+    printf '%s: %s\n' "${MSG[dns.site]}" "${GREEN}$domain${WHITE}"
+    printf -- "${MSG[dns.found]}\n" "${GREEN}$DNS_ZONE_NAME${WHITE}"
+    printf -- "${MSG[dns.saved]}\n" "${YELLOW}$(dns_config_file "$domain")${WHITE}"
+    printf -- "${MSG[dns.connected]}\n" "${GREEN}$label${WHITE}" "${GREEN}$domain${WHITE}"
+  fi
+  invalidate_records_cache
+  DNS_MENU_DEFAULT_INDEX=0
   return 0
 }
 
-switch_dns_provider_menu() {
-  local domain="$1"
-  local pause_after_selection="${2:-1}"
-  local choice
-  local selected_action
-  local selected_provider
-  local saved_selectel=0
-  local saved_cloudns=0
-  local -a labels=()
-  local -a actions=()
-  local -a providers=()
+# Первое подключение и смена провайдера используют один набор действий.
+dns_connection_menu() {
+  local domain="$1" previous="$2" choice=0 status=0 provider action label
+  local old_zone="${DNS_ZONE_NAME:-}" old_id="${DNS_ZONE_ID:-}"
+  local old_token="${SELECTEL_TOKEN:-}" old_expiry="${SELECTEL_TOKEN_EXPIRES_EPOCH:-0}"
+  local -a labels=() providers=() actions=()
 
-  DNS_PROVIDER_CONNECTION_READY=0
-  archive_active_domain_config "$domain" || {
-    echo -e "Не удалось сохранить текущее подключение." >&2
-    wait_for_enter
-    return 1
-  }
-
-  while true; do
-    labels=()
-    actions=()
-    providers=()
-    saved_selectel=0
-    saved_cloudns=0
-
-    if [[ -f "$(dns_provider_config_file "$domain" "selectel")" ]]; then
-      labels+=("Выбрать сохраненный Selectel")
-      actions+=("select")
-      providers+=("selectel")
-      saved_selectel=1
+  clear
+  if [[ -n "$previous" ]]; then
+    printf -- "${MSG[dns.switch_title]}\n" "${GREEN}$domain${WHITE}"
+    printf -- "${MSG[dns.current]}\n" "${YELLOW}$(dns_provider_label "$previous")${WHITE}"
+  else
+    printf -- "${MSG[dns.domain]}\n" "${GREEN}$domain${WHITE}"
+    printf '%s\n' "${MSG[dns.not_connected]}"
+  fi
+  for provider in selectel cloudns; do
+    if [[ "$previous" == "$provider" || -f "$(dns_provider_config_file "$domain" "$provider")" ]]; then
+      printf -v label -- "${MSG[dns.select_saved]}" "$(dns_provider_label "$provider")"
+      labels+=("$label")
+      providers+=("$provider")
+      actions+=(saved)
     fi
-    if [[ -f "$(dns_provider_config_file "$domain" "cloudns")" ]]; then
-      labels+=("Выбрать сохраненный ClouDNS")
-      actions+=("select")
-      providers+=("cloudns")
-      saved_cloudns=1
-    fi
-    labels+=("Подключить Selectel" "Подключить ClouDNS")
-    actions+=("connect" "connect")
-    providers+=("selectel" "cloudns")
-    labels+=("Назад")
-    actions+=("back")
-    providers+=("")
-
-    clear
-    echo -e "Смена DNS-провайдера для ${GREEN}${domain}${WHITE}"
-    echo -e "Текущий provider: ${YELLOW}${DNS_PROVIDER}${WHITE}"
-    echo
-    if ((saved_selectel || saved_cloudns)); then
-      echo "Сохраненные подключения можно выбрать без повторного ввода доступов."
-      echo
-    fi
-
-    vertical_menu "current" 2 0 32 "${labels[@]}"
-    choice=$?
-    if ((choice == 255 || choice >= ${#labels[@]})); then
-      return 1
-    fi
-
-    selected_action="${actions[$choice]}"
-    selected_provider="${providers[$choice]}"
-    case "$selected_action" in
-      connect)
-        connect_provider "$domain" "$selected_provider" || return 1
-        return 0
-        ;;
-      select)
-        if activate_saved_provider_config "$domain" "$selected_provider"; then
-          echo -e "Активировано сохраненное подключение ${GREEN}${selected_provider}${WHITE}."
-          if ((pause_after_selection)); then
-            wait_for_enter
-          fi
-          return 0
-        fi
-        echo -e "Не удалось выбрать сохраненное подключение ${YELLOW}${selected_provider}${WHITE}." >&2
-        wait_for_enter
-        return 1
-        ;;
-      back)
-        return 1
-        ;;
-    esac
   done
-}
-
-change_dns_provider() {
-  local domain="$1"
-  local prepare_connection="${2:-1}"
-  local pause_after_selection=1
-
-  if ((!prepare_connection)); then
-    pause_after_selection=0
+  if ((${#labels[@]})); then
+    printf '\n%s\n' "${MSG[dns.saved_hint]}"
+  fi
+  for provider in selectel cloudns; do
+    printf -v label -- "${MSG[dns.connect]}" "$(dns_provider_label "$provider")"
+    labels+=("$label")
+    providers+=("$provider")
+    actions+=(connect)
+  done
+  if [[ -n "$previous" ]]; then
+    labels+=("${MSG[common.back]}")
+  else
+    labels+=("${MSG[common.exit]}")
   fi
 
-  if switch_dns_provider_menu "$domain" "$pause_after_selection"; then
-    DNS_MENU_DEFAULT_INDEX=0
-    invalidate_records_cache
-    restore_active_domain_config "$domain" || fail "Настройки DNS для ${domain} не найдены."
-    if ((DNS_PROVIDER_CONNECTION_READY)); then
-      DNS_PROVIDER_CONNECTION_READY=0
-      return 0
-    fi
-    if ((!prepare_connection)); then
-      return 2
-    fi
-    show_dns_status "Подключаемся к DNS-провайдеру..."
-    if provider_prepare; then
-      return 0
-    fi
-    wait_for_enter
-    return 1
+  printf '\n'
+  vertical_menu current 2 0 32 "${labels[@]}" || choice=$?
+  ((choice < ${#actions[@]})) || return 130
+  action="${actions[choice]}"
+  connect_provider "$domain" "${providers[choice]}" "$action" "$previous" || status=$?
+  if ((status == 0)); then
+    if [[ "$action" != saved || -n "$previous" ]]; then wait_for_enter; fi
+    return 0
   fi
 
-  restore_active_domain_config "$domain" || fail "Настройки DNS для ${domain} не найдены."
-  if ((!prepare_connection)); then
-    return 1
+  # После отмены или ошибки возвращаем прежние функции, зону и токен текущего сеанса.
+  if [[ -n "$previous" ]]; then
+    restore_active_domain_config "$domain" || fail "${MSG[dns.missing_config]}" "$domain"
+    DNS_ZONE_NAME="$old_zone"
+    DNS_ZONE_ID="$old_id"
+    SELECTEL_TOKEN="$old_token"
+    SELECTEL_TOKEN_EXPIRES_EPOCH="$old_expiry"
+    if ((status != 130)); then
+      printf -- "${MSG[dns.unchanged]}\n" "${GREEN}$(dns_provider_label "$previous")${WHITE}"
+    fi
+  else
+    dns_reset_connection "$domain"
   fi
-  echo -e "Смена DNS-провайдера не выполнена. Восстановлено прежнее подключение ${GREEN}${DNS_PROVIDER}${WHITE}."
-  wait_for_enter
+  if ((status != 130)); then wait_for_enter; fi
   return 1
 }
 
+dns_remove_local_config() {
+  local domain="$1" provider="$2" dir saved
+  dir="$(dns_config_dir "$domain")"
+  saved="$(dns_provider_config_file "$domain" "$provider")"
+  if [[ "$provider" == selectel ]]; then
+    rm -f -- "$dir/selectel-token.sh" || return 1
+  fi
+  rm -f -- "$saved" && rm -f -- "$dir/config.sh"
+}
+
+dns_check_selectel_usage() {
+  local saved="$1" usage
+  shift
+  # Синхронизация может использовать файл даже после смены провайдера сайта.
+  usage="$(selectel_cert_dns_config_usage "$saved")" || {
+    printf '%s\n' "${MSG[dns.usage_failed]}" >&2
+    return 2
+  }
+  if [[ "$usage" == in-use ]]; then
+    printf '%s\n' "${MSG[dns.in_use]}" >&2
+    return 2
+  fi
+  [[ "$usage" == unused ]] || return 1
+  "$@"
+}
+
+dns_when_selectel_unused() (
+  local saved script="$RISH_HOME/scripts/certificates/selectel.sh"
+  saved="$(dns_provider_config_file "$1" selectel)"
+  shift
+  # Загружаем общую проверку и блокировку в отдельной оболочке, не меняя словарь DNS.
+  [[ -r "$script" ]] || return 1
+  # shellcheck source=/dev/null
+  source "$script" || return 1
+  rish_load_messages dns || return 1
+  selectel_cert_run_locked dns_check_selectel_usage "$saved" "$@"
+)
+
 delete_dns_provider_connection() {
-  local domain="$1"
-  local provider="${DNS_PROVIDER:-}"
-  local config_file
-  local provider_config_file
-  local choice
-
-  if [[ -z "$provider" ]]; then
-    echo "Не удалось определить DNS-провайдера для удаления подключения." >&2
-    wait_for_enter
-    return 1
-  fi
-
-  config_file="$(dns_config_file "$domain")"
-  provider_config_file="$(dns_provider_config_file "$domain" "$provider")"
-
+  local domain="$1" provider="$DNS_PROVIDER" label choice=0 status=0
+  label="$(dns_provider_label "$provider")"
   clear
-  echo -e "Удаление подключения DNS-провайдера ${YELLOW}${provider}${WHITE} для ${GREEN}${domain}${WHITE}"
-  echo
-  echo "Будут удалены только локальные настройки подключения RISH."
-  echo "DNS-зона и записи у провайдера останутся без изменений."
-  echo
-  vertical_menu "current" 2 0 42 "Отмена" "Удалить подключение к DNS-провайдеру"
-  choice=$?
-  if ((choice != 1)); then
-    return 1
+  printf -- "${MSG[dns.disconnect_title]}\n\n" "${YELLOW}$label${WHITE}" "${GREEN}$domain${WHITE}"
+  printf '%s\n%s\n\n' "${MSG[dns.disconnect_local]}" "${MSG[dns.disconnect_remote]}"
+  vertical_menu current 2 0 42 "${MSG[common.cancel]}" "${MSG[dns.disconnect]}" || choice=$?
+  ((choice == 1)) || return 1
+  if [[ "$provider" == selectel ]]; then
+    dns_when_selectel_unused "$domain" dns_remove_local_config "$domain" selectel || status=$?
+  else
+    dns_remove_local_config "$domain" "$provider" || status=$?
   fi
-
-  if ! rm -f -- "$config_file" "$provider_config_file"; then
-    echo -e "Не удалось удалить локальные настройки подключения ${YELLOW}${provider}${WHITE}." >&2
+  if ((status != 0)); then
+    if ((status != 2)); then
+      printf -- "${MSG[dns.disconnect_failed]}\n" "${YELLOW}$label${WHITE}" >&2
+    fi
     wait_for_enter
     return 1
   fi
-
   invalidate_records_cache
-  DNS_PROVIDER=""
-  DNS_ZONE_ID=""
-  DNS_ZONE_NAME=""
-  echo -e "Подключение DNS-провайдера ${YELLOW}${provider}${WHITE} для ${GREEN}${domain}${WHITE} удалено."
+  dns_reset_connection "$domain"
+  printf -- "${MSG[dns.disconnected]}\n" "${YELLOW}$label${WHITE}" "${GREEN}$domain${WHITE}"
   wait_for_enter
   return 0
 }
@@ -1095,12 +1096,12 @@ load_records_cache() {
     [[ -n "$type" ]] || continue
     refs_json="${refs_json:-[]}"
     if ! jq -e 'type == "array"' <<< "$records_json" >/dev/null 2>&1; then
-      echo -e "Провайдер вернул некорректные значения для ${YELLOW}${type} ${name}${WHITE}." >&2
+      printf -- "${MSG[dns.values_invalid]}\n" "${YELLOW}$type $name${WHITE}" >&2
       records_invalid=1
       break
     fi
     if ! jq -e 'type == "array"' <<< "$refs_json" >/dev/null 2>&1; then
-      echo -e "Провайдер вернул некорректные идентификаторы для ${YELLOW}${type} ${name}${WHITE}." >&2
+      printf -- "${MSG[dns.ids_invalid]}\n" "${YELLOW}$type $name${WHITE}" >&2
       records_invalid=1
       break
     fi
@@ -1128,7 +1129,7 @@ load_records_cache() {
   for i in "${!DNS_RECORD_TYPES[@]}"; do
     first_value=1
     value_index=0
-    while IFS= read -r value; do
+    while IFS= read -r -d '' value; do
       value_ref="$(jq -r --argjson index "$value_index" '.[$index] // ""' <<< "${DNS_RECORD_REFS[$i]}")"
       DNS_RECORD_LABELS+=("$(record_menu_row_label "${DNS_RECORD_TYPES[$i]}" "${DNS_RECORD_NAMES[$i]}" "$value")")
       first_value=0
@@ -1137,9 +1138,9 @@ load_records_cache() {
       DNS_RECORD_ROW_VALUES+=("$value")
       DNS_RECORD_VALUE_REFS+=("$value_ref")
       value_index=$((value_index + 1))
-    done < <(jq -r '.[]' <<< "${DNS_RECORD_VALUES[$i]}")
+    done < <(jq -j '.[] | ., "\u0000"' <<< "${DNS_RECORD_VALUES[$i]}")
     if ((first_value)); then
-      DNS_RECORD_LABELS+=("$(record_menu_row_label "${DNS_RECORD_TYPES[$i]}" "${DNS_RECORD_NAMES[$i]}" "нет значений")")
+      DNS_RECORD_LABELS+=("$(record_menu_row_label "${DNS_RECORD_TYPES[$i]}" "${DNS_RECORD_NAMES[$i]}" "${MSG[dns.empty]}")")
       DNS_RECORD_MENU_INDEXES+=("$i")
       DNS_RECORD_VALUE_INDEXES+=("-1")
       DNS_RECORD_ROW_VALUES+=("")
@@ -2914,135 +2915,86 @@ clear_dns_zone_menu() {
 }
 
 dns_domain_menu() {
-  local domain="$1"
-  local choice
-  local change_status
-  local menu_height
-  local menu_used_rows
+  local domain="$1" choice menu_height menu_used_rows ready=0 status row_count
+  local -a recovery=("${MSG[common.retry]}" "${MSG[dns.switch]}" "${MSG[dns.disconnect]}" "${MSG[common.exit]}")
+  local -a actions=("${MSG[dns.switch]}" "${MSG[dns.disconnect]}" "${MSG[dns.import]}"
+    "${MSG[dns.export]}" "${MSG[dns.clear]}" "${MSG[common.exit]}")
 
-  DNS_DOMAIN="$domain"
   require_command curl
   require_command jq
-
-  while ! load_domain_config "$domain"; do
-    show_connect_provider_menu "$domain"
-  done
-
-  load_provider "$DNS_PROVIDER"
-
-  while true; do
-    if ((DNS_PROVIDER_CONNECTION_READY)); then
-      DNS_PROVIDER_CONNECTION_READY=0
-      break
-    fi
-    show_dns_status "Подключаемся к DNS-провайдеру..."
-    if provider_prepare; then
-      break
-    fi
-
-    echo
-    vertical_menu "current" 2 0 42 "Повторить" "Сменить DNS-провайдера" "Удалить подключение к DNS-провайдеру" "Выйти"
-    choice=$?
-    case "$choice" in
-      0)
-        continue
-        ;;
-      1)
-        change_dns_provider "$domain" 0
-        change_status=$?
-        if ((change_status == 0)); then
-          break
-        fi
-        continue
-        ;;
-      2)
-        if delete_dns_provider_connection "$domain"; then
-          return
-        fi
-        continue
-        ;;
-      *)
-        return
-        ;;
-    esac
-  done
+  if [[ -f "$(dns_config_file "$domain")" ]]; then
+    restore_active_domain_config "$domain" || fail "${MSG[dns.missing_config]}" "$domain"
+  else
+    until ((ready)); do
+      status=0
+      dns_connection_menu "$domain" "" || status=$?
+      if ((status == 130)); then return 0; fi
+      if ((status == 0)); then ready=1; fi
+    done
+  fi
 
   while true; do
-    clear
-    echo -e "Сайт: ${GREEN}${DNS_DOMAIN}${WHITE}"
-    echo -e "DNS-зона: ${GREEN}${DNS_ZONE_NAME}${WHITE}"
-    echo -e "Provider: ${YELLOW}${DNS_PROVIDER}${WHITE}"
-    echo
-
-    if [[ "$DNS_RECORD_CACHE_LOADED" -eq 0 ]]; then
-      show_dns_status "Получаем DNS-записи..."
+    if ((!ready)); then
+      show_dns_status "${MSG[dns.connecting]}"
+      if provider_prepare; then ready=1; fi
     fi
-    if ! load_records_cache; then
-      echo -e "Не удалось получить список DNS-записей." >&2
-      echo
-      vertical_menu "current" 2 0 42 \
-        "Повторить" \
-        "Сменить DNS-провайдера" \
-        "Удалить подключение к DNS-провайдеру" \
-        "Выйти"
-      choice=$?
-      if ((choice == 0)); then
-        invalidate_records_cache
-        continue
-      elif ((choice == 1)); then
-        change_dns_provider "$domain"
-        continue
-      elif ((choice == 2)); then
-        if delete_dns_provider_connection "$domain"; then
-          return
-        fi
-        continue
+    if ((ready && !DNS_RECORD_CACHE_LOADED)); then
+      show_dns_status "${MSG[dns.loading]}"
+      if ! load_records_cache; then
+        printf '%s\n' "${MSG[dns.records_failed]}" >&2
       fi
-      return
+    fi
+    if ((!ready || !DNS_RECORD_CACHE_LOADED)); then
+      printf '\n'
+      choice=0
+      vertical_menu current 2 0 42 "${recovery[@]}" || choice=$?
+      case "$choice" in
+        0)
+          DNS_ZONE_ID=""
+          ready=0
+          invalidate_records_cache
+          ;;
+        1) if dns_connection_menu "$domain" "$DNS_PROVIDER"; then ready=1; fi ;;
+        2) if delete_dns_provider_connection "$domain"; then return 0; fi ;;
+        *) return 0 ;;
+      esac
+      continue
     fi
 
     clear
     print_dns_zone_summary
     menu_used_rows="$DNS_STATUS_SUMMARY_ROWS"
     if ((DNS_RECORD_MENU_TRUNCATED)); then
-      echo -e "Внимание: показаны первые ${YELLOW}${DNS_RECORD_MENU_LIMIT}${WHITE} строк DNS-записей из ${YELLOW}${DNS_RECORD_MENU_TOTAL_ROWS}${WHITE}; список обрезан."
-      echo
+      printf -- "${MSG[dns.truncated]}\n\n" "${YELLOW}$DNS_RECORD_MENU_LIMIT${WHITE}" "${YELLOW}$DNS_RECORD_MENU_TOTAL_ROWS${WHITE}"
       menu_used_rows=$((menu_used_rows + 2))
     fi
 
     menu_height="$(dns_menu_available_height "$menu_used_rows")"
-    vertical_menu "current_noclear" 2 "$menu_height" 42 "default=${DNS_MENU_DEFAULT_INDEX}" "Создать запись" "${DNS_RECORD_LABELS[@]}" "Сменить DNS-провайдера" "Удалить подключение к DNS-провайдеру" "Импорт DNS-зоны из файла" "Экспорт DNS-зоны в файл" "Очистить зону" "Выйти"
-    choice=$?
+    choice=0
+    vertical_menu current_noclear 2 "$menu_height" 42 "default=$DNS_MENU_DEFAULT_INDEX" \
+      "${MSG[dns.create_record]}" "${DNS_RECORD_LABELS[@]}" "${actions[@]}" || choice=$?
     LAST_DNS_MENU_Y="$VERTICAL_MENU_LAST_Y"
     LAST_DNS_MENU_ACTION_X="$(vertical_menu_next_x 2)"
     LAST_DNS_MENU_RIGHT_X="$VERTICAL_MENU_LAST_RIGHT_X"
     LAST_DNS_SELECTED_ROW=$((LAST_DNS_MENU_Y + VERTICAL_MENU_LAST_VISIBLE_SELECTED + 1))
 
-    if ((choice == 255 || choice == ${#DNS_RECORD_LABELS[@]} + 6)); then
-      exit 0
-    elif ((choice == 0)); then
-      DNS_MENU_DEFAULT_INDEX=0
+    row_count="${#DNS_RECORD_LABELS[@]}"
+    if ((choice == 255 || choice >= row_count + ${#actions[@]})); then
+      return 0
+    fi
+    DNS_MENU_DEFAULT_INDEX="$choice"
+    if ((choice == 0)); then
       create_record
-    elif ((choice == ${#DNS_RECORD_LABELS[@]} + 1)); then
-      DNS_MENU_DEFAULT_INDEX="$choice"
-      change_dns_provider "$domain"
-    elif ((choice == ${#DNS_RECORD_LABELS[@]} + 2)); then
-      DNS_MENU_DEFAULT_INDEX="$choice"
-      if delete_dns_provider_connection "$domain"; then
-        return
-      fi
-    elif ((choice == ${#DNS_RECORD_LABELS[@]} + 3)); then
-      DNS_MENU_DEFAULT_INDEX="$choice"
-      import_zone_file_menu
-    elif ((choice == ${#DNS_RECORD_LABELS[@]} + 4)); then
-      DNS_MENU_DEFAULT_INDEX="$choice"
-      export_zone_file_menu
-    elif ((choice == ${#DNS_RECORD_LABELS[@]} + 5)); then
-      DNS_MENU_DEFAULT_INDEX="$choice"
-      clear_dns_zone_menu
+    elif ((choice <= row_count)); then
+      record_actions_menu "${DNS_RECORD_MENU_INDEXES[choice - 1]}" "${DNS_RECORD_VALUE_INDEXES[choice - 1]}" "${DNS_RECORD_VALUE_REFS[choice - 1]}"
     else
-      DNS_MENU_DEFAULT_INDEX="$choice"
-      record_actions_menu "${DNS_RECORD_MENU_INDEXES[$((choice - 1))]}" "${DNS_RECORD_VALUE_INDEXES[$((choice - 1))]}" "${DNS_RECORD_VALUE_REFS[$((choice - 1))]}"
+      case $((choice - row_count)) in
+        1) dns_connection_menu "$domain" "$DNS_PROVIDER" || : ;;
+        2) if delete_dns_provider_connection "$domain"; then return 0; fi ;;
+        3) import_zone_file_menu ;;
+        4) export_zone_file_menu ;;
+        5) clear_dns_zone_menu ;;
+      esac
     fi
   done
 }
@@ -3058,16 +3010,16 @@ dns_menu_from_mc() {
   site_path="${directory}/${name}"
 
   if [[ -z "$directory" || -z "$name" ]]; then
-    fail "Не переданы параметры Midnight Commander."
+    fail "${MSG[dns.mc_missing]}"
   fi
   if [[ ! "$directory" =~ ^/var/www/[^/]+/www$ ]]; then
-    fail "DNS доступен из папки ${YELLOW}/var/www/<user>/www${WHITE}."
+    fail "${MSG[dns.mc_path]}" "${YELLOW}/var/www/<user>/www${WHITE}"
   fi
   if ! validate_domain "$domain"; then
-    fail "Имя выбранной папки ${YELLOW}${domain}${WHITE} не похоже на домен."
+    fail "${MSG[dns.invalid_site]}" "${YELLOW}$domain${WHITE}"
   fi
   if ! site_is_created "$directory" "$domain"; then
-    fail "Папка ${YELLOW}${domain}${WHITE} не является созданным сайтом RISH."
+    fail "${MSG[dns.not_site]}" "${YELLOW}$domain${WHITE}"
   fi
 
   dns_domain_menu "$domain"
@@ -3085,8 +3037,8 @@ dns_import_zone_command() {
 
   require_command curl
   require_command jq
-  validate_domain "$domain" || fail "Некорректный домен ${domain}."
-  load_domain_config "$domain" || fail "Настройки DNS для ${domain} не найдены."
+  validate_domain "$domain" || fail "${MSG[dns.invalid_domain]}" "$domain"
+  load_domain_config "$domain" || fail "${MSG[dns.missing_config]}" "$domain"
   load_provider "$DNS_PROVIDER"
   provider_prepare || exit 1
 
@@ -3128,7 +3080,7 @@ main() {
       dns_menu_from_mc "${2:-}" "${3:-}"
       ;;
     menu)
-      validate_domain "${2:-}" || fail "Некорректный домен ${2:-}."
+      validate_domain "${2:-}" || fail "${MSG[dns.invalid_domain]}" "${2:-}"
       dns_domain_menu "$2"
       ;;
     import-zone)

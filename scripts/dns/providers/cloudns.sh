@@ -2,181 +2,82 @@
 
 CLOUDNS_API_BASE="${CLOUDNS_API_BASE:-https://api.cloudns.net}"
 
-cloudns_config_has_credentials() {
+# Читаем только поля выбранного подключения. Данные активной зоны сюда не переходят.
+cloudns_read_credentials() (
   local config_file="$1"
-
   [[ -f "$config_file" ]] || return 1
-  (
-    source "$config_file" >/dev/null 2>&1 || exit 1
-    [[ "${DNS_PROVIDER:-}" == "cloudns" ]] || exit 1
-    [[ -n "${CLOUDNS_AUTH_PASSWORD:-}" ]] || exit 1
-    [[ -n "${CLOUDNS_AUTH_ID:-}" || -n "${CLOUDNS_SUB_AUTH_ID:-}" || -n "${CLOUDNS_SUB_AUTH_USER:-}" ]] || exit 1
-  )
-}
+  unset DNS_PROVIDER CLOUDNS_AUTH_ID CLOUDNS_SUB_AUTH_ID CLOUDNS_SUB_AUTH_USER CLOUDNS_AUTH_PASSWORD
+  # shellcheck source=/dev/null
+  source "$config_file" >/dev/null 2>&1 || return 1
+  [[ "${DNS_PROVIDER:-}" == cloudns && -n "${CLOUDNS_AUTH_PASSWORD:-}" ]] || return 1
+  [[ -n "${CLOUDNS_AUTH_ID:-}" || -n "${CLOUDNS_SUB_AUTH_ID:-}" || -n "${CLOUDNS_SUB_AUTH_USER:-}" ]] || return 1
+  printf '%s\0' "${CLOUDNS_AUTH_ID:-}" "${CLOUDNS_SUB_AUTH_ID:-}" "${CLOUDNS_SUB_AUTH_USER:-}" "$CLOUDNS_AUTH_PASSWORD"
+)
 
-cloudns_find_saved_credentials_configs() {
-  local current_domain="$1"
-  local menu_limit=248
-  local truncated=0
-  local domain_dir
-  local domain_name
-  local saved_config
-  local active_config
-
-  CLOUDNS_SAVED_CREDENTIAL_DOMAINS=()
-  CLOUDNS_SAVED_CREDENTIAL_FILES=()
-  CLOUDNS_SAVED_CREDENTIALS_TRUNCATED=0
-
-  for domain_dir in "${DNS_RUNTIME_DIR}/domains/"*; do
-    [[ -d "$domain_dir" ]] || continue
-    domain_name="${domain_dir##*/}"
-    [[ "$domain_name" != "$current_domain" ]] || continue
-    if ((${#CLOUDNS_SAVED_CREDENTIAL_DOMAINS[@]} >= menu_limit)); then
-      truncated=1
-      continue
-    fi
-
-    saved_config="${domain_dir}/cloudns.sh"
-    active_config="${domain_dir}/config.sh"
-    if cloudns_config_has_credentials "$saved_config"; then
-      CLOUDNS_SAVED_CREDENTIAL_DOMAINS+=("$domain_name")
-      CLOUDNS_SAVED_CREDENTIAL_FILES+=("$saved_config")
-    elif cloudns_config_has_credentials "$active_config"; then
-      CLOUDNS_SAVED_CREDENTIAL_DOMAINS+=("$domain_name")
-      CLOUDNS_SAVED_CREDENTIAL_FILES+=("$active_config")
-    fi
-  done
-  CLOUDNS_SAVED_CREDENTIALS_TRUNCATED="$truncated"
+cloudns_config_has_credentials() {
+  cloudns_read_credentials "$1" >/dev/null
 }
 
 cloudns_load_credentials_from_config() {
-  local config_file="$1"
-  local config_output
-
-  config_output="$(
-    (
-      source "$config_file" >/dev/null 2>&1 || exit 1
-      [[ "${DNS_PROVIDER:-}" == "cloudns" ]] || exit 1
-      [[ -n "${CLOUDNS_AUTH_PASSWORD:-}" ]] || exit 1
-      [[ -n "${CLOUDNS_AUTH_ID:-}" || -n "${CLOUDNS_SUB_AUTH_ID:-}" || -n "${CLOUDNS_SUB_AUTH_USER:-}" ]] || exit 1
-      printf 'CLOUDNS_SOURCE_AUTH_ID=%q\n' "${CLOUDNS_AUTH_ID:-}"
-      printf 'CLOUDNS_SOURCE_SUB_AUTH_ID=%q\n' "${CLOUDNS_SUB_AUTH_ID:-}"
-      printf 'CLOUDNS_SOURCE_SUB_AUTH_USER=%q\n' "${CLOUDNS_SUB_AUTH_USER:-}"
-      printf 'CLOUDNS_SOURCE_AUTH_PASSWORD=%q\n' "$CLOUDNS_AUTH_PASSWORD"
-    )
-  )" || return 1
-
-  eval "$config_output"
-  CLOUDNS_AUTH_ID="$CLOUDNS_SOURCE_AUTH_ID"
-  CLOUDNS_SUB_AUTH_ID="$CLOUDNS_SOURCE_SUB_AUTH_ID"
-  CLOUDNS_SUB_AUTH_USER="$CLOUDNS_SOURCE_SUB_AUTH_USER"
-  CLOUDNS_AUTH_PASSWORD="$CLOUDNS_SOURCE_AUTH_PASSWORD"
-}
-
-cloudns_choose_saved_credentials() {
-  local domain="$1"
-  local selected_index
-  local config_index
-  local -a labels
-
-  cloudns_find_saved_credentials_configs "$domain"
-  ((${#CLOUDNS_SAVED_CREDENTIAL_DOMAINS[@]} > 0)) || return 2
-  if ((CLOUDNS_SAVED_CREDENTIALS_TRUNCATED)); then
-    echo "Показаны первые 248 доменов с доступами ClouDNS."
-  fi
-
-  labels=("Ввести вручную")
-  for domain in "${CLOUDNS_SAVED_CREDENTIAL_DOMAINS[@]}"; do
-    labels+=("Скопировать доступы из ${domain}")
-  done
-  labels+=("Отмена")
-
-  echo "Выберите способ настройки доступа ClouDNS:"
-  vertical_menu "current" 2 0 52 "${labels[@]}"
-  selected_index=$?
-  if ((selected_index == 255 || selected_index >= ${#labels[@]})); then
-    return 130
-  fi
-  if ((selected_index == 0)); then
-    return 2
-  fi
-  if ((selected_index == ${#labels[@]} - 1)); then
-    return 130
-  fi
-
-  config_index=$((selected_index - 1))
-  cloudns_load_credentials_from_config "${CLOUDNS_SAVED_CREDENTIAL_FILES[$config_index]}" || return 1
-  echo -e "Доступы ClouDNS скопированы из ${GREEN}${CLOUDNS_SAVED_CREDENTIAL_DOMAINS[$config_index]}${WHITE}."
+  local -a credentials=()
+  mapfile -d '' -t credentials < <(cloudns_read_credentials "$1")
+  ((${#credentials[@]} == 4)) || return 1
+  CLOUDNS_AUTH_ID="${credentials[0]}"
+  CLOUDNS_SUB_AUTH_ID="${credentials[1]}"
+  CLOUDNS_SUB_AUTH_USER="${credentials[2]}"
+  CLOUDNS_AUTH_PASSWORD="${credentials[3]}"
 }
 
 provider_setup_config() {
-  local domain="$1"
-  local auth_mode
-  local credentials_status
-  local server_ip
+  local domain="$1" auth_mode=0 credentials_status=0 server_ip
+  local -a fields=(auth-id sub-auth-id sub-auth-user)
+  local identifier password
 
-  server_ip="$(server_ipv4)"
+  DNS_PROVIDER_ERROR=""
+  server_ip="$(server_ipv4)" || server_ip=""
   if [[ "$server_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-    echo -e "IP адрес вашего сервера: ${GREEN}${server_ip}${WHITE}"
+    printf -- "${MSG[dns_cloudns.server_ip]}\n\n" "${GREEN}$server_ip${WHITE}"
   else
-    echo -e "IP адрес вашего сервера: ${YELLOW}не удалось определить${WHITE}"
+    printf '%s\n\n' "${MSG[dns_cloudns.no_ip]}"
   fi
-  echo
 
-  cloudns_choose_saved_credentials "$domain"
-  credentials_status=$?
+  dns_choose_saved_credentials "$domain" cloudns ClouDNS || credentials_status=$?
   case "$credentials_status" in
-    0)
-      ;;
+    0) ;;
     2)
-      echo "Выберите тип API-доступа ClouDNS:"
-      vertical_menu "current" 2 0 36 "Пользователь API (auth-id)" "Sub-user API (sub-auth-id)" "Sub-user API (sub-auth-user)" "Отмена"
-      auth_mode=$?
+      printf '%s\n' "${MSG[dns_cloudns.choose_auth]}"
+      vertical_menu current 2 0 36 "${MSG[dns_cloudns.auth_id]}" "${MSG[dns_cloudns.sub_auth_id]}" \
+        "${MSG[dns_cloudns.sub_auth_user]}" "${MSG[common.cancel]}" || auth_mode=$?
+      if ((auth_mode >= ${#fields[@]})); then
+        printf '%s\n' "${MSG[dns.cancelled]}"
+        return 130
+      fi
+      rish_read_input identifier "$(printf -- "${MSG[dns.input]}" "${fields[$auth_mode]}")"
+      if [[ -z "$identifier" ]]; then
+        printf '%s\n' "${MSG[dns.cancelled]}"
+        return 130
+      fi
+      rish_read_visible_secret password "$(printf -- "${MSG[dns.input]}" "${MSG[dns_cloudns.password]}")"
+      if [[ -z "$password" ]]; then
+        printf '%s\n' "${MSG[dns.cancelled]}"
+        return 130
+      fi
+      CLOUDNS_AUTH_ID=""
+      CLOUDNS_SUB_AUTH_ID=""
+      CLOUDNS_SUB_AUTH_USER=""
       case "$auth_mode" in
-        0)
-          rish_read_input CLOUDNS_AUTH_ID "auth-id (Enter - отмена): "
-          [[ -n "$CLOUDNS_AUTH_ID" ]] || {
-            echo "Подключение отменено."
-            return 1
-          }
-          CLOUDNS_SUB_AUTH_ID=""
-          CLOUDNS_SUB_AUTH_USER=""
-          ;;
-        1)
-          rish_read_input CLOUDNS_SUB_AUTH_ID "sub-auth-id (Enter - отмена): "
-          [[ -n "$CLOUDNS_SUB_AUTH_ID" ]] || {
-            echo "Подключение отменено."
-            return 1
-          }
-          CLOUDNS_AUTH_ID=""
-          CLOUDNS_SUB_AUTH_USER=""
-          ;;
-        2)
-          rish_read_input CLOUDNS_SUB_AUTH_USER "sub-auth-user (Enter - отмена): "
-          [[ -n "$CLOUDNS_SUB_AUTH_USER" ]] || {
-            echo "Подключение отменено."
-            return 1
-          }
-          CLOUDNS_AUTH_ID=""
-          CLOUDNS_SUB_AUTH_ID=""
-          ;;
-        *)
-          return 1
-          ;;
+        0) CLOUDNS_AUTH_ID="$identifier" ;;
+        1) CLOUDNS_SUB_AUTH_ID="$identifier" ;;
+        2) CLOUDNS_SUB_AUTH_USER="$identifier" ;;
       esac
-
-      rish_read_visible_secret CLOUDNS_AUTH_PASSWORD "Пароль API (Enter - отмена): "
-      [[ -n "$CLOUDNS_AUTH_PASSWORD" ]] || {
-        echo "Подключение отменено."
-        return 1
-      }
+      CLOUDNS_AUTH_PASSWORD="$password"
       ;;
     130)
-      echo "Подключение отменено."
-      return 1
+      printf '%s\n' "${MSG[dns.cancelled]}"
+      return 130
       ;;
     *)
-      echo "Не удалось скопировать сохраненные доступы ClouDNS." >&2
+      printf -- "${MSG[dns.copy_failed]}\n" ClouDNS >&2
       return 1
       ;;
   esac
@@ -219,11 +120,12 @@ provider_check_config() {
   local missing=0
 
   if [[ -z "${CLOUDNS_AUTH_PASSWORD:-}" ]]; then
-    echo -e "Не задан ${YELLOW}CLOUDNS_AUTH_PASSWORD${WHITE}." >&2
+    printf -- "${MSG[selectel_auth.unset]}\n" "${YELLOW}CLOUDNS_AUTH_PASSWORD${WHITE}" >&2
     missing=1
   fi
   if [[ -z "${CLOUDNS_AUTH_ID:-}" && -z "${CLOUDNS_SUB_AUTH_ID:-}" && -z "${CLOUDNS_SUB_AUTH_USER:-}" ]]; then
-    echo -e "Не задан ни один идентификатор ClouDNS API: ${YELLOW}CLOUDNS_AUTH_ID${WHITE}, ${YELLOW}CLOUDNS_SUB_AUTH_ID${WHITE} или ${YELLOW}CLOUDNS_SUB_AUTH_USER${WHITE}." >&2
+    printf -- "${MSG[dns_cloudns.id_missing]}\n" "${YELLOW}CLOUDNS_AUTH_ID${WHITE}" \
+      "${YELLOW}CLOUDNS_SUB_AUTH_ID${WHITE}" "${YELLOW}CLOUDNS_SUB_AUTH_USER${WHITE}" >&2
     missing=1
   fi
 
@@ -236,13 +138,13 @@ provider_auth() {
 
 cloudns_auth_args() {
   if [[ -n "${CLOUDNS_AUTH_ID:-}" ]]; then
-    printf '%s\n' --data-urlencode "auth-id=${CLOUDNS_AUTH_ID}"
+    printf '%s\0' --data-urlencode "auth-id=${CLOUDNS_AUTH_ID}"
   elif [[ -n "${CLOUDNS_SUB_AUTH_ID:-}" ]]; then
-    printf '%s\n' --data-urlencode "sub-auth-id=${CLOUDNS_SUB_AUTH_ID}"
+    printf '%s\0' --data-urlencode "sub-auth-id=${CLOUDNS_SUB_AUTH_ID}"
   else
-    printf '%s\n' --data-urlencode "sub-auth-user=${CLOUDNS_SUB_AUTH_USER}"
+    printf '%s\0' --data-urlencode "sub-auth-user=${CLOUDNS_SUB_AUTH_USER}"
   fi
-  printf '%s\n' --data-urlencode "auth-password=${CLOUDNS_AUTH_PASSWORD}"
+  printf '%s\0' --data-urlencode "auth-password=${CLOUDNS_AUTH_PASSWORD}"
 }
 
 cloudns_api() {
@@ -251,43 +153,58 @@ cloudns_api() {
   local response
   local status
   local description
+  local param zone_name=""
   local -a curl_args
-  local auth_arg
 
   DNS_PROVIDER_ERROR=""
-  curl_args=(-fsS -G)
-  while IFS= read -r auth_arg; do
-    curl_args+=("$auth_arg")
-  done < <(cloudns_auth_args)
-  while (($# > 0)); do
-    curl_args+=(--data-urlencode "$1")
-    shift
+  mapfile -d '' -t curl_args < <(cloudns_auth_args)
+  for param in "$@"; do
+    curl_args+=(--data-urlencode "$param")
+    [[ "$param" != domain-name=* ]] || zone_name="${param#domain-name=}"
   done
 
-  response="$(curl "${curl_args[@]}" "${CLOUDNS_API_BASE}/${endpoint}.json")" || {
+  response="$(curl -fsS -G "${curl_args[@]}" "${CLOUDNS_API_BASE}/${endpoint}.json")" || {
     DNS_PROVIDER_ERROR="api_unavailable"
-    echo -e "Не удалось выполнить запрос к ${YELLOW}ClouDNS API${WHITE}." >&2
+    printf -- "${MSG[selectel_auth.request_failed]}\n" "${YELLOW}ClouDNS API${WHITE}" >&2
     return 1
   }
 
-  status="$(jq -r '.status // empty' <<< "$response" 2>/dev/null)"
+  # Проверка подключения использует тот же запрос, что и список записей.
+  if ! status="$(jq -ser --arg endpoint "$endpoint" '
+    select(length == 1) | .[0] |
+    if type == "object" and .status == "Failed" then "Failed"
+    elif $endpoint != "dns/records" or . == [] or . == {} then ""
+    elif type == "object" and any(.[]; type == "object")
+      and all(.[] | objects; (.type | type == "string" and length > 0)
+        and (.host // "" | type == "string")) then ""
+    else empty end' <<< "$response" 2>/dev/null)"; then
+    DNS_PROVIDER_ERROR="api_error"
+    if [[ "$endpoint" == dns/records ]]; then
+      printf -- "${MSG[dns.records_invalid]}\n" ClouDNS >&2
+    else
+      printf '%s\n' "${MSG[selectel_auth.unknown_response]}" >&2
+    fi
+    return 1
+  fi
   if [[ "$status" == "Failed" ]]; then
-    description="$(jq -r '.statusDescription // "unknown error"' <<< "$response")"
+    description="$(jq -r '.statusDescription | strings' <<< "$response")"
     case "${description,,}" in
-      "invalid authentication,"*)
+      "invalid authentication"*)
         DNS_PROVIDER_ERROR="auth_failed"
+        printf '%s\n' "${MSG[dns_cloudns.auth_failed]}" >&2
         ;;
       "missing domain-name"* | "missing domain name"*)
         DNS_PROVIDER_ERROR="zone_not_found"
+        printf -- "${MSG[dns.zone_not_found]}\n" "${YELLOW}$zone_name${WHITE}" ClouDNS >&2
         ;;
       *)
         DNS_PROVIDER_ERROR="api_error"
+        printf 'ClouDNS API: %s\n' "${description:-${MSG[selectel_auth.unknown_response]}}" >&2
         ;;
     esac
-    echo -e "${YELLOW}ClouDNS API${WHITE}: ${description}" >&2
-    return 1
   fi
 
+  [[ -z "$DNS_PROVIDER_ERROR" ]] || return 1
   printf '%s' "$response"
 }
 
@@ -295,13 +212,10 @@ provider_find_zone() {
   local domain="$1"
   local zone_name="${domain%.}"
 
-  cloudns_api "dns/records" "domain-name=${zone_name}" "rows-per-page=10" "page=1" >/dev/null || {
-    if [[ "${DNS_PROVIDER_ERROR:-}" == "zone_not_found" ]]; then
-      echo -e "DNS-зона ${YELLOW}${zone_name}${WHITE} в ClouDNS не найдена или недоступна." >&2
-    fi
-    return 1
-  }
+  cloudns_api "dns/records" "domain-name=${zone_name}" "rows-per-page=10" "page=1" >/dev/null || return 1
 
+  # ClouDNS вместо ID использует имя зоны. Пустое поле нужно общей функции find_best_dns_zone.
+  # shellcheck disable=SC2034
   DNS_ZONE_ID=""
   DNS_ZONE_NAME="$zone_name"
   printf '\t%s\n' "$DNS_ZONE_NAME"
@@ -312,6 +226,7 @@ cloudns_records_json() {
   local page
   local page_json
   local page_records
+  local total_records=0
   local pages_tmp
   local status
 
@@ -332,15 +247,20 @@ cloudns_records_json() {
     )"
     [[ "$page_records" =~ ^[0-9]+$ ]] || {
       rm -f "$pages_tmp"
-      echo -e "ClouDNS вернул некорректный список DNS-записей." >&2
+      printf -- "${MSG[dns.records_invalid]}\n" ClouDNS >&2
       return 1
     }
-    if ((page == 11 && page_records > 0)); then
+    total_records=$((total_records + page_records))
+    if ((total_records > 1000)); then
       rm -f "$pages_tmp"
-      echo -e "В DNS-зоне больше ${YELLOW}1000${WHITE} записей. Операция отменена." >&2
+      printf -- "${MSG[dns_cloudns.records_limit]}\n" "${YELLOW}1000${WHITE}" >&2
       return 1
     fi
-    printf '%s\n' "$page_json" >> "$pages_tmp"
+    if ! printf '%s\n' "$page_json" >> "$pages_tmp"; then
+      printf -- "${MSG[common.write_failed]}\n" "$pages_tmp" >&2
+      rm -f "$pages_tmp"
+      return 1
+    fi
     if ((page_records < 100)); then
       break
     fi
