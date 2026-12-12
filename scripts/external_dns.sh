@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 # OS resolver settings. Domain DNS/API management lives in scripts/dns/.
+# shellcheck disable=SC2154
 EDNS_STATE_DIR="/var/lib/rish/external-dns"
 EDNS_LOCK_FILE="/run/lock/rish-external-dns.lock"
 EDNS_RESOLV_CONF="/etc/resolv.conf"
@@ -11,7 +12,12 @@ EDNS_YELLOW=$'\033[0;33m'
 EDNS_RED=$'\033[0;31m'
 EDNS_RESET=$'\033[0m'
 
-edns_error() { printf '%sОшибка:%s %s\n' "$EDNS_RED" "$EDNS_RESET" "$*" >&2; }
+edns_error() {
+  local message
+  printf -v message -- "$@"
+  printf '%s%s:%s %s\n' "$EDNS_RED" "${MSG[common.error]}" "$EDNS_RESET" "$message" >&2
+}
+
 edns_nmcli() { LC_ALL=C timeout 12 nmcli --wait 8 --escape no "$@"; }
 
 edns_normalize() {
@@ -36,10 +42,10 @@ edns_known_name() {
   case "$1" in
     9.9.9.9|149.112.112.112) printf 'Quad9' ;;
     62.76.76.62|62.76.62.76) printf 'MSK-IX' ;;
-    77.88.8.8|77.88.8.1) printf 'Яндекс DNS (базовый)' ;;
-    127.*|::1) printf 'DNS на этом сервере' ;;
-    10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) printf 'DNS локальной сети' ;;
-    *) printf 'название DNS-службы неизвестно' ;;
+    77.88.8.8|77.88.8.1) printf '%s' "${MSG[edns.name.yandex]}" ;;
+    127.*|::1) printf '%s' "${MSG[edns.name.server]}" ;;
+    10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) printf '%s' "${MSG[edns.name.local]}" ;;
+    *) printf '%s' "${MSG[edns.name.unknown]}" ;;
   esac
 }
 
@@ -121,30 +127,30 @@ edns_applied_dns() {
 edns_lock() {
   [[ ! -L "$EDNS_LOCK_FILE" ]] || return 1
   exec 9>"$EDNS_LOCK_FILE" || return 1
-  flock -n 9 || { edns_error "Сейчас другой процесс изменяет DNS. Повторите операцию позже."; return 1; }
+  flock -n 9 || { edns_error "${MSG[edns.busy]}"; return 1; }
 }
 
 edns_detect() {
   local route method managed
   route=$(ip -4 route get 1.1.1.1 2>/dev/null) || {
-    edns_error "Не удалось определить основной IPv4-интерфейс."; return 1;
+    edns_error "${MSG[edns.no_interface]}"; return 1;
   }
   EDNS_DEVICE=$(awk '{for(i=1;i<NF;i++) if($i=="dev") {print $(i+1); exit}}' <<< "$route")
   [[ -n "$EDNS_DEVICE" ]] || return 1
   managed=$(edns_nmcli -g GENERAL.NM-MANAGED device show "$EDNS_DEVICE") || return 1
   EDNS_UUID=$(edns_nmcli -g GENERAL.CON-UUID device show "$EDNS_DEVICE") || return 1
   if [[ "$managed" != yes || ! "$EDNS_UUID" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]; then
-    edns_error "Для $EDNS_DEVICE не найден активный профиль NetworkManager."
+    edns_error "${MSG[edns.no_profile]}" "$EDNS_DEVICE"
     return 1
   fi
   method=$(edns_nmcli -g ipv4.method connection show uuid "$EDNS_UUID") || return 1
   case "$method" in
     auto|manual) ;;
-    *) edns_error "Режим IPv4 $method не поддерживается этим меню."; return 1 ;;
+    *) edns_error "${MSG[edns.unsupported_method]}" "$method"; return 1 ;;
   esac
   EDNS_DNS=$(edns_profile_dns) || return 1
   if ! edns_ipv4_list_valid "$EDNS_DNS"; then
-    edns_error "Профиль содержит особый формат DNS. Измените его средствами NetworkManager."
+    edns_error "${MSG[edns.unsupported_format]}"
     return 1
   fi
   EDNS_AUTO=$(edns_nmcli -g ipv4.ignore-auto-dns connection show uuid "$EDNS_UUID") || return 1
@@ -174,13 +180,13 @@ edns_backup_date() {
 }
 
 edns_backup_date_label() {
-  edns_backup_date || printf 'дата неизвестна'
+  edns_backup_date || printf '%s' "${MSG[edns.backup.unknown_date]}"
 }
 
 edns_save_backup() {
   local temporary
   if [[ -e "$EDNS_BACKUP" || -L "$EDNS_BACKUP" ]]; then
-    edns_read_backup || { edns_error "Исходная копия повреждена: $EDNS_BACKUP"; return 1; }
+    edns_read_backup || { edns_error "${MSG[edns.backup.damaged]}" "$EDNS_BACKUP"; return 1; }
     return 0
   fi
   [[ ! -L "$EDNS_STATE_DIR" ]] || return 1
@@ -193,7 +199,7 @@ edns_save_backup() {
     return 0
   fi
   rm -f -- "$temporary"
-  edns_error "Не удалось сохранить исходные DNS. Настройки не изменены."
+  edns_error "${MSG[edns.backup.save_failed]}"
   return 1
 }
 
@@ -211,28 +217,28 @@ edns_target() {
 
 edns_show() {
   local value address
-  printf 'Профиль: %s%s%s (%s%s%s)\n' \
-    "$EDNS_GREEN" "$EDNS_PROFILE" "$EDNS_RESET" "$EDNS_GREEN" "$EDNS_DEVICE" "$EDNS_RESET"
+  printf -- "${MSG[edns.profile]}\n" \
+    "${EDNS_GREEN}${EDNS_PROFILE}${EDNS_RESET}" "${EDNS_GREEN}${EDNS_DEVICE}${EDNS_RESET}"
   if [[ -n "$EDNS_DNS" ]]; then
-    printf 'DNS в профиле:\n'
+    printf '%s\n' "${MSG[edns.profile_dns]}"
     for address in $EDNS_DNS; do
       printf '  %s%-15s%s — %s\n' "$EDNS_GREEN" "$address" "$EDNS_RESET" "$(edns_known_name "$address")"
     done
   else
-    printf 'DNS в профиле: %sне заданы вручную%s\n' "$EDNS_GREEN" "$EDNS_RESET"
+    printf -- "${MSG[edns.no_manual_dns]}\n" "$EDNS_GREEN" "$EDNS_RESET"
   fi
   if [[ "$EDNS_AUTO" == no ]]; then
-    printf 'Автоматические DNS %sразрешены%s; их получение сохраняется.\n' "$EDNS_GREEN" "$EDNS_RESET"
+    printf -- "${MSG[edns.auto_enabled]}\n" "$EDNS_GREEN" "$EDNS_RESET"
   else
-    printf 'Автоматические DNS %sотключены%s в профиле.\n' "$EDNS_YELLOW" "$EDNS_RESET"
+    printf -- "${MSG[edns.auto_disabled]}\n" "$EDNS_YELLOW" "$EDNS_RESET"
   fi
   value=$(edns_nmcli -g IP4.DNS,IP6.DNS device show "$EDNS_DEVICE") || return 1
-  printf '\nDNS подключения сейчас:\n'
+  printf '\n%s\n' "${MSG[edns.current]}"
   for address in $(edns_normalize "$value"); do
     printf '  %s%-15s%s — %s\n' "$EDNS_GREEN" "$address" "$EDNS_RESET" "$(edns_known_name "$address")"
   done
   if edns_read_backup; then
-    printf '\nИсходные настройки сохранены: %s%s%s\n' "$EDNS_YELLOW" "$(edns_backup_date_label)" "$EDNS_RESET"
+    printf -- "\n${MSG[edns.backup.saved]}\n" "${EDNS_YELLOW}$(edns_backup_date_label)${EDNS_RESET}"
   fi
 }
 
@@ -240,20 +246,23 @@ edns_probe() {
   local server="$1" output status elapsed
   output=$(LC_ALL=C timeout 5 dig "@$server" example.com. A \
     +time=2 +tries=1 +noall +comments +answer +stats 2>/dev/null) || {
-    printf '%s%s%s: %sнет ответа%s за отведённое время или ошибка запроса\n' \
-      "$EDNS_GREEN" "$server" "$EDNS_RESET" "$EDNS_RED" "$EDNS_RESET"; return 1;
+    printf -- "${MSG[edns.probe.failed]}\n" "${EDNS_GREEN}${server}${EDNS_RESET}" "$EDNS_RED" "$EDNS_RESET"
+    return 1
   }
   status=$(sed -n 's/.*status: \([A-Z0-9]*\),.*/\1/p' <<< "$output" | head -n 1)
   elapsed=$(awk '/Query time:/ {print $4; exit}' <<< "$output")
   if [[ "$status" == NOERROR ]] && awk '$4=="A" {found=1} END {exit !found}' <<< "$output"; then
-    [[ -z "$elapsed" ]] || elapsed+=" мс"
-    printf '%s%s%s: разрешение имени %sработает%s, %s%s%s\n' \
-      "$EDNS_GREEN" "$server" "$EDNS_RESET" "$EDNS_GREEN" "$EDNS_RESET" \
-      "$EDNS_YELLOW" "${elapsed:-время неизвестно}" "$EDNS_RESET"
+    if [[ -n "$elapsed" ]]; then
+      printf -v elapsed -- "${MSG[edns.probe.ms]}" "$elapsed"
+    else
+      elapsed="${MSG[edns.probe.unknown_time]}"
+    fi
+    printf -- "${MSG[edns.probe.success]}\n" "${EDNS_GREEN}${server}${EDNS_RESET}" \
+      "$EDNS_GREEN" "$EDNS_RESET" "${EDNS_YELLOW}${elapsed}${EDNS_RESET}"
     return 0
   fi
-  printf '%s%s%s: ответ %s%s%s, адрес не получен\n' \
-    "$EDNS_GREEN" "$server" "$EDNS_RESET" "$EDNS_RED" "${status:-не распознан}" "$EDNS_RESET"
+  printf -- "${MSG[edns.probe.no_address]}\n" "${EDNS_GREEN}${server}${EDNS_RESET}" \
+    "${EDNS_RED}${status:-${MSG[edns.probe.unknown_status]}}${EDNS_RESET}"
   return 1
 }
 
@@ -282,7 +291,7 @@ edns_resolver_has_preset() {
 
 edns_write_dns() {
   local actual
-  edns_same_connection || { edns_error "Активный профиль сменился. Операция остановлена."; return 1; }
+  edns_same_connection || { edns_error "${MSG[edns.apply.profile_changed]}"; return 1; }
   edns_nmcli connection modify uuid "$EDNS_UUID" ipv4.dns "$1" || return 1
   edns_same_connection || return 1
   # Only DNS is reapplied; do not activate unrelated pending IP/route edits.
@@ -295,7 +304,7 @@ edns_write_dns() {
 
 edns_rollback() {
   local actual failed=0
-  printf '\nВозвращаем DNS, действовавшие перед этой операцией.\n'
+  printf '\n%s\n' "${MSG[edns.rollback.start]}"
   # The saved profile can still be restored if another connection took over.
   edns_nmcli connection modify uuid "$EDNS_UUID" ipv4.dns "$EDNS_PREVIOUS" || failed=1
   if edns_same_connection; then
@@ -306,10 +315,10 @@ edns_rollback() {
   fi
   actual=$(edns_profile_dns) && [[ "$actual" == "$EDNS_PREVIOUS" ]] || failed=1
   if ((failed == 0)); then
-    printf 'Предыдущие настройки DNS %sвосстановлены%s.\n' "$EDNS_GREEN" "$EDNS_RESET"
+    printf -- "${MSG[edns.rollback.done]}\n" "$EDNS_GREEN" "$EDNS_RESET"
   else
-    edns_error "Не удалось полностью откатить DNS. Исходная копия: $EDNS_BACKUP"
-    edns_error "Проверьте профиль $EDNS_UUID и интерфейс $EDNS_DEVICE."
+    edns_error "${MSG[edns.rollback.failed]}" "$EDNS_BACKUP"
+    edns_error "${MSG[edns.rollback.check]}" "$EDNS_UUID" "$EDNS_DEVICE"
     return 1
   fi
 }
@@ -327,13 +336,13 @@ edns_transaction() (
   trap 'exit 143' TERM
   trap 'exit 129' HUP
   if ! edns_same_connection || ! actual=$(edns_profile_dns) || [[ "$actual" != "$EDNS_PREVIOUS" ]]; then
-    edns_error "Настройки изменились после открытия меню. Откройте меню заново."
+    edns_error "${MSG[edns.apply.settings_changed]}"
     return 1
   fi
   # Read applied *settings*, excluding DHCP-learned addresses. Keep this
   # rollback snapshot only in memory; the original on-disk backup is immutable.
   EDNS_PREVIOUS_APPLIED=$(edns_applied_dns) || {
-    edns_error "Не удалось прочитать применённые DNS. Настройки не изменены."; return 1;
+    edns_error "${MSG[edns.apply.read_failed]}"; return 1;
   }
   if [[ -n "$preset" ]]; then
     edns_save_backup || return 1
@@ -344,14 +353,14 @@ edns_transaction() (
     actual=$EDNS_ORIGINAL
   fi
   if [[ "$actual" != "$target" ]]; then
-    edns_error "Исходная копия изменилась после открытия меню. Откройте меню заново."
+    edns_error "${MSG[edns.backup.changed]}"
     return 1
   fi
   changed=1
   edns_write_dns "$target" || return 1
   if [[ -n "$preset" ]]; then
     if ! edns_resolver_has_preset "$preset" || ! edns_system_resolves; then
-      edns_error "Новые DNS не появились в системном резолвере или проверка разрешения имён не прошла."
+      edns_error "${MSG[edns.apply.check_failed]}"
       return 1
     fi
   fi
@@ -361,55 +370,53 @@ edns_transaction() (
 
 edns_restore() {
   edns_read_backup || {
-    edns_error "Нет корректной исходной копии для профиля $EDNS_UUID: $EDNS_BACKUP"; return 1;
+    edns_error "${MSG[edns.backup.invalid]}" "$EDNS_UUID" "$EDNS_BACKUP"; return 1;
   }
-  printf 'Дата исходной копии: %s%s%s\n' "$EDNS_YELLOW" "$(edns_backup_date_label)" "$EDNS_RESET"
-  printf 'Возвращаем исходные DNS: %s%s%s\n' \
-    "$EDNS_GREEN" "${EDNS_ORIGINAL:-автоматическое получение без ручных адресов}" "$EDNS_RESET"
+  printf -- "${MSG[edns.backup.date]}\n" "${EDNS_YELLOW}$(edns_backup_date_label)${EDNS_RESET}"
+  printf -- "${MSG[edns.restore.start]}\n" \
+    "${EDNS_GREEN}${EDNS_ORIGINAL:-${MSG[edns.restore.automatic]}}${EDNS_RESET}"
   edns_transaction "$EDNS_ORIGINAL" || return 1
-  printf 'Исходные настройки DNS %sвосстановлены%s и сохранены в профиле.\n' "$EDNS_GREEN" "$EDNS_RESET"
+  printf -- "${MSG[edns.restore.done]}\n" "$EDNS_GREEN" "$EDNS_RESET"
   # An explicit restore must remain possible even while original DNS are down.
   if command -v dig >/dev/null 2>&1 && command -v getent >/dev/null 2>&1; then
-    edns_system_resolves || printf 'Настройки возвращены, но проверка разрешения имён %sне прошла%s.\n' \
-      "$EDNS_YELLOW" "$EDNS_RESET"
+    edns_system_resolves || printf -- "${MSG[edns.restore.warning]}\n" "$EDNS_YELLOW" "$EDNS_RESET"
   fi
 }
 
 edns_apply() {
   local preset="$1" baseline="$EDNS_DNS" target address backup_date="" failed=0
   command -v dig >/dev/null 2>&1 && command -v getent >/dev/null 2>&1 || {
-    edns_error "Для проверки нужны dig и getent."; return 1;
+    edns_error "${MSG[edns.probe.requires]}"; return 1;
   }
   if [[ -e "$EDNS_BACKUP" || -L "$EDNS_BACKUP" ]]; then
-    edns_read_backup || { edns_error "Исходная копия повреждена: $EDNS_BACKUP"; return 1; }
+    edns_read_backup || { edns_error "${MSG[edns.backup.damaged]}" "$EDNS_BACKUP"; return 1; }
     baseline=$EDNS_ORIGINAL
     backup_date=$(edns_backup_date_label)
   fi
   target=$(edns_target "$preset" "$baseline" "$EDNS_DNS")
-  printf '\nБудет записано в профиль: %s%s%s\n' "$EDNS_GREEN" "$target" "$EDNS_RESET"
-  printf 'Выбранные DNS идут первыми. Исходные адреса сохраняются без дублей.\n'
+  printf -- "\n${MSG[edns.apply.target]}\n" "${EDNS_GREEN}${target}${EDNS_RESET}"
+  printf '%s\n' "${MSG[edns.apply.order]}"
   if [[ -n "$backup_date" ]]; then
-    printf 'Исходные настройки сохранены: %s%s%s\n' "$EDNS_YELLOW" "$backup_date" "$EDNS_RESET"
+    printf -- "${MSG[edns.backup.saved]}\n" "${EDNS_YELLOW}${backup_date}${EDNS_RESET}"
   else
-    printf 'Исходные настройки будут сохранены перед применением.\n'
+    printf '%s\n' "${MSG[edns.apply.backup]}"
   fi
-  printf 'Для отката: %sУправление сервером → Добавить внешние DNS → Вернуть исходные DNS…%s\n\n' \
-    "$EDNS_YELLOW" "$EDNS_RESET"
+  printf -- "${MSG[edns.apply.undo]}\n\n" "$EDNS_YELLOW" "$EDNS_RESET"
   for address in $preset; do
     edns_probe "$address" || failed=1
   done
   if ((failed)); then
-    edns_error "Не все DNS выбранного набора разрешают имя. Настройки не изменены."
+    edns_error "${MSG[edns.probe.incomplete]}"
     return 1
   fi
-  if ! vertical_menu current 2 0 40 default=1 "Применить" "Отмена"; then
-    printf 'Настройки DNS не изменены.\n'
+  if ! vertical_menu current 2 0 40 default=1 "${MSG[common.apply]}" "${MSG[common.cancel]}"; then
+    printf '%s\n' "${MSG[common.dns_unchanged]}"
     return 0
   fi
   # The transaction acquires the lock after confirmation, rechecks the state,
   # and saves the original backup while still holding that same lock.
   edns_transaction "$target" "$preset" || return 1
-  printf 'DNS %sприменены%s. Настройки сохранятся после перезагрузки.\n' "$EDNS_GREEN" "$EDNS_RESET"
+  printf -- "${MSG[edns.apply.done]}\n" "$EDNS_GREEN" "$EDNS_RESET"
 }
 
 edns_public_ip() {
@@ -430,59 +437,61 @@ edns_public_ip() {
 }
 
 edns_info() {
-  local servers address data ptr remaining budget start=$SECONDS
+  local servers address data ptr remaining budget limit=15 start=$SECONDS
   command -v curl >/dev/null 2>&1 && command -v dig >/dev/null 2>&1 || {
-    edns_error "Для получения сведений нужны curl и dig."; return 1;
+    edns_error "${MSG[edns.info.requires]}"; return 1;
   }
   servers=$(edns_nmcli -g IP4.DNS,IP6.DNS device show "$EDNS_DEVICE") || return 1
-  printf '\nСведения из реестра IP; организация может отличаться от оператора DNS.\n'
-  printf 'Общий лимит ожидания — 15 секунд.\n'
+  printf '\n%s\n' "${MSG[edns.info.registry]}"
+  printf -- "${MSG[edns.info.limit]}\n" "$limit"
   for address in $(edns_normalize "$servers"); do
     printf '\n%s%s%s — %s\n' "$EDNS_GREEN" "$address" "$EDNS_RESET" "$(edns_known_name "$address")"
     if ! edns_public_ip "$address"; then
-      printf 'Локальный или специальный адрес; внешний поиск пропущен.\n'
+      printf '%s\n' "${MSG[edns.info.private]}"
       continue
     fi
-    remaining=$((15 - SECONDS + start))
-    if ((remaining <= 0)); then printf 'Лимит ожидания исчерпан.\n'; continue; fi
+    remaining=$((limit - SECONDS + start))
+    if ((remaining <= 0)); then printf '%s\n' "${MSG[edns.info.timeout]}"; continue; fi
     budget=$remaining
     ((budget > 3)) && budget=3
     data=$(timeout "$budget" curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 2 \
       --max-time "$budget" --max-filesize 262144 "https://rdap.db.ripe.net/ip/$address" 2>/dev/null) || data=""
     # Registry strings are untrusted terminal text. Drop control characters.
-    if ! jq -er --arg green "$EDNS_GREEN" --arg reset "$EDNS_RESET" '
+    if ! jq -er --arg green "$EDNS_GREEN" --arg reset "$EDNS_RESET" \
+      --arg network "${MSG[edns.info.network]}" --arg unnamed "${MSG[edns.info.unnamed]}" \
+      --arg range_label "${MSG[edns.info.range]}" --arg registrant "${MSG[edns.info.registrant]}" '
       def clean: tostring | gsub("[\u0000-\u001f\u007f-\u009f]"; " ") | .[0:160];
       select(.objectClassName == "ip network") |
-      "Сеть: \($green)\((.name // "не указана") | clean)\($reset)",
-      "Диапазон: \($green)\((.startAddress // "?") | clean) — \((.endAddress // "?") | clean)\($reset)",
+      "\($network): \($green)\((.name // $unnamed) | clean)\($reset)",
+      "\($range_label): \($green)\((.startAddress // "?") | clean) — \((.endAddress // "?") | clean)\($reset)",
       ([.entities[]? | select((.roles // []) | index("registrant")) | .vcardArray[1][]? |
         select(.[0] == "fn") | .[3] | clean] | unique | .[0:2] |
-        if length > 0 then "Зарегистрировано за: " + $green + join("; ") + $reset else empty end)
+        if length > 0 then $registrant + ": " + $green + join("; ") + $reset else empty end)
     ' <<< "$data" 2>/dev/null; then
-      printf 'Сведения из реестра %sнедоступны%s.\n' "$EDNS_YELLOW" "$EDNS_RESET"
+      printf -- "${MSG[edns.info.unavailable]}\n" "$EDNS_YELLOW" "$EDNS_RESET"
     fi
-    remaining=$((15 - SECONDS + start))
+    remaining=$((limit - SECONDS + start))
     if ((remaining <= 0)); then continue; fi
     budget=$remaining
     ((budget > 2)) && budget=2
     ptr=$(timeout "$budget" dig -x "$address" +short +time=1 +tries=1 2>/dev/null) || ptr=""
     ptr=$(printf '%s' "$ptr" | LC_ALL=C tr -cd 'A-Za-z0-9._\n-' | head -n 2)
-    printf 'PTR: %s%s%s\n' "$EDNS_GREEN" "${ptr:-не получен}" "$EDNS_RESET"
+    printf 'PTR: %s%s%s\n' "$EDNS_GREEN" "${ptr:-${MSG[edns.info.no_ptr]}}" "$EDNS_RESET"
   done
 }
 
 edns_check_current() {
   local servers address
-  command -v dig >/dev/null 2>&1 || { edns_error "Не найдена команда dig."; return 1; }
+  command -v dig >/dev/null 2>&1 || { edns_error "${MSG[common.command_missing]}" dig; return 1; }
   servers=$(edns_nmcli -g IP4.DNS,IP6.DNS device show "$EDNS_DEVICE") || return 1
-  printf '\nПроверка разрешения %sexample.com%s каждым DNS:\n' "$EDNS_GREEN" "$EDNS_RESET"
+  printf -- "\n${MSG[edns.probe.title]}\n" "${EDNS_GREEN}example.com${EDNS_RESET}"
   for address in $(edns_normalize "$servers"); do
     edns_probe "$address"
   done
 }
 
 edns_menu() {
-  local choice backup_date restore_label
+  local choice backup_date restore_label msk_label yandex_label
   local -a items actions
   # shellcheck source=../windows.sh
   source "${RISH_HOME:-/root/rish}/windows.sh" || return 1
@@ -490,18 +499,20 @@ edns_menu() {
     clear
     edns_detect && edns_show || return 1
     printf '\n'
-    items=("Quad9 + MSK-IX (${EDNS_MSK// /, })" "Quad9 + Яндекс DNS (${EDNS_YANDEX// /, })")
+    printf -v msk_label -- "${MSG[edns.menu.msk]}" "${EDNS_MSK// /, }"
+    printf -v yandex_label -- "${MSG[edns.menu.yandex]}" "${EDNS_YANDEX// /, }"
+    items=("$msk_label" "$yandex_label")
     actions=(msk yandex)
     if edns_read_backup; then
       if backup_date=$(edns_backup_date); then
-        restore_label="Вернуть исходные DNS от $backup_date"
+        printf -v restore_label -- "${MSG[edns.menu.restore]}" "$backup_date"
       else
-        restore_label="Вернуть исходные DNS (дата неизвестна)"
+        restore_label="${MSG[edns.menu.restore_undated]}"
       fi
       items+=("$restore_label")
       actions+=(restore)
     fi
-    items+=("Проверить текущие DNS" "Получить сведения о текущих DNS" "Назад")
+    items+=("${MSG[edns.menu.check]}" "${MSG[edns.menu.info]}" "${MSG[common.back]}")
     actions+=(check info back)
     choice=0
     vertical_menu current 2 0 48 "${items[@]}" || choice=$?
@@ -510,35 +521,46 @@ edns_menu() {
       yandex) edns_apply "$EDNS_YANDEX" ;;
       restore)
         if edns_read_backup; then
-          printf '\nДата исходной копии: %s%s%s\n' "$EDNS_YELLOW" "$(edns_backup_date_label)" "$EDNS_RESET"
-          printf 'Исходные DNS: %s%s%s\n' "$EDNS_GREEN" "${EDNS_ORIGINAL:-без ручных адресов}" "$EDNS_RESET"
-          if vertical_menu current 2 0 40 default=1 "Восстановить" "Отмена"; then
+          printf -- "\n${MSG[edns.backup.date]}\n" "${EDNS_YELLOW}$(edns_backup_date_label)${EDNS_RESET}"
+          printf -- "${MSG[edns.backup.original]}\n" \
+            "${EDNS_GREEN}${EDNS_ORIGINAL:-${MSG[edns.backup.automatic]}}${EDNS_RESET}"
+          if vertical_menu current 2 0 40 default=1 "${MSG[common.restore]}" "${MSG[common.cancel]}"; then
             edns_restore
           else
-            printf 'Настройки DNS не изменены.\n'
+            printf '%s\n' "${MSG[common.dns_unchanged]}"
           fi
         else
-          edns_error "Для этого профиля нет корректной исходной копии."
+          edns_error "${MSG[edns.backup.missing]}"
         fi
         ;;
       check) edns_check_current ;;
       info) edns_info ;;
       *) return 0 ;;
     esac
-    vertical_menu current 2 0 20 "Нажмите Enter"
+    vertical_menu current 2 0 20 "${MSG[common.press_enter]}"
   done
 }
 
 edns_main() (
   local action="${1:-menu}" dependency
+  local RISH_HOME RISH_LANG=ru
+  RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
+  if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "$RISH_HOME/rish_config.sh" || return 1
+  fi
+  source "$RISH_HOME/scripts/i18n.sh" || return 1
+  rish_load_messages common || return 1
+  rish_load_messages external_dns || return 1
+
   case "$action" in
-    -h|--help) printf 'Использование: bash %s [menu|restore]\n' "$0"; return 0 ;;
+    -h|--help) printf -- "${MSG[edns.usage]}\n" "$0"; return 0 ;;
     menu|restore) ;;
-    *) edns_error "Неизвестная команда: $action"; return 2 ;;
+    *) edns_error "${MSG[edns.unknown_action]}" "$action"; return 2 ;;
   esac
-  [[ $EUID == 0 ]] || { edns_error "Запустите от root."; return 1; }
+  [[ $EUID == 0 ]] || { edns_error "${MSG[common.root_required]}"; return 1; }
   for dependency in nmcli ip timeout jq flock busctl od; do
-    command -v "$dependency" >/dev/null 2>&1 || { edns_error "Не найдена команда: $dependency"; return 1; }
+    command -v "$dependency" >/dev/null 2>&1 || { edns_error "${MSG[common.command_missing]}" "$dependency"; return 1; }
   done
   umask 077
   if [[ "$action" == restore ]]; then

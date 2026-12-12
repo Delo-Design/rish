@@ -211,7 +211,7 @@ ServerManagementMenu() {
               printf -- "${MSG[server.dns.resolve_failed]}\n" "${RED}DNS${WHITE}" >&2
             fi
           else
-            printf '%s\n' "${MSG[server.dns.unchanged]}"
+            printf '%s\n' "${MSG[common.dns_unchanged]}"
           fi
           ;;
         1)
@@ -230,11 +230,11 @@ ServerManagementMenu() {
               printf -- "${MSG[server.dns.resolve_failed]}\n" "${RED}DNS${WHITE}" >&2
             fi
           else
-            printf '%s\n' "${MSG[server.dns.unchanged]}"
+            printf '%s\n' "${MSG[common.dns_unchanged]}"
           fi
           ;;
         *)
-          printf '%s\n' "${MSG[server.dns.unchanged]}"
+          printf '%s\n' "${MSG[common.dns_unchanged]}"
           ;;
         esac
       elif [[ -d "$RISH_DNS_LEGACY_DISABLED_DIR" ]]; then
@@ -268,7 +268,7 @@ ServerManagementMenu() {
             printf -- "${MSG[server.dns.disable_failed]}\n" "${RED}DNS${WHITE}" >&2
           fi
         else
-          printf '%s\n' "${MSG[server.dns.unchanged]}"
+          printf '%s\n' "${MSG[common.dns_unchanged]}"
         fi
       else
         printf -- "${MSG[server.dns.disabled]}\n" "${GREEN}DNS${WHITE}"
@@ -287,18 +287,13 @@ ServerManagementMenu() {
             printf -- "${MSG[server.dns.enable_failed]}\n" "${RED}DNS${WHITE}" >&2
           fi
         else
-          printf '%s\n' "${MSG[server.dns.unchanged]}"
+          printf '%s\n' "${MSG[common.dns_unchanged]}"
         fi
       fi
       vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
       ;;
     11)
-      if [[ -f "${RISH_HOME}/scripts/external_dns.sh" ]]; then
-        bash "${RISH_HOME}/scripts/external_dns.sh" menu
-      else
-        printf '%s\n' "${MSG[server.external_dns_missing]}"
-        vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
-      fi
+      rish_server_management_open_module external_dns.sh pause-on-error menu || return 1
       ;;
     *)
       RemoveRim
