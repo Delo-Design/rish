@@ -47,10 +47,10 @@ if [[ ( "${1:-}" == "--mc" && "$#" -eq 3 ) || "$BACKUP_NEW_SITE_MODE" == 1 ]]; t
     BACKUP_MC_DIRECTORY="$3"
 fi
 
-GREEN='\033[0;32m'
-LRED='\033[1;31m'
-YELLOW='\033[0;33m'
-WHITE='\033[0m'
+GREEN=$'\033[0;32m'
+LRED=$'\033[1;31m'
+YELLOW=$'\033[0;33m'
+WHITE=$'\033[0m'
 
 # shellcheck source=./windows.sh
 # shellcheck disable=SC1091
@@ -59,7 +59,7 @@ source /root/rish/windows.sh
 require_cmd() {
   local cmd="$1"
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "Ошибка: команда '$cmd' не установлена" >&2
+    printf -- "${MSG[common.command_missing]}\n" "$cmd" >&2
     exit 1
   fi
 }
@@ -3820,11 +3820,8 @@ declare -A CACHE_SITES
 declare -A CACHE_SNAPSHOT_META
 
 progress_line_stderr() {
-    local row="$1"
-    local col="$2"
-    local text="$3"
-    printf '%s' "${ESC}[${row};${col}H" >&2
-    printf '%b' "$text" >&2
+    printf '%s' "${ESC}[$1;$2H" >&2
+    printf -- "$3" "${@:4}" >&2
     printf '%s' "${ESC}[K" >&2
 }
 
@@ -3838,7 +3835,7 @@ ensure_remote_index() {
     local processed_files=0 progress_step=50
     local -a sorted_sites
     local -A seen_users seen_user_dates seen_sites
-    local -A snapshot_user snapshot_date snapshot_site snapshot_ts snapshot_encrypted snapshot_has_tar snapshot_has_sql snapshot_complete
+    local -A snapshot_user snapshot_date snapshot_site snapshot_base snapshot_ts snapshot_encrypted snapshot_has_tar snapshot_has_sql snapshot_complete
     local -A archive_part_counts seen_archive_parts
 
     if [ "${CACHE_READY[$remote_name]:-0}" = "1" ]; then
@@ -3846,11 +3843,12 @@ ensure_remote_index() {
     fi
 
     if [ -n "$status_row" ]; then
-        progress_line_stderr "$status_row" "$status_col" "Сканирование ${YELLOW}${remote_name}${WHITE}: получение списка файлов..."
+        progress_line_stderr "$status_row" "$status_col" "${MSG[backup.scanning]}" "$YELLOW$remote_name$WHITE"
     fi
 
     while IFS= read -r rel_path; do
-        [ -z "$rel_path" ] && continue
+        # Эти разделители используются в записях индекса и пунктах меню.
+        [[ -n "$rel_path" && "$rel_path" != *[';|']* ]] || continue
         processed_files=$((processed_files + 1))
 
         user_name="${rel_path%%/*}"
@@ -3867,7 +3865,8 @@ ensure_remote_index() {
         seen_users["$user_name"]=1
         seen_user_dates["$user_name|$date_dir"]=1
         if [ -n "$status_row" ] && (( processed_files == 1 || processed_files % progress_step == 0 )); then
-            progress_line_stderr "$status_row" "$status_col" "Сканирование ${YELLOW}${remote_name}${WHITE}: обработано файлов ${YELLOW}${processed_files}${WHITE}, пользователей ${YELLOW}${#seen_users[@]}${WHITE}, дат ${YELLOW}${#seen_user_dates[@]}${WHITE}, найдено сайтов ${YELLOW}${#seen_sites[@]}${WHITE}"
+            progress_line_stderr "$status_row" "$status_col" "${MSG[backup.progress]}" \
+                "$YELLOW$remote_name$WHITE" "$processed_files" "${#seen_users[@]}" "${#seen_user_dates[@]}"
         fi
 
         archive_kind="full"
@@ -3882,7 +3881,9 @@ ensure_remote_index() {
             is_completion_part=1
         fi
 
-        archive_key="${user_name}|${date_dir}|${archive_base}|${archive_kind}|${encrypted}"
+        # Сохраняем имя из хранилища. У старых копий дата есть только в имени каталога.
+        snapshot_key="$user_name|$date_dir|$archive_base|$encrypted"
+        archive_key="$snapshot_key|$archive_kind"
         part_key="${archive_key}|${part_number}"
         # Обычная и завершающая .end с одним номером — одна логическая часть.
         if [[ -z "${seen_archive_parts[$part_key]:-}" ]]; then
@@ -3902,14 +3903,14 @@ ensure_remote_index() {
             ts_part="${date_part}_00-00"
         fi
 
-        snapshot_key="${user_name}|${date_dir}|${site_name}|${ts_part}|${encrypted}"
         if [[ "$is_completion_part" -eq 1 ]]; then
-            snapshot_complete["$snapshot_key|$archive_kind"]=1
+            snapshot_complete["$archive_key"]=1
         fi
         [[ "$part_number" == 00 || "$part_number" == 001 ]] || continue
         snapshot_user["$snapshot_key"]="$user_name"
         snapshot_date["$snapshot_key"]="$date_dir"
         snapshot_site["$snapshot_key"]="$site_name"
+        snapshot_base["$snapshot_key"]="$archive_base"
         snapshot_ts["$snapshot_key"]="$ts_part"
         snapshot_encrypted["$snapshot_key"]="$encrypted"
         if [[ "$archive_kind" == "sql" ]]; then
@@ -3925,9 +3926,9 @@ ensure_remote_index() {
             --include "*.sql.gz.age-part-*" \
             --fast-list "${remote_name}:${server}/" 2>/dev/null
     )
-    if [ -n "$status_row" ]; then
-        progress_line_stderr "$status_row" "$status_col" "Сканирование ${YELLOW}${remote_name}${WHITE} завершено: обработано файлов ${YELLOW}${processed_files}${WHITE}, пользователей ${YELLOW}${#seen_users[@]}${WHITE}, дат ${YELLOW}${#seen_user_dates[@]}${WHITE}, найдено сайтов ${YELLOW}${#seen_sites[@]}${WHITE}"
-    fi
+    # Статус цикла не отражает ошибку rclone в подстановке процесса.
+    # При обрыве не кэшируем даже те записи, которые успели получить.
+    wait "$!" || return 1
 
     for snapshot_key in "${!snapshot_site[@]}"; do
         site_name="${snapshot_site[$snapshot_key]}"
@@ -3946,17 +3947,16 @@ ensure_remote_index() {
         user_name="${snapshot_user[$snapshot_key]}"
         date_dir="${snapshot_date[$snapshot_key]}"
         seen_sites["$user_name|$site_name"]=1
-        archive_key="$user_name|$date_dir|${site_name}_$ts_part|$archive_kind|$encrypted"
-        part_count="${archive_part_counts[$archive_key]:-0}"
-        if ((part_count == 0)); then
-            # Как при восстановлении: старое имя используем, если нового нет.
-            archive_key="$user_name|$date_dir|$site_name|$archive_kind|$encrypted"
-            part_count="${archive_part_counts[$archive_key]:-0}"
-        fi
-        cache_key="$remote_name|$user_name|$site_name|$date_dir|$ts_part|$encrypted"
-        CACHE_SNAPSHOT_META["$cache_key"]="$user_name;$date_dir;$site_name;$ts_part;$archive_kind;$encrypted;$has_sql;$part_count"
+        archive_base="${snapshot_base[$snapshot_key]}"
+        part_count="${archive_part_counts["$snapshot_key|$archive_kind"]}"
+        cache_key="$remote_name|$user_name|$site_name|$date_dir|$archive_base|$encrypted"
+        CACHE_SNAPSHOT_META["$cache_key"]="$user_name;$date_dir;$site_name;$ts_part;$archive_kind;$encrypted;$has_sql;$part_count;$archive_base"
     done
 
+    if [[ -n "$status_row" ]]; then
+        progress_line_stderr "$status_row" "$status_col" "${MSG[backup.scanned]}" \
+            "$YELLOW$remote_name$WHITE" "$processed_files" "${#seen_users[@]}" "${#seen_user_dates[@]}" "${#seen_sites[@]}"
+    fi
     CACHE_SITES["$remote_name"]=""
     if [ "${#seen_sites[@]}" -eq 0 ]; then
         CACHE_READY["$remote_name"]=1
@@ -4012,25 +4012,15 @@ format_backup_snapshot_label() {
     time_part="${time_part:0:8}"
     label="$date_part ${time_part//-/:}"
     [[ "$archive_kind" != sql ]] || label+=" [SQL]"
-    [[ "$encrypted" != 1 ]] || label+=" [шифр]"
-    printf -v "$result_var" '%s [ok] (%s)' "$label" "$part_count"
+    [[ "$encrypted" != 1 ]] || label+=" [${MSG[backup.encrypted]}]"
+    printf -v "$result_var" -- "${MSG[backup.snapshot]}" "$label" "$part_count"
 }
 
-download_site_snapshot_archive() {
-    local remote_name="$1"
-    local user_name="$2"
-    local date_dir="$3"
-    local site_name="$4"
-    local ts_part="$5"
-    local status_row="$6"
-    local archive_kind="${7:-full}"
-    local encrypted="${8:-0}"
-    local has_sql="${9:-0}"
-    local tmp_dir target_dir archive_extension age_suffix archive_filename
-    local download_filename download_sql_filename
-    local legacy_filename="" sql_filename="" assembled_archive="" assembled_sql=""
-    local target_archive="" target_sql="" staged_archive="" staged_sql=""
-    local archive_combined=0
+download_site_snapshot_archive() (
+    local remote_name="$1" user_name="$2" date_dir="$3" archive_base="$4" status_row="$5"
+    local archive_kind="${6:-full}" encrypted="${7:-0}" has_sql="${8:-0}"
+    local tmp_dir target_dir="$PWD" archive_extension=".tar.gz" age_suffix=""
+    local archive_filename sql_filename="" target_archive target_sql="" filename
     local -a include_opts
 
     combine_downloaded_parts() {
@@ -4064,10 +4054,12 @@ download_site_snapshot_archive() {
         ((end_count <= 1 && end_count >= require_completion)) || return 1
         for part_file in "${all_part_files[@]}"; do
             if [[ "$part_file" != *.end && -n "${completed_parts[$part_file]+x}" ]]; then
+                cmp -s -- "$part_file" "$part_file.end" || return 1
                 continue
             fi
             printf -v expected_part '%s%0*d' "$part_prefix" "$suffix_width" "$suffix_number"
             [[ "${part_file%.end}" == "$expected_part" ]] || return 1
+            [[ -s "$part_file" ]] || return 1
             part_files+=("$part_file")
             suffix_number=$((suffix_number + 1))
         done
@@ -4075,163 +4067,106 @@ download_site_snapshot_archive() {
         if ((end_count == 1)) && [[ "${part_files[$((${#part_files[@]} - 1))]}" != *.end ]]; then
             return 1
         fi
-        rm -f -- "$output_file"
-        if ! mv -- "${part_files[0]}" "$output_file"; then
-            rm -f -- "$output_file"
-            return 1
-        fi
+        mv -- "${part_files[0]}" "$output_file" || return 1
         for part_file in "${part_files[@]:1}"; do
-            if ! cat -- "$part_file" >> "$output_file"; then
-                rm -f -- "$output_file"
-                return 1
-            fi
-            if ! rm -f -- "$part_file"; then
-                rm -f -- "$output_file"
-                return 1
-            fi
+            cat -- "$part_file" >> "$output_file" && rm -f -- "$part_file" || return 1
         done
         [[ -s "$output_file" ]]
     }
 
-    if [ "$archive_kind" = "sql" ]; then
-        archive_extension=".sql.gz"
-    else
-        archive_extension=".tar.gz"
+    [[ "$archive_kind" != sql ]] || archive_extension=".sql.gz"
+    [[ "$encrypted" != 1 ]] || age_suffix=".age"
+    archive_filename="$archive_base$archive_extension$age_suffix"
+    target_archive="$target_dir/$archive_filename"
+    include_opts=(--max-depth 1 --include "${archive_filename}-part-*")
+    if [[ "$archive_kind" != sql && "$has_sql" == 1 ]]; then
+        sql_filename="$archive_base.sql.gz$age_suffix"
+        target_sql="$target_dir/$sql_filename"
+        include_opts+=(--include "${sql_filename}-part-*")
     fi
-    if [[ "$encrypted" == "1" ]]; then
-        age_suffix=".age"
-    else
-        age_suffix=""
-    fi
-
-    tmp_dir="$(mktemp -d)" || return 1
-    target_dir="$(pwd)"
-    archive_filename="${site_name}_${ts_part}${archive_extension}${age_suffix}"
-    download_filename="$archive_filename"
-    assembled_archive="${tmp_dir}/${archive_filename}"
 
     cursor_to "$status_row" 1
     printf '\033[K'
-    echo -e "Загрузка архива в ${GREEN}${target_dir}/${download_filename}${WHITE}"
-
-    include_opts=(--max-depth 1 --include "${archive_filename}-part-*")
-    if [ "$archive_kind" != "sql" ]; then
-        legacy_filename="${site_name}.tar.gz${age_suffix}"
-        include_opts+=(--include "${legacy_filename}-part-*")
-        if [[ "$has_sql" == "1" ]]; then
-            sql_filename="${site_name}_${ts_part}.sql.gz${age_suffix}"
-            include_opts+=(--include "${sql_filename}-part-*")
+    for filename in "$target_archive" "$target_sql"; do
+        if [[ -d "$filename" ]]; then
+            printf -- "${MSG[common.path_is_directory]}\n" "$LRED$filename$WHITE" >&2
+            return 1
         fi
-    fi
+    done
 
+    # Собираем на том же разделе, чтобы готовые файлы переносились переименованием.
+    umask 077
+    tmp_dir="$(mktemp -d -- "$target_dir/.rish-download.XXXXXXXX")" || {
+        printf '%s\n' "${MSG[common.temp_dir_failed]}" >&2
+        return 1
+    }
+    trap 'rm -rf -- "$tmp_dir"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
+    trap 'exit 143' TERM
+    printf -- "${MSG[backup.downloading]}\n" "$GREEN$target_archive$WHITE"
     if ! rclone copy --progress --stats-one-line --stats=1s \
         "${remote_name}:${server}/${user_name}/${date_dir}/" "$tmp_dir/" \
         "${include_opts[@]}"; then
-        printf '\033[1A\r\033[K'
         cursor_to "$status_row" 1
         printf '\033[K'
-        echo -e "Не удалось ${LRED}скачать архив${WHITE} из удаленного хранилища."
-        rm -rf "$tmp_dir"
+        printf -- "${MSG[backup.download_failed]}\n" "$LRED$remote_name$WHITE" >&2
         return 1
     fi
     printf '\033[1A\r\033[K'
-
-    if combine_downloaded_parts "$archive_filename" "$assembled_archive" 1; then
-        archive_combined=1
-    elif [[ -n "$legacy_filename" ]]; then
-        archive_filename="$legacy_filename"
-        assembled_archive="${tmp_dir}/${archive_filename}"
-        if combine_downloaded_parts "$archive_filename" "$assembled_archive" 1; then
-            archive_combined=1
-        fi
-    fi
-    if [[ "$archive_combined" -ne 1 || ! -s "$assembled_archive" ]]; then
-        cursor_to "$status_row" 1
-        printf '\033[K'
-        echo -e "Не удалось ${LRED}найти или собрать части архива${WHITE} после скачивания."
-        rm -rf "$tmp_dir"
-        return 1
-    fi
-
-    if [[ "$archive_kind" != "sql" && "$has_sql" == "1" ]]; then
-        assembled_sql="${tmp_dir}/${sql_filename}"
-        if ! combine_downloaded_parts "$sql_filename" "$assembled_sql" || [[ ! -s "$assembled_sql" ]]; then
-            cursor_to "$status_row" 1
-            printf '\033[K'
-            echo -e "Не удалось собрать ${LRED}соседний архив базы данных${WHITE}."
-            rm -rf "$tmp_dir"
-            return 1
-        fi
-    fi
-
-    # Сохраняем исходное имя для восстановления сайта и базы данных.
-    download_filename="$archive_filename"
-    target_archive="${target_dir}/${download_filename}"
-    if [[ -d "$target_archive" ]]; then
-        echo -e "Путь назначения ${LRED}${target_archive}${WHITE} занят каталогом."
-        rm -rf "$tmp_dir"
-        return 1
-    fi
-    if [[ -n "$assembled_sql" ]]; then
-        download_sql_filename="$sql_filename"
-        target_sql="${target_dir}/${download_sql_filename}"
-        if [[ -d "$target_sql" ]]; then
-            echo -e "Путь назначения ${LRED}${target_sql}${WHITE} занят каталогом."
-            rm -rf "$tmp_dir"
-            return 1
-        fi
-    fi
-
-    staged_archive="${target_dir}/.${download_filename}.rish-download.$$"
-    if ! mv -f -- "$assembled_archive" "$staged_archive"; then
-        echo -e "Не удалось сохранить скачанный архив в ${LRED}${target_dir}${WHITE}."
-        rm -rf "$tmp_dir"
-        return 1
-    fi
-    if [[ -n "$assembled_sql" ]]; then
-        staged_sql="${target_dir}/.${download_sql_filename}.rish-download.$$"
-        if ! mv -f -- "$assembled_sql" "$staged_sql"; then
-            rm -f -- "$staged_archive"
-            rm -rf "$tmp_dir"
-            echo -e "Не удалось сохранить соседний архив базы в ${LRED}${target_dir}${WHITE}."
-            return 1
-        fi
-    fi
-
-    if [[ -n "$staged_sql" ]] && ! mv -f -- "$staged_sql" "$target_sql"; then
-        rm -f -- "$staged_archive" "$staged_sql"
-        rm -rf "$tmp_dir"
-        echo -e "Не удалось опубликовать архив базы ${LRED}${download_sql_filename}${WHITE}."
-        return 1
-    fi
-    if ! mv -f -- "$staged_archive" "$target_archive"; then
-        rm -f -- "$staged_archive"
-        rm -rf "$tmp_dir"
-        echo -e "Не удалось опубликовать архив ${LRED}${download_filename}${WHITE}."
-        return 1
-    fi
-
-    rm -rf "$tmp_dir"
     cursor_to "$status_row" 1
     printf '\033[K'
-    echo -e "Архив ${GREEN}${download_filename}${WHITE} загружен в ${GREEN}${target_dir}${WHITE}"
-    if [[ -n "$sql_filename" && "$has_sql" == "1" ]]; then
-        printf '\033[1A\r\033[K'
-        echo -e "Архив ${GREEN}${download_filename}${WHITE} и архив базы ${GREEN}${download_sql_filename}${WHITE}"
-        echo -e "загружены в ${GREEN}${target_dir}${WHITE}"
+
+    # У парной копии метка .end завершает TAR после отправки всех частей SQL.
+    if ! combine_downloaded_parts "$archive_filename" "$tmp_dir/$archive_filename" 1; then
+        printf -- "${MSG[backup.assemble_failed]}\n" "$LRED$archive_filename$WHITE" >&2
+        return 1
     fi
-    return 0
-}
+    if [[ -n "$sql_filename" ]]; then
+        if ! combine_downloaded_parts "$sql_filename" "$tmp_dir/$sql_filename"; then
+            printf -- "${MSG[backup.assemble_failed]}\n" "$LRED$sql_filename$WHITE" >&2
+            return 1
+        fi
+        # До публикации TAR оставляем ссылку на прежний дамп для отката.
+        if [[ -e "$target_sql" || -L "$target_sql" ]] && ! ln -P -- "$target_sql" "$tmp_dir/previous.sql"; then
+            printf -- "${MSG[common.backup_failed]}\n" "$LRED$target_sql$WHITE" >&2
+            return 1
+        fi
+        if ! mv -f -- "$tmp_dir/$sql_filename" "$target_sql"; then
+            printf -- "${MSG[common.write_failed]}\n" "$LRED$target_sql$WHITE" >&2
+            return 1
+        fi
+    fi
+    if ! mv -f -- "$tmp_dir/$archive_filename" "$target_archive"; then
+        printf -- "${MSG[common.write_failed]}\n" "$LRED$target_archive$WHITE" >&2
+        if [[ -e "$tmp_dir/previous.sql" || -L "$tmp_dir/previous.sql" ]]; then
+            if ! mv -f -- "$tmp_dir/previous.sql" "$target_sql"; then
+                trap - EXIT
+                printf -- "${MSG[backup.rollback_failed]}\n" "$YELLOW$tmp_dir/previous.sql$WHITE" >&2
+            fi
+        elif [[ -n "$target_sql" ]]; then
+            rm -f -- "$target_sql"
+        fi
+        return 1
+    fi
+
+    if [[ -n "$sql_filename" ]]; then
+        printf -- "${MSG[backup.downloaded_pair]}\n" \
+            "$GREEN$archive_filename$WHITE" "$GREEN$sql_filename$WHITE" "$GREEN$target_dir$WHITE"
+    else
+        printf -- "${MSG[backup.downloaded]}\n" "$GREEN$archive_filename$WHITE" "$GREEN$target_dir$WHITE"
+    fi
+)
 
 restore_backup_menu() {
     local restore_mode="${1:-download}"
     local target_hint="${2:-}"
     local snapshot_kind_filter=""
     local menu_start_row status_header_row remote_choice remote_exit_index
-    local selected_remote selected_site site_owner
+    local remote_list selected_remote selected_site site_owner
     local site_line site_index
     local site_name_from_line site_user_from_line
-    local snapshot_label snapshot_part_count
+    local snapshot_label snapshot_part_count snapshot_base
     local right_x right_y snapshot_x snapshot_y
     local snapshot_meta snapshot_user snapshot_date snapshot_site snapshot_ts snapshot_kind snapshot_encrypted snapshot_has_sql status_row
     local remote_menu_y remote_menu_h snapshot_menu_y snapshot_menu_h
@@ -4241,14 +4176,14 @@ restore_backup_menu() {
     echo
     if [[ "$restore_mode" == "stream" ]]; then
         snapshot_kind_filter=full
-        echo "Потоковое восстановление из удалённого бэкапа."
+        printf '%s\n' "${MSG[backup.stream]}"
         if [[ -n "$target_hint" ]]; then
-            echo -e "Предлагаемая папка назначения: ${GREEN}${target_hint}${WHITE}"
+            printf -- "${MSG[backup.target]}\n" "$GREEN$target_hint$WHITE"
         else
-            echo "Папка назначения будет выбрана после выбора копии."
+            printf '%s\n' "${MSG[backup.target_later]}"
         fi
     else
-        echo -e "Загрузка будет выполнена в текущую директорию: ${GREEN}$(pwd)${WHITE}"
+        printf -- "${MSG[backup.destination]}\n" "$GREEN$PWD$WHITE"
     fi
     menu_start_row=$(get_cursor_row)
     status_header_row=$((menu_start_row - 2))
@@ -4257,17 +4192,22 @@ restore_backup_menu() {
     fi
 
     while true; do
-        mapfile -t remotes < <(rclone listremotes 2>/dev/null | sed 's/:$//' | sort)
-        if [ "${#remotes[@]}" -eq 0 ]; then
-            echo -e "${LRED}Нет доступных подключений rclone.${WHITE}"
+        if ! remote_list="$(rclone listremotes 2>/dev/null)"; then
+            printf '%s\n' "${MSG[backup.list_failed]}" >&2
             return 1
         fi
+        if [[ -z "$remote_list" ]]; then
+            printf '%s\n' "${MSG[backup.no_remotes]}" >&2
+            return 1
+        fi
+        mapfile -t remotes < <(sort <<< "$remote_list")
+        remotes=("${remotes[@]%:}")
 
         remote_menu=()
         for selected_remote in "${remotes[@]}"; do
-            remote_menu+=("Открыть $selected_remote")
+            remote_menu+=("$(printf -- "${MSG[common.open]}" "$selected_remote")")
         done
-        remote_menu+=("Выход")
+        remote_menu+=("${MSG[common.exit]}")
         remote_exit_index=$(( ${#remote_menu[@]} - 1 ))
 
         cursor_to "$menu_start_row" 1
@@ -4303,9 +4243,14 @@ restore_backup_menu() {
             if [ "${CACHE_READY[$selected_remote]:-0}" != "1" ]; then
                 cursor_to "$status_row" 1
                 printf '\033[K'
-                echo -e "${YELLOW}Подготовка списка сайтов для ${selected_remote}...${WHITE}"
                 cursor_blink_off
-                ensure_remote_index "$selected_remote" "$status_row" "1"
+                if ! ensure_remote_index "$selected_remote" "$status_row" 1; then
+                    cursor_blink_on
+                    cursor_to "$status_row" 1
+                    printf '\033[K'
+                    printf -- "${MSG[backup.scan_failed]}\n" "$LRED$selected_remote$WHITE" >&2
+                    break
+                fi
                 cursor_blink_on
             fi
             cursor_to "$status_row" 1
@@ -4320,6 +4265,8 @@ restore_backup_menu() {
                 site_user_from_line="${site_line#*|}"
                 [ -z "$site_name_from_line" ] && continue
                 if [[ "$restore_mode" == "stream" ]]; then
+                    # Архивы CRON можно скачать, но они не содержат файлов сайта.
+                    [[ "$site_name_from_line" != "cron_$site_user_from_line" ]] || continue
                     mapfile -t snapshot_entries < <(collect_snapshots_for_site \
                         "$selected_remote" "$site_name_from_line" "$site_user_from_line" "$snapshot_kind_filter")
                     ((${#snapshot_entries[@]} > 0)) || continue
@@ -4334,9 +4281,9 @@ restore_backup_menu() {
             if [ "${#sites[@]}" -eq 0 ]; then
                 cursor_to "$status_row" 1
                 if [[ "$restore_mode" == "stream" ]]; then
-                    echo -e "На ${YELLOW}${selected_remote}${WHITE} нет копий с файлами сайта для потокового восстановления."
+                    printf -- "${MSG[backup.no_sites]}\n" "$YELLOW$selected_remote$WHITE"
                 else
-                    echo -e "${YELLOW}На ${selected_remote} нет архивов.${WHITE}"
+                    printf -- "${MSG[backup.empty]}\n" "$YELLOW$selected_remote$WHITE"
                 fi
                 sleep 1
                 cursor_to "$status_row" 1
@@ -4348,7 +4295,7 @@ restore_backup_menu() {
             for site_index in "${!sites[@]}"; do
                 site_menu+=("${sites[$site_index]} (${site_owners[$site_index]})")
             done
-            site_menu+=("Выход")
+            site_menu+=("${MSG[common.back]}")
 
             vertical_menu "$right_y" "$right_x" 20 5 "default=0" "${site_menu[@]}"
             remote_choice=$?
@@ -4375,25 +4322,25 @@ restore_backup_menu() {
             status_row=$((site_menu_y + site_menu_h + 1))
             if [ -z "$site_owner" ]; then
                 cursor_to "$status_row" 1
-                echo -e "${LRED}Не удалось определить пользователя для сайта ${selected_site}.${WHITE}"
+                printf -- "${MSG[backup.no_owner]}\n" "$LRED$selected_site$WHITE" >&2
                 continue
             fi
 
             mapfile -t snapshot_entries < <(collect_snapshots_for_site \
                 "$selected_remote" "$selected_site" "$site_owner" "$snapshot_kind_filter")
             if [ "${#snapshot_entries[@]}" -eq 0 ]; then
-                echo -e "${YELLOW}Для сайта ${selected_site} не найдено доступных дат.${WHITE}"
+                printf -- "${MSG[backup.no_dates]}\n" "$YELLOW$selected_site$WHITE"
                 continue
             fi
 
             snapshot_menu=()
             for snapshot_meta in "${snapshot_entries[@]}"; do
                 IFS=';' read -r snapshot_user snapshot_date snapshot_site snapshot_ts snapshot_kind \
-                    snapshot_encrypted snapshot_has_sql snapshot_part_count <<< "$snapshot_meta"
+                    snapshot_encrypted snapshot_has_sql snapshot_part_count snapshot_base <<< "$snapshot_meta"
                 format_backup_snapshot_label snapshot_label "$snapshot_ts" "$snapshot_kind" "$snapshot_encrypted" "$snapshot_part_count"
                 snapshot_menu+=("$snapshot_label")
             done
-            snapshot_menu+=("Назад")
+            snapshot_menu+=("${MSG[common.back]}")
 
             snapshot_x="$(vertical_menu_next_x 2)"
             snapshot_y="$VERTICAL_MENU_LAST_Y"
@@ -4417,10 +4364,11 @@ restore_backup_menu() {
             fi
 
             snapshot_meta="${snapshot_entries[$remote_choice]}"
-            IFS=';' read -r snapshot_user snapshot_date snapshot_site snapshot_ts snapshot_kind snapshot_encrypted snapshot_has_sql _ <<< "$snapshot_meta"
-            if [ -z "$snapshot_user" ] || [ -z "$snapshot_date" ] || [ -z "$snapshot_site" ] || [ -z "$snapshot_ts" ]; then
+            IFS=';' read -r snapshot_user snapshot_date snapshot_site snapshot_ts snapshot_kind \
+                snapshot_encrypted snapshot_has_sql snapshot_part_count snapshot_base <<< "$snapshot_meta"
+            if [[ -z "$snapshot_user" || -z "$snapshot_date" || -z "$snapshot_site" || -z "$snapshot_ts" || -z "$snapshot_base" ]]; then
                 cursor_to "$status_row" 1
-                echo -e "${LRED}Не удалось разобрать выбранную копию.${WHITE}"
+                printf '%s\n' "${MSG[backup.invalid_snapshot]}" >&2
                 continue
             fi
 
@@ -4436,7 +4384,8 @@ restore_backup_menu() {
                     "$snapshot_kind" "$snapshot_encrypted" "$snapshot_has_sql" "$target_hint"
                 return $?
             fi
-            download_site_snapshot_archive "$selected_remote" "$snapshot_user" "$snapshot_date" "$snapshot_site" "$snapshot_ts" "$status_header_row" "$snapshot_kind" "$snapshot_encrypted" "$snapshot_has_sql"
+            download_site_snapshot_archive "$selected_remote" "$snapshot_user" "$snapshot_date" "$snapshot_base" \
+                "$status_header_row" "$snapshot_kind" "$snapshot_encrypted" "$snapshot_has_sql"
         done
 
         cursor_to "$menu_start_row" 1
@@ -4798,6 +4747,7 @@ if [[ "$BACKUP_NEW_SITE_MODE" == 1 ]]; then
     exit 0
 fi
 
+RISH_HOME="$SCRIPT_DIR" rish_load_messages backup || exit 1
 if [[ -n "$BACKUP_REMOTE_MENU_MODE" ]]; then
     restore_backup_menu "$BACKUP_REMOTE_MENU_MODE" "${2:-}"
     exit $?
@@ -4879,7 +4829,9 @@ do
     if is_remote_configured; then
         local_remote_ready=1
     fi
-    if [[ -n "$(rclone listremotes 2>/dev/null)" ]]; then
+    if ! backup_remotes="$(rclone listremotes 2>/dev/null)"; then
+        printf '%s\n' "${MSG[backup.list_failed]}" >&2
+    elif [[ -n "$backup_remotes" ]]; then
         local_has_remote=1
     fi
 
@@ -4900,7 +4852,7 @@ do
         menu_actions+=("backup_all")
     fi
     if ((local_has_remote)); then
-        menu_items+=("Скачать копию из бекапа на сервер" "Восстановить сайт из бэкапа потоком")
+        menu_items+=("${MSG[archive.download]}" "${MSG[archive.restore_remote]}")
         menu_actions+=("restore" "restore_stream")
     fi
     if ((local_has_list)) && backup_crypto_available; then

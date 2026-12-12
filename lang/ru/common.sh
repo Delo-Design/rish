@@ -122,3 +122,5 @@ MSG[common.blank_cancel]='Для отмены нажмите %s на пусто�
 MSG[common.mode_failed]='Не удалось установить права %s для %s.'
 
 MSG[common.user_missing]='Пользователь %s не найден.'
+MSG[common.open]='Открыть %s'
+MSG[common.path_is_directory]='Путь %s занят каталогом.'

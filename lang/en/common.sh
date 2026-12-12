@@ -122,3 +122,5 @@ MSG[common.blank_cancel]='To cancel, press %s on a blank line.'
 MSG[common.mode_failed]='Could not set permissions to %s for %s.'
 
 MSG[common.user_missing]='User %s was not found.'
+MSG[common.open]='Open %s'
+MSG[common.path_is_directory]='A directory already exists at %s.'
