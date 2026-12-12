@@ -4,7 +4,7 @@
 # opening menus. Operational handlers run in their own CLI process.
 
 wait_for_enter() {
-  vertical_menu "current" 2 0 5 "Нажмите Enter"
+  vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
 }
 
 get_site_php_bin() {
@@ -57,8 +57,8 @@ select_compatible_language_package() {
   shift 2
 
   while IFS= read -r url; do
-    package_version=$( echo "$url" | sed -n 's@.*/ru-RU_joomla_lang_full_\([0-9]\+\.[0-9]\+\.[0-9]\+\)v[0-9]\+\.zip$@\1@p' )
-    [[ -n "$package_version" ]] || continue
+    [[ "$url" =~ /ru-RU_joomla_lang_full_([0-9]+\.[0-9]+\.[0-9]+)v[0-9]+\.zip$ ]] || continue
+    package_version="${BASH_REMATCH[1]}"
 
     if [[ "$(printf '%s\n%s\n' "$package_version" "$joomla_full_version" | sort -V | head -n 1)" == "$package_version" ]]; then
       echo "$url"
@@ -78,7 +78,7 @@ install_joomla_language_package() (
   local package_name="${package_url##*/}" package_dir package_path
 
   if ! package_dir="$(mktemp -d -- /tmp/rish-joomla-lang.XXXXXX)"; then
-    echo "Не удалось создать временную папку для пакета локализации."
+    printf '%s\n' "${MSG[common.temp_dir_failed]}"
     exit 1
   fi
   trap 'rm -rf -- "$package_dir"' EXIT
@@ -88,24 +88,24 @@ install_joomla_language_package() (
 
   # Joomla может удалить одноимённый файл в своём tmp_path.
   package_path="$package_dir/${package_dir##*/}.zip"
-  printf 'Скачиваем пакет локализации %b%s%b...\n' "$GREEN" "$package_name" "$WHITE"
+  printf -- "${MSG[cms_joomla.language_download]}\n" "$GREEN$package_name$WHITE"
   if ! curl -fsSL --connect-timeout 10 --max-time 60 --output "$package_path" -- "$package_url" ||
     [[ ! -s "$package_path" ]]; then
-    printf 'Не удалось скачать пакет локализации %b%s%b.\n' "$RED" "$package_name" "$WHITE"
+    printf -- "${MSG[cms_joomla.language_download_failed]}\n" "$RED$package_name$WHITE"
     exit 1
   fi
 
   # Joomla распаковывает архив рядом с ним. Владелец временной папки остаётся root.
   if ! chgrp -- "$site_user" "$package_path" "$package_dir" ||
     ! chmod 0640 -- "$package_path" || ! chmod 0770 -- "$package_dir"; then
-    echo "Не удалось подготовить скачанный пакет локализации для Joomla."
+    printf '%s\n' "${MSG[cms_joomla.language_prepare_failed]}"
     exit 1
   fi
 
-  printf 'Устанавливаем скачанный пакет %b%s%b...\n' "$GREEN" "$package_name" "$WHITE"
+  printf -- "${MSG[cms_joomla.language_install]}\n" "$GREEN$package_name$WHITE"
   if ! runuser -u "$site_user" -- "$php_bin" "$install_path/cli/joomla.php" extension:install \
     --path="$package_path"; then
-    printf 'Не удалось установить %bрусскую локализацию%b.\n' "$RED" "$WHITE"
+    printf '%s\n' "${MSG[cms_joomla.language_failed]}"
     exit 1
   fi
 )
@@ -157,7 +157,7 @@ joomla_install_after_document_root_change() {
     ! joomla_rollback_dir="$(mktemp -d -- "$account_root/.rish-joomla.XXXXXX")" ||
     [[ "$(stat -c '%d' -- "$joomla_rollback_dir")" != "${joomla_staging_id%%:*}" ||
       "$(stat -c '%d' -- "$install_path")" != "${joomla_staging_id%%:*}" ]]; then
-    echo "Не удалось подготовить закрытую папку для отката на той же файловой системе." >&2
+    printf '%s\n' "${MSG[cms_joomla.rollback_failed]}" >&2
     return 1
   fi
   joomla_install_prepared_package "$@"
@@ -171,7 +171,7 @@ joomla_finish_public_install() {
   [[ -n "$joomla_rollback_dir" ]] || return 0
   if ((status == 0)); then
     if ! rmdir -- "$original/$public_folder" "$original" "$joomla_rollback_dir"; then
-      printf 'Исходная папка сохранена в %b%s%b.\n' "$YELLOW" "$joomla_rollback_dir" "$WHITE" >&2
+      printf -- "${MSG[cms_joomla.original_kept]}\n" "$YELLOW$joomla_rollback_dir$WHITE" >&2
     fi
     return 0
   fi
@@ -180,20 +180,19 @@ joomla_finish_public_install() {
     if [[ -e "$install_path" || -L "$install_path" ]]; then
       if [[ -L "$install_path" || "$(stat -c '%d:%i' -- "$install_path")" != "$joomla_staging_id" ]] ||
         ! mv -T -- "$install_path" "$failed_package"; then
-        printf 'Не удалось изолировать файлы установки. Исходная папка сохранена в %b%s%b.\n' \
-          "$YELLOW" "$original" "$WHITE" >&2
+        printf -- "${MSG[cms_joomla.isolate_failed]}\n" "$YELLOW$original$WHITE" >&2
         return 1
       fi
-      printf 'Файлы незавершённой установки сохранены в %b%s%b.\n' "$YELLOW" "$failed_package" "$WHITE" >&2
+      printf -- "${MSG[cms_joomla.incomplete_kept]}\n" "$YELLOW$failed_package$WHITE" >&2
     fi
     if ! mv -nT -- "$original" "$install_path" || [[ -e "$original" ]]; then
-      printf 'Не удалось вернуть исходную папку сайта из %b%s%b.\n' "$YELLOW" "$original" "$WHITE" >&2
+      printf -- "${MSG[cms_joomla.restore_failed]}\n" "$YELLOW$original$WHITE" >&2
       return 1
     fi
   fi
   if [[ ! -d "$failed_package" ]]; then
     rmdir -- "$joomla_rollback_dir" ||
-      printf 'Временная папка сохранена в %b%s%b.\n' "$YELLOW" "$joomla_rollback_dir" "$WHITE" >&2
+      printf -- "${MSG[cms_joomla.temp_kept]}\n" "$YELLOW$joomla_rollback_dir$WHITE" >&2
   fi
 }
 
@@ -234,8 +233,8 @@ joomla_install_prepared_package() {
   if [[ -n "$public_folder" ]]; then
     if ! cms_prepare_context "$directory" "$folder" ||
       [[ "$site_path" != "$install_path/$public_folder" ]] || ! joomla_public_install_available; then
-      printf 'DocumentRoot должен указывать на %b%s%b.\n' "$GREEN" "$install_path/$public_folder" "$WHITE"
-      printf 'В папке сайта должен быть только пустой каталог %b%s%b.\n' "$GREEN" "$public_folder" "$WHITE"
+      printf -- "${MSG[cms_joomla.expected_root]}\n" "$GREEN$install_path/$public_folder$WHITE"
+      printf -- "${MSG[cms_joomla.only_empty]}\n" "$GREEN$public_folder$WHITE"
       return 1
     fi
     joomla_check_public_document_roots /etc/httpd/conf.d "$folder" "$site_path" "$site_root_path" || return 1
@@ -243,29 +242,28 @@ joomla_install_prepared_package() {
 
   if [[ -n "$db_exists" ]]; then
     if ! mariadb-admin -f -u root drop "${folder}"; then
-      echo -e "При удалении базы данных ${RED}${folder}${WHITE} произошли ${RED}ошибки${WHITE}"
+      printf -- "${MSG[cms.drop_failed]}\n" "$RED$folder$WHITE"
       return 1
     fi
-    echo -e "База данных ${GREEN}${folder}${WHITE} удалена"
+    printf -- "${MSG[cms.dropped]}\n" "$GREEN$folder$WHITE"
   fi
   if ! mariadb -u root -e "CREATE DATABASE \`${folder}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"; then
-    echo -e "Не удалось создать базу данных ${RED}${folder}${WHITE}."
+    printf -- "${MSG[cms.create_failed]}\n" "$RED$folder$WHITE"
     return 1
   fi
-  echo -e "База mysql с именем ${GREEN}${folder}${WHITE} создана"
+  printf -- "${MSG[cms.created]}\n" "$GREEN$folder$WHITE"
   if ! mariadb -uroot -e "GRANT ALL PRIVILEGES ON \`${folder}\`.* TO '${user}'@'localhost'; FLUSH PRIVILEGES;"; then
-    echo -e "Не удалось выдать права на базу данных пользователю ${RED}${user}${WHITE}."
+    printf -- "${MSG[cms.grant_failed]}\n" "$RED$user$WHITE"
     return 1
   fi
-  echo -e "Права на базу выданы пользователю ${GREEN}${user}${WHITE}"
+  printf -- "${MSG[cms.granted]}\n" "$GREEN$user$WHITE"
 
   if ! place_joomla_package "$staging_path" "$install_path" "$user"; then
-    echo -e "Не удалось заменить ${RED}файлы сайта${WHITE}."
-    echo "База данных уже была пересоздана."
+    printf '%s\n' "${MSG[cms.replace_failed]}"
     return 1
   fi
 
-  echo -e "Будет использована учетная запись ${GREEN}${admin_email}${WHITE}"
+  printf -- "${MSG[cms.admin]}\n" "$GREEN$admin_email$WHITE"
   if ! (
     cd "$install_path" &&
       runuser -u "$user" -- "$php_bin" installation/joomla.php install \
@@ -283,7 +281,7 @@ joomla_install_prepared_package() {
         --db-name="$folder" \
         --db-encryption="0"
   ); then
-    echo -e "Установка Joomla завершилась с ${RED}ошибкой${WHITE}."
+    printf -- "${MSG[cms.install_failed]}\n" "${RED}Joomla$WHITE"
     return 1
   fi
 }
@@ -314,75 +312,68 @@ install_joomla() {
   local localisation_json
   local -a language_packages
 
+  rish_load_messages cms_joomla || return 1
+
   if ! releases_json=$(curl -fsSL https://api.github.com/repos/joomla/joomla-cms/releases); then
-    echo -e "Не удалось получить список версий ${RED}Joomla${WHITE}."
+    printf '%s\n' "${MSG[cms_joomla.releases_failed]}"
     wait_for_enter
     exit 1
   fi
   mapfile -t downloads < <(
-    printf '%s\n' "$releases_json" |
-      grep 'browser_download.*Stable-Full.*tar.gz' |
-      grep -Eo 'https?://[^ ]+Stable-Full_Package.tar.gz'
+    jq -r '.[].assets[]?.browser_download_url | strings | select(endswith("-Stable-Full_Package.tar.gz"))' <<< "$releases_json"
   )
   if (( ${#downloads[@]} == 0 )); then
-    echo -e "Не найдены доступные для скачивания версии ${RED}Joomla${WHITE}."
+    printf '%s\n' "${MSG[cms_joomla.no_releases]}"
     wait_for_enter
     exit 1
   fi
-  echo "Выберите версию Joomla для скачивания:"
-  mapfile -t joomlas < <(
-    printf '%s\n' "${downloads[@]}" |
-      awk -F"/" '{print $NF}'
-  )
+  printf '%s\n' "${MSG[cms_joomla.choose_version]}"
+  joomlas=("${downloads[@]##*/}")
   vertical_menu "current" 2 0 30 "${joomlas[@]}"
   choice=$?
-  if (( choice == 255 )); then
-    echo "Выход. Каталог не тронут. Никаких действий произведено не было."
+  if ((choice == 255 || choice >= ${#downloads[@]})); then
+    printf '%s\n' "${MSG[common.no_changes]}"
     wait_for_enter
-    exit
+    return 0
   fi
-  joomla_full_version=$( echo "${joomlas[${choice}]}" | sed -n 's@^[^0-9]*\([0-9]\+\.[0-9]\+\.[0-9]\+\).*@\1@p' )
-  if [[ -z "$joomla_full_version" ]]; then
-    echo -e "Не удалось определить версию выбранного архива ${RED}Joomla${WHITE}."
+  archive_name="${joomlas[choice]}"
+  if [[ ! "$archive_name" =~ ^Joomla_([0-9]+\.[0-9]+\.[0-9]+)-Stable-Full_Package\.tar\.gz$ ]]; then
+    printf '%s\n' "${MSG[cms_joomla.version_unknown]}"
     wait_for_enter
     exit 1
   fi
+  joomla_full_version="${BASH_REMATCH[1]}"
   joomla_version=${joomla_full_version%%.*}
   joomla_minor_version=${joomla_full_version%.*}
-  archive_name="${joomlas[${choice}]}"
 
   if ((joomla_version >= 5)); then
     if ! canonical_site_root="$(realpath -e -- "$site_root_path" 2>/dev/null)"; then
-      printf 'Не удалось определить корень сайта %b%s%b.\n' "$YELLOW" "$site_root_path" "$WHITE"
+      printf -- "${MSG[cms_joomla.root_unknown]}\n" "$YELLOW$site_root_path$WHITE"
       wait_for_enter
       return 1
     fi
 
     if [[ "$site_path" != "$canonical_site_root" ]]; then
       if [[ "${site_path%/*}" != "$canonical_site_root" ]]; then
-        printf 'Для установки Joomla DocumentRoot %b%s%b должен быть папкой первого уровня внутри сайта.\n' \
-          "$YELLOW" "$site_path" "$WHITE"
+        printf -- "${MSG[cms_joomla.direct_child]}\n" "$YELLOW$site_path$WHITE"
         wait_for_enter
         return 1
       fi
       if ! joomla_public_install_available; then
-        printf 'Для установки Joomla в корне сайта должен быть только пустой каталог DocumentRoot %b%s%b.\n' \
-          "$YELLOW" "$site_path" "$WHITE"
-        echo "Установка Joomla с отдельной публичной папкой не поддерживается, если корень сайта — симлинк."
+        printf -- "${MSG[cms_joomla.only_empty]}\n" "$YELLOW$site_path$WHITE"
+        printf '%s\n' "${MSG[cms_joomla.symlink]}"
         wait_for_enter
         return 1
       fi
       public_folder="${site_path##*/}"
     elif joomla_public_install_available; then
-      echo "Выберите способ установки Joomla:"
-      vertical_menu "current" 2 0 40 "Обычная установка" "Установка с отдельной публичной папкой"
+      printf '%s\n' "${MSG[cms_joomla.choose_method]}"
+      vertical_menu current 2 0 40 "${MSG[cms_joomla.standard]}" "${MSG[cms_joomla.separate]}"
       case $? in
         0) ;;
         1)
           cr=0
-          IFS= read -r -e -i "public" \
-            -p $'\001\033[0m\002Имя публичной папки: \001\033[0;32m\002' public_folder || cr=$?
-          printf '%b' "$WHITE"
+          IFS= read -r -e -i "public" -p "${MSG[cms_joomla.folder_prompt]} " public_folder || cr=$?
           [[ "$cr" == 0 && -n "$public_folder" ]] || return 0
           ;;
         *) return 0 ;;
@@ -394,25 +385,27 @@ install_joomla() {
     source "${RISH_HOME}/scripts/site_manager.sh" || return 1
     # Joomla фильтрует значение --public-folder как HTML-строку.
     if ! site_manager_document_root_name_ok "$public_folder" || [[ "$public_folder" == *[\&\<\>]* ]]; then
-      printf 'Имя %b%q%b нельзя использовать для публичной папки Joomla.\n' "$RED" "$public_folder" "$WHITE"
+      local invalid_folder
+      printf -v invalid_folder '%q' "$public_folder"
+      printf -- "${MSG[cms_joomla.invalid_folder]}\n" "$RED$invalid_folder$WHITE"
       wait_for_enter
       return 1
     fi
     install_path="$site_root_path"
-    printf 'Публичная папка Joomla: %b%s%b\n' "$GREEN" "$install_path/$public_folder" "$WHITE"
+    printf -- "${MSG[cms_joomla.public_folder]}\n" "$GREEN$install_path/$public_folder$WHITE"
     public_option=(--public-folder="$public_folder")
     # PHP считает строку «0» пустой, а Joomla допускает завершающий слеш.
     [[ "$public_folder" != 0 ]] || public_option=(--public-folder=0/)
   fi
 
   if [[ -z "$php_bin" ]]; then
-    echo -e "Установка ${RED}Joomla${WHITE} невозможна: не определен PHP сайта."
+    printf '%s\n' "${MSG[cms.php_unknown]}"
     wait_for_enter
     exit 1
   fi
 
   if ! user=$(get_site_user "$directory"); then
-    echo -e "Выбран ${RED}неверный${WHITE} каталог для сайта."
+    printf '%s\n' "${MSG[cms.invalid_directory]}"
     wait_for_enter
     exit 1
   fi
@@ -421,72 +414,71 @@ install_joomla() {
   admin_email="$(read_user_credential "$user" "Default site administrator" "Login")"
   admin_password="$(read_user_credential "$user" "Default site administrator" "Password")"
   if [[ -z "$db_password" || -z "$admin_email" || -z "$admin_password" ]]; then
-    echo -e "Не удалось прочитать учетные данные из ${RED}${RISH_CREDENTIALS_DIR}/${user}${WHITE}."
+    printf -- "${MSG[cms.credentials_failed]}\n" "$RED$RISH_CREDENTIALS_DIR/$user$WHITE"
     wait_for_enter
     exit 1
   fi
 
   if ! cd "${directory}"; then
-    echo -e "Не удалось перейти в каталог ${RED}${directory}${WHITE}."
+    printf -- "${MSG[cms.cd_failed]}\n" "$RED$directory$WHITE"
     wait_for_enter
     exit 1
   fi
-  echo -e "Установка Joomla version ${GREEN}${joomla_full_version}${WHITE}"
+  printf -- "${MSG[cms_joomla.installing]}\n" "$GREEN$joomla_full_version$WHITE"
   if [ -n "$(ls -A "${site_path}")" ]; then
-    echo -e "Удалить содержимое папки ${GREEN}${site_path}${WHITE}?"
-    vertical_menu "current" 2 0 5 "Да" "Нет"
+    printf -- "${MSG[cms.remove_question]}\n" "$GREEN$site_path$WHITE"
+    vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"
     cr=$?
     if (( cr != 0 )); then
-      echo "Установка отменена. Каталог не был изменен."
+      printf '%s\n' "${MSG[cms.directory_unchanged]}"
       wait_for_enter
       exit
     fi
   fi
 
   if ! db_exists=$(mariadb -uroot -NBe "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='${folder}'"); then
-    echo -e "Не удалось проверить наличие базы данных ${RED}${folder}${WHITE}."
+    printf -- "${MSG[cms.check_database]}\n" "$RED$folder$WHITE"
     wait_for_enter
     exit 1
   fi
   if [[ -z "$db_exists" ]]; then
-    echo -e "Базы данных с именем ${GREEN}${folder}${WHITE} не существует. Создать?"
-    vertical_menu "current" 2 0 5 "Да" "Нет"
+    printf -- "${MSG[cms.create_question]}\n" "$GREEN$folder$WHITE"
+    vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"
     cr=$?
     if (( cr != 0 )); then
-      echo "Установка отменена. База данных не была создана."
+      printf '%s\n' "${MSG[cms.database_cancelled]}"
       wait_for_enter
       exit
     fi
   else
-    echo -e "База данных с именем ${GREEN}${folder}${WHITE} уже существует. Хотите очистить ее?"
-    vertical_menu "current" 2 0 5 "Да" "Нет"
+    printf -- "${MSG[cms.clear_question]}\n" "$GREEN$folder$WHITE"
+    vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"
     cr=$?
     if (( cr != 0 )); then
-      echo "Установка отменена. База данных не была изменена."
+      printf '%s\n' "${MSG[cms.database_unchanged]}"
       wait_for_enter
       exit
     fi
   fi
 
-  echo -e "Скачиваем Joomla ${GREEN}${joomla_full_version}${WHITE}..."
+  printf -- "${MSG[cms_joomla.download]}\n" "$GREEN$joomla_full_version$WHITE"
   if ! archive_path=$(mktemp "/tmp/rish-${archive_name}.XXXXXX"); then
-    echo -e "Не удалось создать временный файл для архива ${RED}Joomla${WHITE}."
+    printf '%s\n' "${MSG[cms_joomla.temp_failed]}"
     wait_for_enter
     exit 1
   fi
   if ! wget -q --show-progress --progress=bar:force:noscroll \
     -O "$archive_path" "${downloads[${choice}]}"; then
     rm -f -- "$archive_path"
-    echo -e "Не удалось скачать Joomla ${RED}${joomla_full_version}${WHITE}."
+    printf -- "${MSG[cms_joomla.download_failed]}\n" "$RED$joomla_full_version$WHITE"
     wait_for_enter
     exit 1
   fi
 
   if compgen -G "${install_path}.rish-install.*" > /dev/null; then
     rm -f -- "$archive_path"
-    echo -e "Найдены ${RED}временные папки${WHITE} предыдущей установки."
-    echo "Удалите их вручную после проверки содержимого:"
-    echo "${install_path}.rish-install.*"
+    printf '%s\n' "${MSG[cms.staging_found]}"
+    printf '%s\n' "$install_path.rish-install.*"
     wait_for_enter
     exit 1
   fi
@@ -495,7 +487,7 @@ install_joomla() {
     ! tar xzf "$archive_path" -C "$staging_path"; then
     rm -f -- "$archive_path"
     rm -rf -- "$staging_path"
-    echo -e "Не удалось распаковать архив ${RED}Joomla${WHITE}."
+    printf '%s\n' "${MSG[cms_joomla.unpack_failed]}"
     wait_for_enter
     exit 1
   fi
@@ -506,16 +498,16 @@ install_joomla() {
     ( -e "$staging_path/$public_folder" || -L "$staging_path/$public_folder" ||
       "$public_folder" == .htaccess || "$public_folder" == configuration.php || "$public_folder" == files ) ]]; then
     rm -rf -- "$staging_path"
-    printf 'Имя %b%s%b уже используется Joomla. Выберите другое имя публичной папки.\n' "$RED" "$public_folder" "$WHITE"
+    printf -- "${MSG[cms_joomla.folder_in_use]}\n" "$RED$public_folder$WHITE"
     wait_for_enter
     return 1
   fi
-  if [[ ! -f "${staging_path}/htaccess.txt" ]] ||
+  if [[ ! -f "$staging_path/htaccess.txt" || ! -f "$staging_path/installation/joomla.php" ]] ||
     { [[ -n "$public_folder" ]] && ! mkdir -m 755 -- "$staging_path/$public_folder"; } ||
     ! mv -- "$staging_path/htaccess.txt" "$staging_path${public_folder:+/$public_folder}/.htaccess" ||
     ! chown -R "${user}:${user}" "$staging_path"; then
     rm -rf -- "$staging_path"
-    echo -e "Не удалось подготовить файлы ${RED}Joomla${WHITE}."
+    printf '%s\n' "${MSG[cms_joomla.prepare_failed]}"
     wait_for_enter
     exit 1
   fi
@@ -527,7 +519,7 @@ install_joomla() {
       # Менеджер сайтов удерживает ту же блокировку, когда сам меняет DocumentRoot.
       if [[ -n "$public_folder" ]] &&
         ! { exec {document_root_lock}</etc/httpd/conf.d && flock -n "$document_root_lock"; }; then
-        echo "Не удалось получить блокировку конфигурации Apache."
+        printf '%s\n' "${MSG[cms_joomla.lock_failed]}"
         exit 1
       fi
       joomla_install_prepared_package "$folder" "$site_path"
@@ -536,7 +528,7 @@ install_joomla() {
   if ((cr != 0)); then
     rm -rf -- "$staging_path"
     if ((cr == 2)); then
-      echo "Установка Joomla отменена."
+      printf '%s\n' "${MSG[cms_joomla.cancelled]}"
       wait_for_enter
       return 0
     fi
@@ -545,22 +537,20 @@ install_joomla() {
   fi
 
   echo
-  echo -e "Установка Joomla ${GREEN}завершена${WHITE}."
+  printf -- "${MSG[cms.installed]}\n" "${GREEN}Joomla$WHITE"
   echo
-  echo "Установить русскую локализацию?"
-  vertical_menu "current" 2 0 5 "Да" "Нет"
+  printf '%s\n' "${MSG[cms_joomla.language_question]}"
+  vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"
   cr=$?
   if (( cr == 0 )); then
     if ! localisation_json=$(curl -fsSL https://api.github.com/repos/JPathRu/localisation/releases); then
-      echo -e "Не удалось получить список пакетов ${RED}русской локализации${WHITE}."
-      echo "Основная установка Joomla завершена успешно."
+      printf '%s\n' "${MSG[cms_joomla.language_list_failed]}"
+      printf -- "${MSG[cms.main_success]}\n" "${GREEN}Joomla$WHITE"
       wait_for_enter
       return
     fi
     mapfile -t language_packages < <(
-      printf '%s\n' "$localisation_json" |
-        grep browser_download_url |
-        grep -Eo 'https?://[^ "]+/ru-RU_joomla_lang_full_[^ "]+\.zip'
+      jq -r '.[].assets[]?.browser_download_url | strings | select(contains("/ru-RU_joomla_lang_full_"))' <<< "$localisation_json"
     )
     language_package_url=$(select_compatible_language_package \
       "$joomla_full_version" \
@@ -580,13 +570,13 @@ install_joomla() {
     fi
     if [[ -n "$language_package_url" ]]; then
       if ! install_joomla_language_package "$language_package_url" "$install_path" "$user" "$php_bin"; then
-        echo "Основная установка Joomla завершена успешно."
+        printf -- "${MSG[cms.main_success]}\n" "${GREEN}Joomla$WHITE"
         wait_for_enter
         return
       fi
-      echo -e "Русская локализация ${GREEN}установлена${WHITE}."
+      printf '%s\n' "${MSG[cms_joomla.language_installed]}"
     else
-      echo -e "Не найден пакет русской локализации для Joomla ${RED}${joomla_version}${WHITE}."
+      printf -- "${MSG[cms_joomla.language_missing]}\n" "$YELLOW$joomla_full_version$WHITE"
     fi
   fi
   wait_for_enter
@@ -1600,10 +1590,10 @@ cms_initialize_runtime() {
     RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
   fi
   export RISH_HOME
-  GREEN='\033[0;32m'
-  RED='\033[0;31m'
-  YELLOW='\033[0;33m'
-  WHITE='\033[0m'
+  GREEN=$'\033[0;32m'
+  RED=$'\033[0;31m'
+  YELLOW=$'\033[0;33m'
+  WHITE=$'\033[0m'
   source "${RISH_HOME}/windows.sh" || return 1
   source "${RISH_HOME}/scripts/site_helpers.sh" || return 1
 }
@@ -1630,37 +1620,40 @@ cms_prepare_context() {
   php_bin=""
 
   if [[ -z "$directory" || -z "$folder" || "$folder" == "." || "$folder" == ".." || ! -d "$site_root_path" ]]; then
-    printf 'Установите курсор на папку сайта.\n' >&2
+    printf '%s\n' "${MSG[cms.choose_site]}" >&2
     return 1
   fi
   if ! validate_site_name "$site_name"; then
-    printf 'Имя выбранной папки не похоже на домен: %s.\n' "$site_name" >&2
+    printf -- "${MSG[cms.invalid_domain]}\n" "$RED$site_name$WHITE" >&2
     return 1
   fi
   if [[ ! -f "/etc/httpd/conf.d/${site_name}.conf" ]]; then
-    printf 'Не найден Apache vhost для сайта %s. Вначале создайте сайт (vhost).\n' "$site_name" >&2
+    printf -- "${MSG[cms.no_vhost]}\n" "$YELLOW$site_name$WHITE" >&2
     return 1
   fi
-  canonical_directory="$(realpath -e -- "$directory" 2>/dev/null)" || return 1
-  canonical_root="$(realpath -e -- "$site_root_path" 2>/dev/null)" || return 1
+  if ! canonical_directory="$(realpath -e -- "$directory" 2>/dev/null)" ||
+    ! canonical_root="$(realpath -e -- "$site_root_path" 2>/dev/null)"; then
+    printf '%s\n' "${MSG[site.context.selected]}" >&2
+    return 1
+  fi
   if [[ "$canonical_root" != "$canonical_directory/"* ]]; then
-    printf 'Фактический путь сайта выходит за пределы выбранного каталога.\n' >&2
+    printf '%s\n' "${MSG[cms.outside]}" >&2
     return 1
   fi
   document_root="$(rish_read_vhost_document_roots "$site_name" --inherit "/etc/httpd/conf.d/${site_name}.conf")" || document_root=""
   document_root="${document_root%%$'\n'*}"
   if [[ "$document_root" != /* ]] ||
     ! site_path="$(realpath -e -- "$document_root" 2>/dev/null)" || [[ ! -d "$site_path" ]]; then
-    printf 'Не удалось определить DocumentRoot сайта %s.\n' "$site_name" >&2
+    printf -- "${MSG[cms.root_unknown]}\n" "$YELLOW$site_name$WHITE" >&2
     return 1
   fi
   if [[ "$site_path" != "$canonical_root" && "$site_path" != "$canonical_root/"* ]]; then
-    printf 'DocumentRoot сайта не относится к выбранной папке.\n' >&2
+    printf '%s\n' "${MSG[site.context.document_root]}" >&2
     return 1
   fi
   php_bin="$(get_site_php_bin)" || php_bin=""
   if [[ -z "$php_bin" ]]; then
-    printf 'Не удалось определить PHP сайта. Проверьте vhost и наличие /bin/phpXX.\n' >&2
+    printf '%s\n' "${MSG[cms.php_unknown]}" >&2
     return 1
   fi
 
@@ -1750,7 +1743,7 @@ cms_dispatch_action() {
     fi
   done
   if ((allowed == 0)); then
-    printf 'Действие CMS недоступно для текущего состояния сайта: %s.\n' "$action" >&2
+    printf -- "${MSG[cms.unavailable]}\n" "$YELLOW$action$WHITE" >&2
     return 1
   fi
   case "$action" in
@@ -1768,16 +1761,20 @@ cms_dispatch_action() {
 }
 
 cms_print_info() {
-  echo -e "Установка/управление CMS/phpMyAdmin для сайта: ${GREEN}${site_name}${WHITE}"
+  printf -- "${MSG[cms.title]}\n" "$GREEN$site_name$WHITE"
   echo
-  echo -e "DocumentRoot сайта: ${GREEN}${site_path}${WHITE}"
-  echo -e "PHP сайта: ${GREEN}${php_bin}${WHITE}"
+  printf '%s %s\n' "${MSG[site.public_folder]}" "$GREEN$site_path$WHITE"
+  printf '%s %s\n' "${MSG[site.php]}" "$GREEN$php_bin$WHITE"
   if [[ -n "$site_cms" ]]; then
-    echo -e "CMS сайта: ${GREEN}${site_cms}${WHITE}"
+    printf '%s %s\n' "${MSG[site.cms]}" "$GREEN$site_cms$WHITE"
   fi
   if [[ -n "$site_phpmyadmin_version" ]]; then
-    echo -e "phpMyAdmin: ${GREEN}${site_phpmyadmin_version}${WHITE} (установлен в ${site_phpmyadmin_path})"
+    printf -- "${MSG[site.phpmyadmin]}\n" "$GREEN$site_phpmyadmin_version$WHITE" "$site_phpmyadmin_path"
   fi
+}
+
+cms_usage() {
+  printf -- "${MSG[cms.usage]}\n" "${BASH_SOURCE[0]}" >&2
 }
 
 cms_main() {
@@ -1791,21 +1788,22 @@ cms_main() {
   source "$RISH_HOME/scripts/i18n.sh" >/dev/null || return 1
   rish_load_messages common >/dev/null || return 1
   rish_load_messages site_manager >/dev/null || return 1
+  rish_load_messages cms >/dev/null || return 1
 
   case "${1:-}" in
     --describe)
-      (($# == 3)) || return 2
+      (($# == 3)) || { cms_usage; return 2; }
       cms_describe "$2" "$3"
       return $?
       ;;
     --action)
-      (($# == 4)) || return 2
+      (($# == 4)) || { cms_usage; return 2; }
       cms_dispatch_action "$2" "$3" "$4"
       return $?
       ;;
   esac
   if (($# != 2)); then
-    printf 'Использование: bash %s <каталог> <сайт> | --describe <каталог> <сайт> | --action <действие> <каталог> <сайт>\n' "${BASH_SOURCE[0]}" >&2
+    cms_usage
     return 2
   fi
   selected_directory="$1"
@@ -1824,7 +1822,7 @@ cms_main() {
   vertical_menu "current" 2 0 30 "${CMS_ACTION_LABELS[@]}" "${MSG[common.exit]}"
   choice=$?
   if ((choice == 255 || choice >= ${#CMS_ACTION_TOKENS[@]})); then
-    echo "Выход. Никаких действий произведено не было."
+    printf '%s\n' "${MSG[common.no_changes]}"
     wait_for_enter
     return 0
   fi
