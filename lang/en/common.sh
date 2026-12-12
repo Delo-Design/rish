@@ -166,3 +166,7 @@ MSG[common.user_label]='User'
 MSG[common.site_label]='Site'
 MSG[common.folder_label]='Folder'
 MSG[common.database_label]='Database'
+
+MSG[common.file_unavailable]='File %s is unavailable.'
+MSG[common.db_mapping_failed]='Could not determine a unique database for site %s from %s.'
+MSG[common.db_mapped_missing]='Database %s is linked to the site but was not found in MariaDB.'

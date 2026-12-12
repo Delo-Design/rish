@@ -166,3 +166,7 @@ MSG[common.user_label]='Пользователь'
 MSG[common.site_label]='Сайт'
 MSG[common.folder_label]='Папка'
 MSG[common.database_label]='База данных'
+
+MSG[common.file_unavailable]='Файл %s недоступен.'
+MSG[common.db_mapping_failed]='Не удалось однозначно определить базу сайта %s по файлу %s.'
+MSG[common.db_mapped_missing]='База %s привязана к сайту, но не найдена в MariaDB.'

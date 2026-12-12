@@ -86,8 +86,11 @@ valid_backup_database_name() {
 }
 
 is_site() {
-    local site_name="$1"
-    compgen -G "/etc/httpd/conf.d/${site_name}*.conf" > /dev/null
+    local site_name="$1" suffix
+    for suffix in "" -ssl -le-ssl -selectel-ssl; do
+        [[ -f "/etc/httpd/conf.d/${site_name}${suffix}.conf" ]] && return 0
+    done
+    return 1
 }
 
 object_type_for_target() {
@@ -97,6 +100,18 @@ object_type_for_target() {
     else
         echo "folder"
     fi
+}
+
+backup_object_type_label() {
+    local type_name
+    case "$1" in
+        site) type_name="${MSG[common.site_label]}" ;;
+        folder) type_name="${MSG[common.folder_label]}" ;;
+        db) type_name="${MSG[common.database_label]}" ;;
+        cron) type_name="CRON" ;;
+        *) type_name="$1" ;;
+    esac
+    printf -v "$2" '%s' "$type_name"
 }
 
 is_remote_configured() {
@@ -651,18 +666,17 @@ current_backup_site_database() {
                }
            ' "$mapping_file")" ||
            { [[ -n "$mapped_db" ]] && ! valid_backup_database_name "$mapped_db"; }; then
-            printf 'Не удалось прочитать однозначную привязку базы для %b%s%b из %b%s%b.\n' \
-                "$YELLOW" "$site_name" "$WHITE" "$YELLOW" "$mapping_file" "$WHITE" >&2
+            printf -- "${MSG[common.db_mapping_failed]}\n" "$YELLOW$site_name$WHITE" "$YELLOW$mapping_file$WHITE" >&2
             return 1
         fi
     fi
     db_name="${mapped_db:-$site_name}"
     if ! db="$(lookup_backup_database "$db_name" exact)"; then
-        printf 'Не удалось проверить базу %b%s%b в MariaDB.\n' "$YELLOW" "$db_name" "$WHITE" >&2
+        printf -- "${MSG[common.db_check_failed]}\n" "$YELLOW$db_name$WHITE" >&2
         return 1
     fi
     if [[ -n "$mapped_db" && -z "$db" ]]; then
-        printf 'Привязанная к сайту база %b%s%b не найдена в MariaDB.\n' "$YELLOW" "$mapped_db" "$WHITE" >&2
+        printf -- "${MSG[common.db_mapped_missing]}\n" "$YELLOW$mapped_db$WHITE" >&2
         return 1
     fi
     printf '%s\n' "$db"
@@ -800,13 +814,7 @@ show_enabled_backup_objects() (
         fi
         backup_parse_archive_policy "$archive_flag" && [[ "$BACKUP_ARCHIVE_MODE" != disabled ]] || continue
 
-        case "$object_type" in
-            site) type_label="${MSG[common.site_label]}" ;;
-            folder) type_label="${MSG[common.folder_label]}" ;;
-            db) type_label="${MSG[common.database_label]}" ;;
-            cron) type_label="CRON" ;;
-            *) type_label="$object_type" ;;
-        esac
+        backup_object_type_label "$object_type" type_label
         encryption="${MSG[common.no]}"
         if [[ "$BACKUP_ARCHIVE_MODE" == crypto ]]; then
             encryption="age"
@@ -927,10 +935,11 @@ show_enabled_backup_objects() (
     print_backup_objects_border '└' '┴' '┘' "${widths[@]:0:column_count}"
 )
 
+# Создание и обновление вызывают эту функцию только для подготовленного временного списка.
 add_cron_backup_objects() {
     local list_file="$1"
     local new_objects_remote="${2:-$rclone_remote}"
-    local user target type rest user_path key cron_target suffix tmp_list
+    local user target type rest user_path key cron_target suffix
     local -a users=() new_rows=() new_users=()
     local -A candidates=(["root"]=1) cron_targets=() object_names=() duplicate_names=()
 
@@ -944,7 +953,7 @@ add_cron_backup_objects() {
         object_names["$key"]=1
         if [[ "$type" == "cron" ]]; then
             if [[ -n "${cron_targets[$user]+x}" ]]; then
-                echo -e "В списке несколько объектов ${YELLOW}cron${WHITE} для пользователя ${YELLOW}${user}${WHITE}. Оставьте один объект."
+                printf -- "${MSG[backup.list.cron_duplicate]}\n" "$YELLOW$user$WHITE" >&2
                 return 1
             fi
             cron_targets["$user"]="$target"
@@ -953,7 +962,7 @@ add_cron_backup_objects() {
     for user in "${!cron_targets[@]}"; do
         key="${user}|${cron_targets[$user]}"
         if [[ -n "${duplicate_names[$key]+x}" ]]; then
-            echo -e "Имя объекта CRON ${YELLOW}${cron_targets[$user]}${WHITE} (${user}) совпадает с другим объектом. Измените имя CRON в списке."
+            printf -- "${MSG[backup.list.cron_conflict]}\n" "$YELLOW${cron_targets[$user]}$WHITE" "$user" >&2
             return 1
         fi
     done
@@ -982,27 +991,12 @@ add_cron_backup_objects() {
     done
     ((${#new_rows[@]} > 0)) || return 0
 
-    tmp_list="$(mktemp -- "$(dirname -- "$list_file")/.${list_file##*/}.cron.XXXXXX")" || return 1
-    if ! cp -p -- "$list_file" "$tmp_list"; then
-        rm -f -- "$tmp_list"
-        return 1
-    fi
-    if [[ -s "$list_file" && -n "$(tail -c 1 -- "$list_file")" ]]; then
-        if ! printf '\n' >> "$tmp_list"; then
-            rm -f -- "$tmp_list"
-            return 1
-        fi
-    fi
-    if ! printf '%s\n' "${new_rows[@]}" >> "$tmp_list" || ! mv -f -- "$tmp_list" "$list_file"; then
-        rm -f -- "$tmp_list"
-        return 1
-    fi
+    printf '%s\n' "${new_rows[@]}" >> "$list_file" || return 1
     BACKUP_CRON_ADDED=${#new_rows[@]}
     for user in "${new_users[@]}"; do
-        echo -e "Добавлен CRON: ${GREEN}${user}${WHITE}"
+        printf -- "${MSG[backup.list.cron_added]}\n" "$GREEN$user$WHITE"
     done
-    printf 'Новые объекты CRON: подключение %b%s%b, %bбез шифрования%b.\n' \
-        "$GREEN" "$new_objects_remote" "$WHITE" "$YELLOW" "$WHITE"
+    printf -- "${MSG[backup.list.cron_settings]}\n" "$GREEN$new_objects_remote$WHITE"
 }
 
 # Подоболочка закрывает дескриптор блокировки при выходе, включая ранний return.
@@ -1969,103 +1963,87 @@ backupall() (
     return "$overall_status"
 )
 
-createlist() {
-	echo
-	echo "Создаем список объектов для архивации."
-	echo
+# Файл готовим рядом с целевым, чтобы заменить его одним переименованием.
+save_backup_list() {
+    local prepared="$1" target="$2"
+    if [[ -f "$target" ]]; then
+        chown --reference="$target" "$prepared" && chmod --reference="$target" "$prepared" || return 1
+    fi
+    mv -fT -- "$prepared" "$target"
+}
 
-	if [ -f "$backupall2" ]; then
-		echo -e "${YELLOW}Внимание:${WHITE} файл списка уже существует: ${YELLOW}${backupall2}${WHITE}"
-		echo "Перезапись удалит текущие настройки объектов (включая type/archive/exclude и шифрование)."
-		echo
-		vertical_menu "current" 1 0 5 "default=1" "Стереть старый файл и создать заново" "Отмена"
-		choice=$?
-		case "${choice}" in
-		  0)
-		    ;;
-		  255)
-		    echo "Операция отменена (Esc)."
-		    return 1
-		  ;;
-		  *)
-		    echo "Операция отменена."
-		    return 1
-		  ;;
-		esac
-	fi
+createlist() (
+    local list_target="$backupall2" tmp_list file name type db owner description database
+    local maxlen=0 number=0
+    local -a folders=()
 
-	echo -n "" > "$backupall2"
-    printf '%s\n' "$BACKUP_LIST_HEADER" >> "$backupall2"
-    ii=0
-    maxlen=0
-    shopt -s nullglob
+    printf '\n%s\n\n' "${MSG[backup.list.creating]}"
+    if [[ -e "$backupall2" || -L "$backupall2" ]]; then
+        if [[ ! -f "$backupall2" ]] || ! list_target="$(realpath -e -- "$backupall2")"; then
+            printf -- "${MSG[common.file_unavailable]}\n" "$LRED$backupall2$WHITE" >&2
+            return 1
+        fi
+        printf -- "${MSG[common.file_exists]}\n" "$YELLOW$backupall2$WHITE"
+        printf '%s\n\n' "${MSG[backup.list.overwrite_warning]}"
+        if ! vertical_menu current 1 0 5 default=1 "${MSG[backup.list.recreate]}" "${MSG[common.cancel]}"; then
+            printf '%s\n' "${MSG[common.action_cancelled]}"
+            return 1
+        fi
+    fi
 
-    # directory содержит настраиваемый glob, например /var/www/*/www.
-    # shellcheck disable=SC2231
-    for file in $directory/*
-	do
-		if [ -d "$file" ]
-		then
-			r="${file##*/}"
-			if [[ "$r" == "000-default" ]]; then
-			   continue
-			fi
-			len=${#r}
-			if (( len > maxlen ))
-			then
-				maxlen=$len
-			fi
-		fi
-	done
-
-    # directory содержит настраиваемый glob, например /var/www/*/www.
-    # shellcheck disable=SC2231
-    for file in $directory/*
-	do
-		if [ -d "$file" ]
-		then
-			r="${file##*/}"
-			if [[ "$r" == "000-default" ]]
-			then
-			   continue
-			fi
-
-			TYPE="$(object_type_for_target "$r")"
-			db=""
-			if [ "$TYPE" = "site" ] && db_exists "$r"; then
-				db="$r"
-			fi
-
-            ii=$((ii + 1))
-			printf "%3s. " $ii
-			if [ "$TYPE" = "site" ]; then
-				if [ -n "$db" ]; then
-					db_output="Сайт, база данных $db"
-				else
-					db_output="Сайт, база: ----"
-				fi
-			else
-				db_output="Папка"
-			fi
-			printf "${GREEN}%-${maxlen}s${WHITE} %-35s\n" "$r" "$db_output"
-
-            currentuser=$(basename "$(dirname "$(dirname "$file")")")
-			echo "${currentuser};${r};${TYPE};${db};${rclone_remote};yes;" >> "$backupall2"
-		fi
-	done
-    shopt -u nullglob
-    if ! add_cron_backup_objects "$backupall2"; then
-        echo -e "Не удалось ${LRED}добавить объекты CRON${WHITE} в список архивации."
+    if ! tmp_list="$(mktemp -- "$(dirname -- "$list_target")/.${list_target##*/}.rish-tmp.XXXXXX")"; then
+        printf '%s\n' "${MSG[common.temp_file_failed]}" >&2
         return 1
     fi
-    echo
-}
+    trap 'rm -f -- "$tmp_list"; printf "%s\n" "${MSG[backup.list.unchanged]}" >&2' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    printf '%s\n' "$BACKUP_LIST_HEADER" > "$tmp_list" || return 1
+
+    # directory содержит настраиваемый glob, например /var/www/*/www.
+    shopt -s nullglob
+    # shellcheck disable=SC2231
+    for file in $directory/*; do
+        name="${file##*/}"
+        [[ -d "$file" && "$name" != 000-default ]] || continue
+        folders+=("$file")
+        if ((${#name} > maxlen)); then
+            maxlen=${#name}
+        fi
+    done
+
+    for file in "${folders[@]}"; do
+        name="${file##*/}"
+        owner=$(basename "$(dirname "$(dirname "$file")")")
+        type="$(object_type_for_target "$name")"
+        db=""
+        backup_object_type_label "$type" description
+        if [[ "$type" == site ]]; then
+            db="$(current_backup_site_database "$owner" "$name")" || return 1
+            printf -v database -- "${MSG[common.database]}" "${db:-—}"
+            description+=" · $database"
+        fi
+        number=$((number + 1))
+        printf '%3d. %s%*s  %s\n' "$number" "$GREEN$name$WHITE" "$((maxlen - ${#name}))" "" "$description"
+        printf '%s;%s;%s;%s;%s;yes;\n' "$owner" "$name" "$type" "$db" "$rclone_remote" >> "$tmp_list" || return 1
+    done
+    if ! add_cron_backup_objects "$tmp_list"; then
+        printf '%s\n' "${MSG[backup.list.cron_failed]}" >&2
+        return 1
+    fi
+    if ! save_backup_list "$tmp_list" "$list_target"; then
+        printf -- "${MSG[backup.list.save_failed]}\n" "$LRED$backupall2$WHITE" >&2
+        return 1
+    fi
+    trap - EXIT
+    printf -- "${MSG[backup.list.created]}\n\n" "$GREEN$backupall2$WHITE"
+)
 
 updatelist() (
     local list_file="$1"
     local new_objects_remote=""
-    local list_target tmp_list remote_summary remote_color="$GREEN" detected_db db_name db_status i
-    local write_error="Не удалось записать временный файл списка. Исходный список сохранён."
+    local list_target tmp_list remote_summary remote_color="$GREEN" db_name db_status i
+    local old_type old_label new_label
     local -a database_updates=()
     local removed=0
     local added=0
@@ -2073,33 +2051,32 @@ updatelist() (
     local line_no=0
 
     echo
-    printf 'Обновляем список объектов для архивации %b%s%b.\n' "$YELLOW" "$list_file" "$WHITE"
+    printf -- "${MSG[backup.list.updating]}\n" "$YELLOW$list_file$WHITE"
     echo
 
     if [[ ! -f "$list_file" || ! -r "$list_file" ]] || ! list_target="$(realpath -e -- "$list_file")"; then
-        printf 'Файл списка недоступен: %b%s%b.\n' "$LRED" "$list_file" "$WHITE"
+        printf -- "${MSG[common.file_unavailable]}\n" "$LRED$list_file$WHITE" >&2
         return 1
     fi
     if ! remote_summary="$(backup_list_remote_summary "$list_file" 2>/dev/null)"; then
-        remote_summary="не удалось прочитать"
+        remote_summary="${MSG[backup.list.remotes_unavailable]}"
         remote_color="$YELLOW"
     fi
-    printf 'Текущие подключения списка: %b%s%b\n\n' "$remote_color" "$remote_summary" "$WHITE"
-    echo "Выберите подключение для новых объектов в этом списке."
+    printf -- "${MSG[backup.list.current_remotes]}\n\n" "$remote_color$remote_summary$WHITE"
+    printf '%s\n' "${MSG[backup.list.choose_new_remote]}"
     select_backup_remote new_objects_remote update || return 1
 
     if ! tmp_list="$(mktemp -- "${list_target%/*}/.${list_target##*/}.rish-tmp.XXXXXX")"; then
-        printf 'Не удалось создать временный файл для списка %b%s%b.\n' "$LRED" "$list_file" "$WHITE" >&2
+        printf '%s\n' "${MSG[common.temp_file_failed]}" >&2
         return 1
     fi
-    trap 'rm -f -- "$tmp_list"' EXIT
+    trap 'rm -f -- "$tmp_list"; printf "%s\n" "${MSG[backup.list.unchanged]}" >&2' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    printf '%s\n' "$BACKUP_LIST_HEADER" > "$tmp_list" || { printf '%s\n' "$write_error" >&2; return 1; }
+    printf '%s\n' "$BACKUP_LIST_HEADER" > "$tmp_list" || return 1
     declare -A EXISTING_TARGETS
 
     while IFS=';' read -r USER TARGET TYPE DB REMOTE ARCHIVE_FLAG EXCLUDE_LIST || [[ -n "$USER" ]]; do
-        local kind_label
         line_no=$((line_no + 1))
         if [ -z "$USER" ] || [ -z "$TARGET" ]; then
             continue
@@ -2110,50 +2087,37 @@ updatelist() (
                 ;;
         esac
 
-        if [ -z "$TYPE" ]; then
-            TYPE="$(object_type_for_target "$TARGET")"
-        fi
         if [[ "$TYPE" == "cron" ]]; then
             if ! id -u -- "$USER" >/dev/null 2>&1; then
-                echo -e "${YELLOW}Удаляем строку ${line_no}:${WHITE} пользователь CRON ${LRED}${USER}${WHITE} не найден."
+                printf -- "${MSG[backup.list.removing_cron]}\n" "$line_no" "$YELLOW$USER$WHITE"
                 removed=$((removed + 1))
                 continue
             fi
             # Сохраняем собственные remote, archive и имя существующего объекта.
             printf '%s;%s;%s;%s;%s;%s;%s\n' "$USER" "$TARGET" "$TYPE" "$DB" "$REMOTE" "$ARCHIVE_FLAG" "$EXCLUDE_LIST" \
-                >> "$tmp_list" || { printf '%s\n' "$write_error" >&2; return 1; }
+                >> "$tmp_list" || return 1
             kept=$((kept + 1))
             continue
         fi
-        if [ "$TYPE" = "site" ]; then
-            kind_label="сайт"
-        elif [ "$TYPE" = "db" ]; then
-            kind_label="база сайта"
-        else
-            kind_label="папка"
-        fi
-
         if [ ! -d "/var/www/${USER}/www/${TARGET}" ]; then
-            echo -e "${YELLOW}Удаляем строку ${line_no}:${WHITE} ${kind_label} ${LRED}${TARGET}${WHITE} (${USER}) не найден."
+            printf -- "${MSG[backup.list.removing_object]}\n" "$line_no" "$YELLOW$TARGET$WHITE" "$USER"
             removed=$((removed + 1))
             continue
         fi
 
         old_type="$TYPE"
-        if [ -z "$old_type" ]; then
-            old_type="unknown"
-        fi
-
         if [ "$old_type" != "db" ]; then
             TYPE="$(object_type_for_target "$TARGET")"
         fi
-        if [ "$old_type" != "$TYPE" ] && [ "$old_type" != "unknown" ]; then
-            echo -e "Изменен тип: ${GREEN}${TARGET}${WHITE} (${USER}) ${YELLOW}${old_type}${WHITE} -> ${GREEN}${TYPE}${WHITE}"
+        if [[ -n "$old_type" && "$old_type" != "$TYPE" ]]; then
+            backup_object_type_label "$old_type" old_label
+            backup_object_type_label "$TYPE" new_label
+            printf -- "${MSG[backup.list.type_change]}\n" "$GREEN$TARGET$WHITE" "$USER" "$old_label" "$new_label"
         fi
 
         if [[ "$TYPE" == site && -z "$DB" ]]; then
-            if detected_db="$(current_backup_site_database "$USER" "$TARGET")" && [[ -n "$detected_db" ]]; then
-                DB="$detected_db"
+            DB="$(current_backup_site_database "$USER" "$TARGET")" || return 1
+            if [[ -n "$DB" ]]; then
                 database_updates+=("$USER" "$TARGET" "$DB")
             fi
         elif [ "$TYPE" = "site" ] || [ "$TYPE" = "db" ]; then
@@ -2162,10 +2126,10 @@ updatelist() (
             db_exists "$db_name" || db_status=$?
             case "$db_status" in
                 0) DB="$db_name" ;;
-                1) [[ "$TYPE" == site ]] || DB="" ;;
+                # База может быть создана позднее. Сохраняем заданное администратором имя.
+                1) ;;
                 *)
-                    printf 'Не удалось проверить базу %b%s%b в MariaDB. Поле базы для %b%s%b (%s) сохранено.\n' \
-                        "$YELLOW" "$db_name" "$WHITE" "$YELLOW" "$TARGET" "$WHITE" "$USER" >&2
+                    printf -- "${MSG[backup.list.db_preserved]}\n" "$YELLOW$db_name$WHITE" "$YELLOW$TARGET$WHITE" "$USER" >&2
                     ;;
             esac
         else
@@ -2182,7 +2146,7 @@ updatelist() (
         fi
 
         printf '%s;%s;%s;%s;%s;%s;%s\n' "$USER" "$TARGET" "$TYPE" "$DB" "$REMOTE" "$ARCHIVE_FLAG" "$EXCLUDE_LIST" \
-            >> "$tmp_list" || { printf '%s\n' "$write_error" >&2; return 1; }
+            >> "$tmp_list" || return 1
         EXISTING_TARGETS["${USER}|${TARGET}"]=1
         kept=$((kept + 1))
     done < "$list_target" || return 1
@@ -2209,50 +2173,50 @@ updatelist() (
 
         TYPE="$(object_type_for_target "$r")"
         db=""
-        if [[ "$TYPE" == site ]] && detected_db="$(current_backup_site_database "$currentuser" "$r")" && [[ -n "$detected_db" ]]; then
-            db="$detected_db"
-            database_updates+=("$currentuser" "$r" "$db")
+        if [[ "$TYPE" == site ]]; then
+            db="$(current_backup_site_database "$currentuser" "$r")" || return 1
+            if [[ -n "$db" ]]; then
+                database_updates+=("$currentuser" "$r" "$db")
+            fi
         fi
 
         printf '%s;%s;%s;%s;%s;yes;\n' "$currentuser" "$r" "$TYPE" "$db" "$new_objects_remote" \
-            >> "$tmp_list" || { printf '%s\n' "$write_error" >&2; return 1; }
+            >> "$tmp_list" || return 1
         EXISTING_TARGETS["$key"]=1
         added=$((added + 1))
         if [ "$TYPE" = "site" ]; then
-            echo -e "Добавлен сайт: ${GREEN}${r}${WHITE} (${currentuser})"
+            printf -- "${MSG[backup.list.adding_site]}\n" "$GREEN$r$WHITE" "$currentuser"
         else
-            echo -e "Добавлена папка: ${GREEN}${r}${WHITE} (${currentuser})"
+            printf -- "${MSG[backup.list.adding_folder]}\n" "$GREEN$r$WHITE" "$currentuser"
         fi
     done
     shopt -u nullglob
 
     if ! add_cron_backup_objects "$tmp_list" "$new_objects_remote"; then
-        echo -e "Не удалось ${LRED}обновить объекты CRON${WHITE}. Исходный список сохранён."
+        printf '%s\n' "${MSG[backup.list.cron_failed]}" >&2
         return 1
     fi
     added=$((added + BACKUP_CRON_ADDED))
 
-    if ! chown --reference="$list_target" "$tmp_list" || ! chmod --reference="$list_target" "$tmp_list" ||
-       ! mv -fT -- "$tmp_list" "$list_target"; then
-        printf 'Не удалось сохранить список %b%s%b.\n' "$LRED" "$list_file" "$WHITE" >&2
+    if ! save_backup_list "$tmp_list" "$list_target"; then
+        printf -- "${MSG[backup.list.save_failed]}\n" "$LRED$list_file$WHITE" >&2
         return 1
     fi
     trap - EXIT
 
     echo
-    echo "Обновление завершено."
+    printf '%s\n' "${MSG[backup.list.updated]}"
     for ((i = 0; i < ${#database_updates[@]}; i += 3)); do
-        printf 'Для сайта %b%s%b (%s) добавлена база %b%s%b.\n' \
-            "$GREEN" "${database_updates[i + 1]}" "$WHITE" "${database_updates[i]}" \
-            "$GREEN" "${database_updates[i + 2]}" "$WHITE"
+        printf -- "${MSG[backup.list.db_added]}\n" "$GREEN${database_updates[i + 1]}$WHITE" \
+            "${database_updates[i]}" "$GREEN${database_updates[i + 2]}$WHITE"
     done
-    echo "Оставлено: $kept"
-    echo "Удалено: $removed"
-    echo "Добавлено: $added"
+    printf -- "${MSG[backup.list.kept]}\n" "$kept"
+    printf -- "${MSG[backup.list.removed]}\n" "$removed"
+    printf -- "${MSG[backup.list.added]}\n" "$added"
     if ((added > 0)); then
-        printf 'Новым объектам назначено подключение %b%s%b.\n' "$GREEN" "$new_objects_remote" "$WHITE"
+        printf -- "${MSG[backup.list.remote_assigned]}\n" "$GREEN$new_objects_remote$WHITE"
     else
-        printf 'Подключение %b%s%b не применялось. Новых объектов нет.\n' "$YELLOW" "$new_objects_remote" "$WHITE"
+        printf -- "${MSG[backup.list.remote_unused]}\n" "$YELLOW$new_objects_remote$WHITE"
     fi
     echo
 )
@@ -2411,59 +2375,56 @@ backup_list_remote_data() {
 
 offer_backup_list_remote_update() {
     local list_file="$1" new_remote="$2"
-    local summary total changed choice list_dir list_name tmp_file
+    local summary total changed choice list_dir list_name tmp_file assign_label
 
     if [[ ! -e "$list_file" && ! -L "$list_file" ]]; then
-        echo -e "Файл списка архивации ещё не создан: ${YELLOW}${list_file}${WHITE}"
+        printf -- "${MSG[common.file_missing]}\n" "$YELLOW$list_file$WHITE"
         return 0
     fi
     if [[ -L "$list_file" ]]; then
-        printf 'Назначение подключения недоступно для списка по символической ссылке %b%s%b.\n' \
-            "$YELLOW" "$list_file" "$WHITE"
+        printf -- "${MSG[backup.list.link_unavailable]}\n" "$YELLOW$list_file$WHITE" >&2
         return 1
     fi
     if ! summary="$(backup_list_remote_data "$list_file" "$new_remote" summary)"; then
-        echo -e "Не удалось ${LRED}прочитать список архивации${WHITE}: ${YELLOW}${list_file}${WHITE}"
-        echo "Проверьте формат записей и доступ к файлу. Подключения объектов не изменены."
+        printf -- "${MSG[backup.list.invalid]}\n" "$YELLOW$list_file$WHITE" >&2
+        printf '%s\n' "${MSG[backup.list.remotes_unchanged]}" >&2
         return 1
     fi
     IFS=';' read -r total changed <<< "$summary"
     if ((total == 0)); then
-        echo "В списке архивации нет объектов."
+        printf '%s\n' "${MSG[backup.list.empty]}"
         return 0
     fi
     if ((changed == 0)); then
-        echo -e "Все объекты списка уже используют подключение ${GREEN}${new_remote}${WHITE}."
+        printf -- "${MSG[backup.list.already_assigned]}\n" "$GREEN$new_remote$WHITE"
         return 0
     fi
 
-    echo -e "Список архивации: ${YELLOW}${list_file}${WHITE}"
-    echo "Применить подключение ко всем объектам существующего списка?"
-    echo -e "Будет изменено записей: ${YELLOW}${changed}${WHITE}. Остальные настройки объектов сохранятся."
-    vertical_menu "current" 1 0 5 "default=0" \
-        "Оставить текущие подключения объектов" \
-        "Назначить ${new_remote} всем объектам списка"
+    printf -- "${MSG[backup.list_found]}\n" "$YELLOW$list_file$WHITE"
+    printf '%s\n' "${MSG[backup.list.confirm_remote]}"
+    printf -- "${MSG[backup.list.changes]}\n" "$YELLOW$changed$WHITE"
+    printf -v assign_label -- "${MSG[backup.list.assign_remote]}" "$new_remote"
+    vertical_menu current 1 0 5 default=0 "${MSG[backup.list.keep_remotes]}" "$assign_label"
     choice=$?
-    if [[ "$choice" -ne 1 ]]; then
-        echo "Подключения существующих объектов не изменены."
+    if ((choice != 1)); then
+        printf '%s\n' "${MSG[backup.list.remotes_unchanged]}"
         return 0
     fi
 
     list_dir="$(dirname -- "$list_file")"
     list_name="${list_file##*/}"
     if ! tmp_file="$(mktemp "${list_dir}/.${list_name}.rish-tmp.XXXXXX")"; then
-        echo -e "Не удалось ${LRED}создать временный файл${WHITE}. Подключения объектов не изменены."
+        printf '%s\n' "${MSG[common.temp_file_failed]}" "${MSG[backup.list.remotes_unchanged]}" >&2
         return 1
     fi
-    # Копируем права и владельца; исходный список заменяем только после подготовки.
-    if ! cp -p -- "$list_file" "$tmp_file" || \
-       ! backup_list_remote_data "$list_file" "$new_remote" update > "$tmp_file" || \
-       ! mv -fT -- "$tmp_file" "$list_file"; then
+    if ! backup_list_remote_data "$list_file" "$new_remote" update > "$tmp_file" ||
+       ! save_backup_list "$tmp_file" "$list_file"; then
         rm -f -- "$tmp_file"
-        echo -e "Не удалось ${LRED}обновить подключения объектов${WHITE}: ${YELLOW}${list_file}${WHITE}"
+        printf -- "${MSG[backup.list.save_failed]}\n" "$LRED$list_file$WHITE" >&2
+        printf '%s\n' "${MSG[backup.list.remotes_unchanged]}" >&2
         return 1
     fi
-    echo -e "Объектам списка назначено подключение ${GREEN}${new_remote}${WHITE}. Изменено записей: ${GREEN}${changed}${WHITE}."
+    printf -- "${MSG[backup.list.assigned]}\n" "$GREEN$new_remote$WHITE" "$GREEN$changed$WHITE"
 }
 
 select_default_remote() {
@@ -4437,19 +4398,19 @@ choose_backup_menu_item() {
         page=("${@:offset+1:page_size}")
         page_count=${#page[@]}
         if ((has_done)); then
-            page=("Готово" "${page[@]}")
+            page=("${MSG[common.done]}" "${page[@]}")
         fi
         previous_index=-1
         next_index=-1
         if ((offset > 0)); then
             previous_index=${#page[@]}
-            page+=("Предыдущая страница")
+            page+=("${MSG[common.previous_page]}")
         fi
         if ((offset + page_count < $#)); then
             next_index=${#page[@]}
-            page+=("Следующая страница")
+            page+=("${MSG[common.next_page]}")
         fi
-        ((has_done)) || page+=("Отмена")
+        ((has_done)) || page+=("${MSG[common.cancel]}")
         vertical_menu "current" 2 12 5 "${menu_options[@]}" "${page[@]}"
         choice=$?
         if ((has_done && choice == 0)); then
@@ -4472,7 +4433,10 @@ choose_backup_menu_item() {
 backup_list_remote_summary() {
     local list_file="$1" format="${2:-summary}"
 
-    awk -F';' -v default_remote="${rclone_remote//\\/\\\\}" -v format="$format" '
+    # В режиме names возвращаем имена rclone без подписей для последующего выбора.
+    awk -F';' -v default_remote="${rclone_remote//\\/\\\\}" -v format="$format" \
+        -v no_objects="${MSG[backup.list.no_objects]}" -v no_default="${MSG[backup.list.no_default]}" \
+        -v default_label="${MSG[backup.list.default_remote]}" '
         /^[[:space:]]*(#|$)/ || $1 == "" || $2 == "" { next }
         {
             remote = $5 ""
@@ -4495,13 +4459,13 @@ backup_list_remote_summary() {
                 exit
             }
             if (!count) {
-                print "нет объектов"
+                print no_objects
                 exit
             }
             for (i = 1; i <= count; i++) {
                 remote = remotes[i]
                 if (uses_default && remote == (default_remote "")) {
-                    remote = (remote == "" ? "по умолчанию не задано" : remote " по умолчанию")
+                    remote = (remote == "" ? no_default : sprintf(default_label, remote))
                 }
                 if (format == "labels") {
                     print remote
@@ -4525,40 +4489,44 @@ select_backup_list() {
             list_name="${list_file##*/}"
             # Основной список может иметь то же имя в другом каталоге.
             if [[ "$list_name" == "$first_list_name" ]] && ((${#list_menu[@]} > 0)); then
-                list_menu[0]+=" (основной)"
+                list_menu[0]+=" (${MSG[backup.list.main]})"
             fi
             case "$list_name" in
                 default=*|nomouse) list_name="'$list_name'" ;;
             esac
             if ! remote_summary="$(backup_list_remote_summary "$list_file" 2>/dev/null)"; then
-                remote_summary="подключения недоступны"
+                remote_summary="${MSG[backup.list.remotes_unavailable]}"
             fi
             list_menu+=("$list_name ($remote_summary)")
         done
-        echo "Выберите файл списка архивации."
+        printf '%s\n' "${MSG[backup.list.choose_list]}"
         choose_backup_menu_item list_choice "${list_menu[@]}" || return 1
     fi
     selected_list_ref="${backup_lists[list_choice]:-}"
     if [[ ! -f "$selected_list_ref" || ! -r "$selected_list_ref" ]]; then
-        echo "Файл списка архивации недоступен."
+        printf -- "${MSG[common.file_unavailable]}\n" "$LRED${selected_list_ref:-$backupall2}$WHITE" >&2
         return 1
     fi
 }
 
 select_backup_remote() {
     local result_var="$1"
-    local mode="$2" allowed_remotes="${3:-}" remotes_output remote remote_choice=0
+    local mode="$2" allowed_remotes="${3:-}" remotes_output remote remote_label remote_choice=0
     local -a remotes=() remote_menu=()
 
-    if ! remotes_output="$(rclone listremotes 2>/dev/null)" || [[ -z "$remotes_output" ]]; then
-        echo "Нет доступных подключений rclone."
-        [[ "$mode" == update ]] || return 1
+    if ! remotes_output="$(rclone listremotes 2>/dev/null)"; then
+        printf '%s\n' "${MSG[backup.list_failed]}" >&2
+        return 1
+    elif [[ -z "$remotes_output" ]]; then
+        printf '%s\n' "${MSG[backup.no_remotes]}"
+        [[ "$mode" == update && -n "$rclone_remote" ]] || return 1
         remotes=("$rclone_remote")
-        remote_menu=("Записать подключение по умолчанию ${rclone_remote}")
+        printf -v remote_label -- "${MSG[backup.list.use_default]}" "$rclone_remote"
+        remote_menu=("$remote_label")
     else
         if [[ "$mode" == archive ]]; then
             remotes=("")
-            remote_menu=("По настройкам из файла")
+            remote_menu=("${MSG[backup.list.use_list]}")
         fi
         while IFS= read -r remote; do
             remote="${remote%:}"
@@ -4566,11 +4534,12 @@ select_backup_remote() {
                 continue
             fi
             remotes+=("$remote")
-            remote_menu+=("Использовать $remote")
+            printf -v remote_label -- "${MSG[backup.list.use_remote]}" "$remote"
+            remote_menu+=("$remote_label")
         done <<< "$remotes_output"
     fi
     if ((${#remote_menu[@]} == 0)); then
-        echo "Подключения из списка отсутствуют в настройках rclone."
+        printf '%s\n' "${MSG[backup.list.no_matching_remotes]}" >&2
         return 1
     fi
     choose_backup_menu_item remote_choice "${remote_menu[@]}" || return 1
@@ -4603,7 +4572,7 @@ new_site_backup_list_label() {
     local -a remote_labels
 
     if ! remote_output="$(backup_list_remote_summary "$list_file" labels 2>/dev/null)"; then
-        remote_output="подключения недоступны"
+        remote_output="${MSG[backup.list.remotes_unavailable]}"
     fi
     mapfile -t remote_labels <<< "$remote_output"
 
@@ -4755,8 +4724,8 @@ backup_all_from_menu() {
     local selected_list backup_remote=""
 
     select_backup_list selected_list || return 1
-    printf 'Список архивации: %b%s%b\n' "$YELLOW" "$selected_list" "$WHITE"
-    echo "Выберите подключение для этой выгрузки."
+    printf -- "${MSG[backup.list_found]}\n" "$YELLOW$selected_list$WHITE"
+    printf '%s\n' "${MSG[backup.list.choose_upload]}"
     select_backup_remote backup_remote archive || return 1
     backupall all "$selected_list" "$backup_remote"
 }
@@ -4765,17 +4734,17 @@ assign_backup_list_remote_from_menu() {
     local selected_list selected_remote=""
 
     select_backup_list selected_list || return 1
-    printf 'Выберите подключение для всех объектов списка %b%s%b.\n' "$YELLOW" "${selected_list##*/}" "$WHITE"
+    printf -- "${MSG[backup.list.choose_all]}\n" "$YELLOW${selected_list##*/}$WHITE"
     select_backup_remote selected_remote assign || return 1
     offer_backup_list_remote_update "$selected_list" "$selected_remote"
 }
 
+RISH_HOME="$SCRIPT_DIR" rish_load_messages backup || exit 1
 if [[ "$BACKUP_NEW_SITE_MODE" == 1 ]]; then
     offer_new_site_backup
     exit 0
 fi
 
-RISH_HOME="$SCRIPT_DIR" rish_load_messages backup || exit 1
 if [[ -n "$BACKUP_REMOTE_MENU_MODE" ]]; then
     restore_backup_menu "$BACKUP_REMOTE_MENU_MODE" "${2:-}"
     exit $?
