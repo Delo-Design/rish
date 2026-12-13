@@ -1506,17 +1506,17 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
 
   STEP=5500
   if ! check_step "$STEP"; then
-    echo -e "Конфигурирование сервера ${GREEN}завершено${WHITE}."
+    printf -- "${MSG[installer.finish.setup]}\n" "$GREEN" "$WHITE"
     echo
-    echo -e "Введите ${GREEN}mc${WHITE}, чтобы запустить Midnight Commander."
-    echo -e "Затем нажмите ${GREEN}F2${WHITE}, чтобы открыть меню RISH и выбрать нужное действие."
+    printf -- "${MSG[installer.finish.mc]}\n" "${GREEN}mc${WHITE}"
+    printf -- "${MSG[installer.finish.menu]}\n" "${GREEN}F2${WHITE}"
     echo
     if ! grep -q "MYSQLPASS" ~/.bashrc; then
       # Устанавливаем признак выполненной настройки сервера
       echo "export MYSQLPASS="${SCRIPTVERSION} >>~/.bashrc
       export MYSQLPASS=${SCRIPTVERSION}
     fi
-    vertical_menu "current" 2 0 5 "Нажмите Enter"
+    vertical_menu current 2 0 5 "${MSG[common.press_enter]}"
     mark_step_completed "$STEP"
   fi
 

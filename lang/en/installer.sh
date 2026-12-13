@@ -111,3 +111,7 @@ MSG[installer.restart.running]='The %s service is already running. No restart is
 MSG[installer.restart.starting]='The %s service is not running. Starting it now.'
 MSG[installer.restart.inactive]='The start command succeeded, but the %s service is not running.'
 MSG[installer.restart.started]='The %s service has started.'
+
+MSG[installer.finish.setup]='Server setup is %scomplete%s.'
+MSG[installer.finish.mc]='Type %s to start Midnight Commander.'
+MSG[installer.finish.menu]='Then press %s to open the RISH menu and choose an action.'

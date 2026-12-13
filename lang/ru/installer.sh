@@ -111,3 +111,7 @@ MSG[installer.restart.running]='Служба %s уже работает. Пер�
 MSG[installer.restart.starting]='Служба %s сейчас не работает. Запускаем её.'
 MSG[installer.restart.inactive]='Команда запуска выполнена, но служба %s не работает.'
 MSG[installer.restart.started]='Служба %s запущена.'
+
+MSG[installer.finish.setup]='Настройка сервера %sзавершена%s.'
+MSG[installer.finish.mc]='Введите %s, чтобы запустить Midnight Commander.'
+MSG[installer.finish.menu]='Затем нажмите %s, чтобы открыть меню RISH и выбрать нужное действие.'
