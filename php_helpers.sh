@@ -272,10 +272,7 @@ write_php_fpm_systemd_conf() {
   fi
 
   if [[ -n "$backup_file" ]]; then
-    # postupdate.sh и rish_check.sh вызывают функцию без каталогов переводов.
-    local custom_message="${2:-В %s обнаружены нестандартные настройки.}"
-    local backup_message="${3:-Резервная копия: %s}"
-    local review_message="${4:-После обновления проверьте резервную копию и вручную верните необходимые параметры.}"
+    local custom_message="$2" backup_message="$3" review_message="$4"
     local yellow white
     printf -v yellow '%b' "${YELLOW:-}"
     printf -v white '%b' "${WHITE:-}"

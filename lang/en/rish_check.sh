@@ -22,18 +22,8 @@ MSG[check.verify_hosts]='Could not verify the site domains in /etc/hosts after t
 MSG[check.repair_hostname]='Could not fix the hostname and its entry in /etc/hosts.'
 
 # Web server and file checks
-MSG[check.web.rollback_failed]='  Could not restore the previous local.conf for %s.'
-MSG[check.web.rollback_reload_failed]='  Restored local.conf for %s, but systemd could not reload its configuration.'
-MSG[check.web.rollback_start_failed]='  Could not start %s after rollback.'
-MSG[check.web.rollback_started]='  Restored the previous configuration for %s and started the service again.'
-MSG[check.web.rollback_done]='  Restored the previous configuration for %s.'
 MSG[check.web.fpm_restart]='The %s settings have changed. Restarting affected versions.'
 MSG[check.web.fpm_binary_missing]='  Could not find the %s executable at %s.'
-MSG[check.web.fpm_invalid]='  Did not restart %s because of a configuration error.'
-MSG[check.web.fpm_restarted]='  Restarted %s.'
-MSG[check.web.fpm_cleanup_failed]='  Restarted %s, but could not delete the temporary rollback file.'
-MSG[check.web.fpm_restart_failed]='  Could not restart %s.'
-MSG[check.web.fpm_rollback]='  Restoring the previous systemd configuration for %s.'
 
 MSG[check.web.apache_apply]='The %s settings have changed. Applying them without taking sites offline…'
 MSG[check.web.apache_changed]='The %s settings have changed.'

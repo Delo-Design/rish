@@ -307,3 +307,17 @@ MSG[common.logrotate.daily_missing]='The %s script is missing from the daily sch
 MSG[common.logrotate.daily]='System log rotation verified. The %s service runs %s daily.'
 MSG[common.logrotate.no_scheduler]='Could not find the %s timer or an executable %s script to run logrotate.'
 MSG[common.logrotate.failed]='Could not verify system log rotation.'
+
+MSG[common.fpm.rollback_failed]='  Could not restore the previous local.conf for %s.'
+MSG[common.fpm.rollback_reload_failed]='  Restored local.conf for %s, but systemd could not reload its configuration.'
+MSG[common.fpm.rollback_start_failed]='  Could not start %s after rollback.'
+MSG[common.fpm.rollback_started]='  Restored the previous configuration for %s and started the service again.'
+MSG[common.fpm.rollback_done]='  Restored the previous configuration for %s.'
+MSG[common.fpm.invalid]='  Did not restart %s because of a configuration error.'
+MSG[common.fpm.restarted]='  Restarted %s.'
+MSG[common.fpm.cleanup_failed]='  Restarted %s, but could not delete the temporary rollback file.'
+MSG[common.fpm.restart_failed]='  Could not restart %s.'
+MSG[common.fpm.rollback]='  Restoring the previous systemd configuration for %s.'
+
+MSG[common.cron.restrict]='Restricting management of user cron jobs to %s.'
+MSG[common.cron.failed]='Could not configure %s.'

@@ -22,18 +22,8 @@ MSG[check.verify_hosts]='Не удалось проверить домены с�
 MSG[check.repair_hostname]='Не удалось исправить имя сервера и его запись в /etc/hosts.'
 
 # Web server and file checks
-MSG[check.web.rollback_failed]='  Для %s не удалось восстановить предыдущий local.conf.'
-MSG[check.web.rollback_reload_failed]='  Для %s восстановлен local.conf, но systemd не перечитал конфигурацию.'
-MSG[check.web.rollback_start_failed]='  Не удалось запустить %s после отката.'
-MSG[check.web.rollback_started]='  Для %s восстановлена предыдущая конфигурация, сервис снова запущен.'
-MSG[check.web.rollback_done]='  Для %s восстановлена предыдущая конфигурация.'
 MSG[check.web.fpm_restart]='Изменены настройки %s. Перезапускаем затронутые версии.'
 MSG[check.web.fpm_binary_missing]='  Для %s не найден исполняемый файл %s.'
-MSG[check.web.fpm_invalid]='  Сервис %s не перезапущен из-за ошибки конфигурации.'
-MSG[check.web.fpm_restarted]='  Сервис %s перезапущен.'
-MSG[check.web.fpm_cleanup_failed]='  Сервис %s перезапущен, но не удалось удалить временный файл отката.'
-MSG[check.web.fpm_restart_failed]='  Не удалось перезапустить %s.'
-MSG[check.web.fpm_rollback]='  Восстанавливаем предыдущую конфигурацию systemd для %s.'
 
 MSG[check.web.apache_apply]='Настройки %s изменены. Применяем их без остановки сайтов…'
 MSG[check.web.apache_changed]='Настройки %s изменены.'

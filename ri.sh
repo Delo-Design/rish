@@ -751,11 +751,11 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
 
   STEP=1200
   if ! check_step "$STEP"; then
-    echo "Разрешаем управление пользовательским CRON только пользователю root."
+    printf -- "${MSG[common.cron.restrict]}\n" "${YELLOW}root${WHITE}"
     if configure_cron_allow; then
       mark_step_completed "$STEP"
     else
-      echo -e "Не удалось настроить ${RED}/etc/cron.allow${WHITE}."
+      printf -- "${MSG[common.cron.failed]}\n" "$RED$RISH_CRON_ALLOW_FILE$WHITE"
       RemoveRim
       exit 1
     fi

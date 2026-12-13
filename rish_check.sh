@@ -152,22 +152,22 @@ rollback_php_fpm_check_change() {
   local restart_service="$2"
 
   if ! rollback_php_fpm_systemd_conf "$php_version"; then
-    log_msg check.web.rollback_failed "${RED}${php_version}-php-fpm${WHITE}"
+    log_msg common.fpm.rollback_failed "${RED}${php_version}-php-fpm${WHITE}"
     return 1
   fi
   if ! systemctl daemon-reload; then
-    log_msg check.web.rollback_reload_failed "${RED}${php_version}-php-fpm${WHITE}"
+    log_msg common.fpm.rollback_reload_failed "${RED}${php_version}-php-fpm${WHITE}"
     return 1
   fi
 
   if [[ "$restart_service" -eq 1 ]]; then
     if ! systemctl restart "${php_version}-php-fpm"; then
-      log_msg check.web.rollback_start_failed "${RED}${php_version}-php-fpm${WHITE}"
+      log_msg common.fpm.rollback_start_failed "${RED}${php_version}-php-fpm${WHITE}"
       return 1
     fi
-    log_msg check.web.rollback_started "${YELLOW}${php_version}-php-fpm${WHITE}"
+    log_msg common.fpm.rollback_started "${YELLOW}${php_version}-php-fpm${WHITE}"
   else
-    log_msg check.web.rollback_done "${YELLOW}${php_version}-php-fpm${WHITE}"
+    log_msg common.fpm.rollback_done "${YELLOW}${php_version}-php-fpm${WHITE}"
   fi
 }
 
@@ -208,7 +208,7 @@ restart_required_php_fpm() {
 
     output="$("$fpm_binary" -t 2>&1)"
     if [[ "$?" -ne 0 ]]; then
-      log_msg check.web.fpm_invalid "${RED}${php_version}-php-fpm${WHITE}"
+      log_msg common.fpm.invalid "${RED}${php_version}-php-fpm${WHITE}"
       printf '%s\n' "$output"
       if php_fpm_systemd_rollback_is_prepared "$php_version"; then
         rollback_php_fpm_check_change "$php_version" 0 || status=1
@@ -219,15 +219,15 @@ restart_required_php_fpm() {
 
     if systemctl restart "${php_version}-php-fpm"; then
       if commit_php_fpm_systemd_conf "$php_version"; then
-        log_msg check.web.fpm_restarted "${GREEN}${php_version}-php-fpm${WHITE}"
+        log_msg common.fpm.restarted "${GREEN}${php_version}-php-fpm${WHITE}"
       else
-        log_msg check.web.fpm_cleanup_failed "${YELLOW}${php_version}-php-fpm${WHITE}"
+        log_msg common.fpm.cleanup_failed "${YELLOW}${php_version}-php-fpm${WHITE}"
         status=1
       fi
     else
-      log_msg check.web.fpm_restart_failed "${RED}${php_version}-php-fpm${WHITE}"
+      log_msg common.fpm.restart_failed "${RED}${php_version}-php-fpm${WHITE}"
       if php_fpm_systemd_rollback_is_prepared "$php_version"; then
-        log_msg check.web.fpm_rollback "${YELLOW}${php_version}-php-fpm${WHITE}"
+        log_msg common.fpm.rollback "${YELLOW}${php_version}-php-fpm${WHITE}"
         rollback_php_fpm_check_change "$php_version" 1 || status=1
       fi
       status=1
@@ -1695,7 +1695,7 @@ apply_fix() {
       write_httpd_tmpfiles_override || return 1
       ;;
     fix_cron_allow)
-      configure_cron_allow "${MSG[common.symlink_forbidden]}" "${MSG[common.regular_file_required]}" || return 1
+      configure_cron_allow || return 1
       ;;
     fix_sftp_security)
       configure_ssh_password_authentication "$fix_arg" || return 1

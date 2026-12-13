@@ -307,3 +307,17 @@ MSG[common.logrotate.daily_missing]='Скрипт %s не включён в еж
 MSG[common.logrotate.daily]='Ротация системных журналов проверена. Служба %s ежедневно запускает %s.'
 MSG[common.logrotate.no_scheduler]='Для запуска logrotate нет ни таймера %s, ни исполняемого скрипта %s.'
 MSG[common.logrotate.failed]='Не удалось проверить ротацию системных журналов.'
+
+MSG[common.fpm.rollback_failed]='  Для %s не удалось восстановить предыдущий local.conf.'
+MSG[common.fpm.rollback_reload_failed]='  Для %s восстановлен local.conf, но systemd не перечитал конфигурацию.'
+MSG[common.fpm.rollback_start_failed]='  Не удалось запустить %s после отката.'
+MSG[common.fpm.rollback_started]='  Для %s восстановлена предыдущая конфигурация, сервис снова запущен.'
+MSG[common.fpm.rollback_done]='  Для %s восстановлена предыдущая конфигурация.'
+MSG[common.fpm.invalid]='  Сервис %s не перезапущен из-за ошибки конфигурации.'
+MSG[common.fpm.restarted]='  Сервис %s перезапущен.'
+MSG[common.fpm.cleanup_failed]='  Сервис %s перезапущен, но не удалось удалить временный файл отката.'
+MSG[common.fpm.restart_failed]='  Не удалось перезапустить %s.'
+MSG[common.fpm.rollback]='  Восстанавливаем предыдущую конфигурацию systemd для %s.'
+
+MSG[common.cron.restrict]='Оставляем право управлять заданиями CRON только пользователю %s.'
+MSG[common.cron.failed]='Не удалось настроить %s.'

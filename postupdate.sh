@@ -167,24 +167,25 @@ configure_httpd_tmpfiles_override() {
 rollback_php_fpm_hardening_update() {
   local php_version="$1"
   local restart_service="$2"
+  local service="${php_version}-php-fpm"
 
   if ! rollback_php_fpm_systemd_conf "$php_version"; then
-    echo -e "  ${RED}${php_version}-php-fpm${WHITE}: не удалось восстановить предыдущий local.conf"
+    printf -- "${MSG[common.fpm.rollback_failed]}\n" "$RED$service$WHITE"
     return 1
   fi
   if ! systemctl daemon-reload; then
-    echo -e "  ${RED}${php_version}-php-fpm${WHITE}: local.conf восстановлен, но systemd не перечитал конфигурацию"
+    printf -- "${MSG[common.fpm.rollback_reload_failed]}\n" "$RED$service$WHITE"
     return 1
   fi
 
   if [[ "$restart_service" -eq 1 ]]; then
-    if ! systemctl restart "${php_version}-php-fpm"; then
-      echo -e "  ${RED}${php_version}-php-fpm${WHITE}: не удалось запустить сервис после отката"
+    if ! systemctl restart "$service"; then
+      printf -- "${MSG[common.fpm.rollback_start_failed]}\n" "$RED$service$WHITE"
       return 1
     fi
-    echo -e "  ${YELLOW}${php_version}-php-fpm${WHITE}: предыдущая конфигурация восстановлена, сервис снова запущен"
+    printf -- "${MSG[common.fpm.rollback_started]}\n" "$YELLOW$service$WHITE"
   else
-    echo -e "  ${YELLOW}${php_version}-php-fpm${WHITE}: предыдущая конфигурация восстановлена"
+    printf -- "${MSG[common.fpm.rollback_done]}\n" "$YELLOW$service$WHITE"
   fi
 }
 
@@ -280,42 +281,41 @@ if ! check_step "$STEP"; then
   if [[ "${#php_fpm_hardening_pending_versions[@]}" -eq 0 ]]; then
     mark_step_completed "$STEP"
   else
-    echo
-    echo -e "${GREEN}PHP-FPM${WHITE} — усиление изоляции"
-    echo
-    echo "PHP-процессы потеряют доступ к /home, /root, /run/user, обычным устройствам"
-    echo "и возможностям повышения привилегий через SUID/SGID."
-    echo "Каталоги сайтов RISH в /var/www останутся доступны."
-    echo
-    echo -e "Для применения настроек потребуется последовательный ${YELLOW}перезапуск PHP-FPM${WHITE}."
-    echo "Применить защиту сейчас?"
+    RISH_HOME=/root/rish rish_load_messages php_install || exit 1
+    printf "\n${MSG[postupdate.fpm.title]}\n\n" "${GREEN}PHP-FPM${WHITE}"
+    printf -- "${MSG[postupdate.fpm.access]}\n" '/home, /root, /run/user'
+    printf -- "${MSG[postupdate.fpm.privileges]}\n" 'SUID/SGID'
+    printf -- "${MSG[postupdate.fpm.sites]}\n\n" /var/www
+    printf -- "${MSG[postupdate.fpm.restart]}\n" "${YELLOW}PHP-FPM${WHITE}"
+    printf '%s\n' "${MSG[postupdate.fpm.confirm]}"
 
-    if vertical_menu "current" 2 0 13 "Да" "Нет"; then
+    if vertical_menu "current" 2 0 13 "${MSG[common.yes]}" "${MSG[common.no]}"; then
       php_fpm_hardening_failed=0
-      echo
-      echo "Применение защиты:"
+      printf '\n%s\n' "${MSG[postupdate.fpm.applying]}"
 
       for php_fpm_hardening_version in "${php_fpm_hardening_pending_versions[@]}"; do
+        php_fpm_service="${php_fpm_hardening_version}-php-fpm"
         php_fpm_hardening_was_active=0
-        if systemctl is-active --quiet "${php_fpm_hardening_version}-php-fpm"; then
+        if systemctl is-active --quiet "$php_fpm_service"; then
           php_fpm_hardening_was_active=1
         fi
 
-        if ! write_php_fpm_systemd_conf "$php_fpm_hardening_version"; then
-          echo -e "  ${RED}${php_fpm_hardening_version}-php-fpm${WHITE}: не удалось записать systemd-настройки"
+        if ! write_php_fpm_systemd_conf "$php_fpm_hardening_version" "${MSG[php.install.config.custom]}" \
+          "${MSG[common.backup_file]}" "${MSG[php.install.config.review_backup]}"; then
+          printf "  ${MSG[php.install.fpm.write_failed]}\n" "$RED$php_fpm_service$WHITE"
           php_fpm_hardening_failed=1
           continue
         fi
 
         if ! systemctl daemon-reload; then
-          echo -e "  ${RED}${php_fpm_hardening_version}-php-fpm${WHITE}: systemd не перечитал новую конфигурацию"
+          printf "  ${MSG[php.install.fpm.reload_failed]}\n" "$RED$php_fpm_service$WHITE"
           rollback_php_fpm_hardening_update "$php_fpm_hardening_version" 0
           php_fpm_hardening_failed=1
           continue
         fi
 
         if ! php_fpm_systemd_security_is_effective "$php_fpm_hardening_version"; then
-          echo -e "  ${RED}${php_fpm_hardening_version}-php-fpm${WHITE}: systemd не применил ожидаемые параметры защиты"
+          printf "  ${MSG[php.install.fpm.security_failed]}\n" "$RED$php_fpm_service$WHITE"
           rollback_php_fpm_hardening_update "$php_fpm_hardening_version" 0
           php_fpm_hardening_failed=1
           continue
@@ -327,46 +327,44 @@ if ! check_step "$STEP"; then
           [[ -z "$php_fpm_hardening_test_output" ]] || printf '%s\n' "$php_fpm_hardening_test_output"
         else
           [[ -z "$php_fpm_hardening_test_output" ]] || printf '%s\n' "$php_fpm_hardening_test_output"
-          echo -e "  ${RED}${php_fpm_hardening_version}-php-fpm${WHITE}: конфигурация PHP-FPM содержит ошибку, сервис не перезапущен"
+          printf -- "${MSG[common.fpm.invalid]}\n" "$RED$php_fpm_service$WHITE"
           rollback_php_fpm_hardening_update "$php_fpm_hardening_version" 0
           php_fpm_hardening_failed=1
           continue
         fi
 
         if [[ "$php_fpm_hardening_was_active" -eq 1 ]]; then
-          if systemctl restart "${php_fpm_hardening_version}-php-fpm"; then
+          if systemctl restart "$php_fpm_service"; then
             if ! commit_php_fpm_systemd_conf "$php_fpm_hardening_version"; then
-              echo -e "  ${YELLOW}${php_fpm_hardening_version}-php-fpm${WHITE}: защита применена, но временный rollback-файл не удалён"
+              printf -- "${MSG[common.fpm.cleanup_failed]}\n" "$YELLOW$php_fpm_service$WHITE"
               php_fpm_hardening_failed=1
               continue
             fi
-            echo -e "  ${GREEN}${php_fpm_hardening_version}-php-fpm${WHITE}: защита применена, сервис перезапущен"
+            printf -- "${MSG[common.fpm.restarted]}\n" "$GREEN$php_fpm_service$WHITE"
           else
-            echo -e "  ${RED}${php_fpm_hardening_version}-php-fpm${WHITE}: ошибка перезапуска, выполняем откат"
+            printf -- "${MSG[common.fpm.restart_failed]}\n" "$RED$php_fpm_service$WHITE"
+            printf -- "${MSG[common.fpm.rollback]}\n" "$YELLOW$php_fpm_service$WHITE"
             rollback_php_fpm_hardening_update "$php_fpm_hardening_version" 1
             php_fpm_hardening_failed=1
           fi
         else
           if ! commit_php_fpm_systemd_conf "$php_fpm_hardening_version"; then
-            echo -e "  ${YELLOW}${php_fpm_hardening_version}-php-fpm${WHITE}: защита записана, но временный rollback-файл не удалён"
+            printf -- "${MSG[postupdate.fpm.cleanup_pending]}\n" "$YELLOW$php_fpm_service$WHITE"
             php_fpm_hardening_failed=1
             continue
           fi
-          echo -e "  ${YELLOW}${php_fpm_hardening_version}-php-fpm${WHITE}: сервис не запущен, защита применится при следующем запуске"
+          printf -- "${MSG[postupdate.fpm.inactive]}\n" "$YELLOW$php_fpm_service$WHITE"
         fi
       done
 
       if [[ "$php_fpm_hardening_failed" -eq 0 ]]; then
-        echo
-        echo -e "Защита PHP-FPM ${GREEN}применена${WHITE}."
+        printf '\n%s\n' "${MSG[postupdate.fpm.done]}"
         mark_step_completed "$STEP"
       else
-        echo
-        echo -e "${YELLOW}Защита применена не полностью. Шаг будет повторен при следующем обновлении RISH.${WHITE}"
+        printf '\n%s\n' "${MSG[postupdate.fpm.partial]}"
       fi
     else
-      echo
-      echo -e "${YELLOW}Защита PHP-FPM не применена. Шаг будет предложен при следующем обновлении RISH.${WHITE}"
+      printf '\n%s\n' "${MSG[postupdate.fpm.skipped]}"
     fi
   fi
 fi
@@ -376,15 +374,14 @@ if ! check_step "$STEP"; then
   if cron_allow_is_secure; then
     mark_step_completed "$STEP"
   else
-    echo
-    echo -e "${GREEN}CRON${WHITE} — ограничение доступа"
-    echo
-    echo -e "Теперь управление пользовательским CRON разрешено только пользователю ${YELLOW}root${WHITE}."
+    printf "\n${MSG[postupdate.cron_access.title]}\n\n" "${GREEN}CRON${WHITE}"
+    printf -- "${MSG[common.cron.restrict]}\n" "${YELLOW}root${WHITE}"
     if configure_cron_allow; then
-      echo -e "Файл ${YELLOW}/etc/cron.allow${WHITE} настроен."
+      printf -- "${MSG[postupdate.cron_access.configured]}\n" "$GREEN$RISH_CRON_ALLOW_FILE$WHITE"
       mark_step_completed "$STEP"
     else
-      echo -e "${YELLOW}Не удалось настроить /etc/cron.allow. Шаг будет повторен при следующем обновлении RISH.${WHITE}"
+      printf -- "${MSG[common.cron.failed]}\n" "$YELLOW$RISH_CRON_ALLOW_FILE$WHITE"
+      printf '%s\n' "${MSG[postupdate.cron_access.retry]}"
     fi
   fi
 fi
