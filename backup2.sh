@@ -4515,7 +4515,7 @@ if [[ -n "$BACKUP_REMOTE_MENU_MODE" ]]; then
 fi
 
 show_backup_overview() {
-    local minute hour cron_command="/root/rish/backup2.sh auto"
+    local cron_command="/root/rish/backup2.sh auto"
 
     if ((local_remote_ready)); then
         printf -- "${MSG[backup.remote_ready]}\n" "$GREEN$rclone_remote$WHITE"
@@ -4548,16 +4548,19 @@ show_backup_overview() {
     elif crontab -l 2>/dev/null | grep -E '^[^#]*[[:space:]]/root/rish/backup2\.sh[[:space:]]+(--no-dereference[[:space:]]+)?auto([[:space:]]|$)' >/dev/null; then
         printf -- "${MSG[backup.cron_found]}\n" "$GREEN$cron_command$WHITE"
     else
-        minute=$(shuf -i 0-59 -n 1)
-        hour=$(shuf -i 1-5 -n 1)
+        if [[ -z "$suggested_cron_time" ]]; then
+            printf -v suggested_cron_time '%02d %s' "$(shuf -i 0-59 -n 1)" "$(shuf -i 1-5 -n 1)"
+        fi
         printf '%s\n' "${MSG[backup.cron_setup]}"
-        printf '  %02d %s * * * %s >/dev/null 2>&1\n' "$minute" "$hour" "$cron_command"
+        printf '  %s * * * %s >/dev/null 2>&1\n' "$suggested_cron_time" "$cron_command"
     fi
     show_enabled_backup_objects
     echo
 }
 
 show_overview=1
+suggested_cron_time=""
+site_added_message=""
 while true; do
     local_has_list=0
     local_remote_ready=0
@@ -4582,6 +4585,10 @@ while true; do
     fi
     if ((show_overview)); then
         show_backup_overview
+        if [[ -n "$site_added_message" ]]; then
+            printf '%s\n' "$site_added_message"
+            site_added_message=""
+        fi
         show_overview=0
     fi
 
@@ -4650,7 +4657,13 @@ while true; do
         break
     fi
     case "${menu_actions[$choice]}" in
-        add_current_site) add_current_backup_site ;;
+        add_current_site)
+            # Подтверждение выводим под обновлённой таблицей. Ошибки остаются в stderr.
+            if site_added_message=$(add_current_backup_site); then
+                clear
+                show_overview=1
+            fi
+            ;;
         backup_selected) backup_selected_object ;;
         backup_all) backup_all_from_menu ;;
         restore) restore_backup_menu ;;
