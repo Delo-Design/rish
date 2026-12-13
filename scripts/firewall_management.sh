@@ -5855,12 +5855,14 @@ PY
 # Read a fixed tail snapshot, not the whole log. Bound bytes as well as line count.
 rish_fw_access_stats() (
   local work
-  work=$(mktemp -d) || return 1
+  work=$(mktemp -d) || { rish_fw_error "${MSG[common.temp_dir_failed]}"; return 1; }
   trap 'rm -rf -- "$work"' EXIT
   rish_fw_whitelist_read "$work/whitelist" || return 1
-  python3 - "$@" "$work/whitelist" <<'PY'
+  python3 - "$@" "$work/whitelist" "${MSG[firewall.access.limits]}" "${MSG[firewall.access.regular_file]}" \
+    "${MSG[firewall.access.log_changed]}" "${MSG[firewall.access.log_shrunk]}" "${MSG[firewall.access.read_failed]}" <<'PY'
 import bisect, collections, datetime, ipaddress, json, os, re, stat, sys, unicodedata
-path, site, lines, top, output, whitelist_path = sys.argv[1:]
+(path, site, lines, top, output, whitelist_path, limits, regular_file,
+ log_changed, log_shrunk, read_failed) = sys.argv[1:]
 with open(whitelist_path, encoding='utf-8') as handle:
     whitelist = [str(ipaddress.ip_network(line.strip())) for line in handle if line.strip()]
 protected = {}
@@ -5919,12 +5921,12 @@ def parse(line):
 try:
     lines, top = int(lines), int(top)
     if not 1 <= lines <= 200000 or not 1 <= top <= 200:
-        raise ValueError('число строк должно быть 1–200000, число IP — 1–200')
+        raise ValueError(limits)
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
     with os.fdopen(fd, 'rb') as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError('требуется обычный файл access-log')
+            raise ValueError(regular_file)
         position, size = info.st_size, info.st_size
         chunks, newline_count, received = [], 0, 0
         byte_limit = 32 * 1024 * 1024
@@ -5934,12 +5936,12 @@ try:
             handle.seek(position)
             chunk = handle.read(length)
             if len(chunk) != length:
-                raise ValueError('лог изменился во время чтения; повторите анализ')
+                raise ValueError(log_changed)
             chunks.append(chunk)
             newline_count += chunk.count(b'\n')
             received += length
         if os.fstat(handle.fileno()).st_size < size:
-            raise ValueError('лог уменьшился во время чтения; повторите анализ')
+            raise ValueError(log_shrunk)
     data = b''.join(reversed(chunks))
     del chunks
     selected = data.split(b'\n')
@@ -5990,19 +5992,31 @@ try:
     with open(output, 'w', encoding='utf-8') as handle:
         json.dump(result, handle, ensure_ascii=False)
 except (OSError, ValueError, UnicodeError) as error:
-    print('Не удалось прочитать access-log: %s.' % error, file=sys.stderr)
+    print(read_failed % error, file=sys.stderr)
     sys.exit(1)
 PY
 )
 
 rish_fw_access_export() (
   local work
-  work=$(mktemp -d) || return 1
+  local -a messages=(
+    "title=${MSG[firewall.menu.access]}" "log=${MSG[common.log]}" "period=${MSG[common.period]}"
+    "requests=${MSG[common.requests]}" "share=${MSG[common.share]}"
+    "root=${MSG[firewall.access.export_root]}" "permissions=${MSG[firewall.access.export_permissions]}"
+    "whitelist_changed=${MSG[firewall.access.whitelist_changed]}" "invalid_site=${MSG[firewall.access.invalid_site]}"
+    "summary=${MSG[firewall.access.export_summary]}" "edit=${MSG[firewall.access.export_edit]}"
+    "zones=${MSG[firewall.access.export_zones]}" "no_network=${MSG[firewall.access.no_network]}"
+    "unknown_asn=${MSG[firewall.access.unknown_asn]}" "unknown_country=${MSG[firewall.access.unknown_country]}"
+    "forbidden=${MSG[firewall.access.forbidden]}" "empty=${MSG[firewall.access.export_empty]}"
+    "failed=${MSG[firewall.access.export_failed]}"
+  )
+  work=$(mktemp -d) || { rish_fw_error "${MSG[common.temp_dir_failed]}"; return 1; }
   trap 'rm -rf -- "$work"' EXIT
   rish_fw_whitelist_read "$work/whitelist" || return 1
-  python3 - "$1" "$2" "${3:-/root}" "${RISH_FIREWALL_TEST_MODE:-0}" "$work/whitelist" <<'PY'
+  python3 - "$1" "$2" "${3:-/root}" "${RISH_FIREWALL_TEST_MODE:-0}" "$work/whitelist" "${messages[@]}" <<'PY'
 import datetime, ipaddress, json, os, re, stat, sys, tempfile, unicodedata
-source, ownership, directory, testing, whitelist_path = sys.argv[1:]
+source, ownership, directory, testing, whitelist_path, *messages = sys.argv[1:]
+msg = dict(item.split('=', 1) for item in messages)
 def clean(value):
     if not isinstance(value, str):
         return ''
@@ -6010,10 +6024,10 @@ def clean(value):
 path = None
 try:
     if testing != '1' and directory != '/root':
-        raise ValueError('экспорт разрешён только в /root')
+        raise ValueError(msg['root'] % '/root')
     info = os.lstat(directory)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-        raise ValueError('каталог экспорта должен принадлежать текущему пользователю и быть защищён от записи другими')
+        raise ValueError(msg['permissions'])
     with open(source, encoding='utf-8') as handle:
         stats = json.load(handle)
     with open(ownership, encoding='utf-8') as handle:
@@ -6021,29 +6035,30 @@ try:
     with open(whitelist_path, encoding='utf-8') as handle:
         whitelist = [str(ipaddress.ip_network(line.strip())) for line in handle if line.strip()]
     if stats.get('whitelist', []) != whitelist:
-        raise ValueError('белый список изменился; обновите анализ перед экспортом')
+        raise ValueError(msg['whitelist_changed'])
     site = stats['site']
     if len(site) > 253 or not re.fullmatch(r'([a-z0-9-]+\.)+[a-z0-9-]+', site):
-        raise ValueError('неверное имя сайта')
-    content = ['# Самые активные IP %s' % site, '# Лог: %s' % clean(stats['log']),
-               '# Период: %s — %s' % (clean(stats['period_start']), clean(stats['period_end'])),
-               '# Прочитано строк: %s; учтено: %s; не распознано: %s; исключено белым списком: %s' %
-               (stats['lines'], stats['parsed'], stats['skipped'], stats.get('excluded', 0)),
-               '# Перед импортом удалите ненужные адреса или закомментируйте их знаком #.',
-               '# Блокировка при импорте применяется в зонах выбранного списка.', '']
+        raise ValueError(msg['invalid_site'])
+    content = [
+        '# ' + msg['title'] % site,
+        '# %s: %s' % (msg['log'], clean(stats['log'])),
+        '# %s: %s — %s' % (msg['period'], clean(stats['period_start']), clean(stats['period_end'])),
+        '# ' + msg['summary'] % (stats['lines'], stats['parsed'], stats['skipped'], stats.get('excluded', 0)),
+        '# ' + msg['edit'], '# ' + msg['zones'], ''
+    ]
     count = 0
     for row in stats['rows']:
         ip = ipaddress.ip_address(row['ip'])
         item = owners.get(str(ip), {})
-        comment = 'запросов=%d; доля=%.2f%%; 4xx=%d; 5xx=%d; %s; %s; %s' % (
-            row['requests'], row['share'], row['errors4'], row['errors5'],
-            clean(item.get('organization') or item.get('name')) or 'нет данных о сети',
-            clean(item.get('asn')) or 'ASN неизвестен', clean(item.get('country')) or 'страна неизвестна')
+        comment = '%s=%d; %s=%.2f%%; 4xx=%d; 5xx=%d; %s; %s; %s' % (
+            msg['requests'], row['requests'], msg['share'], row['share'], row['errors4'], row['errors5'],
+            clean(item.get('organization') or item.get('name')) or msg['no_network'],
+            clean(item.get('asn')) or msg['unknown_asn'], clean(item.get('country')) or msg['unknown_country'])
         forbidden = ip.is_unspecified or ip in ipaddress.ip_network('127.0.0.0/8' if ip.version == 4 else '::1/128')
-        content.append(('# ' if forbidden else '') + str(ip) + ' # ' + comment + ('; запрещён текущим импортом' if forbidden else ''))
+        content.append(('# ' if forbidden else '') + str(ip) + ' # ' + comment + ('; ' + msg['forbidden'] if forbidden else ''))
         count += int(not forbidden)
     if count == 0:
-        raise ValueError('нет адресов, подходящих для импорта')
+        raise ValueError(msg['empty'])
     # mkstemp never overwrites an existing report and creates the file with mode 0600.
     # A full domain can be 253 bytes; keep the filename below filesystem limits.
     prefix = 'ipset-%s-%s-' % (site[:120], datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
@@ -6054,7 +6069,7 @@ try:
 except (OSError, ValueError, TypeError, KeyError) as error:
     if path:
         os.unlink(path)
-    print('Не удалось экспортировать IP: %s.' % error, file=sys.stderr)
+    print(msg['failed'] % error, file=sys.stderr)
     sys.exit(1)
 PY
 )
@@ -6062,10 +6077,20 @@ PY
 
 rish_fw_access_table() {
   local result line stage=0
+  local -a messages=(
+    "ban=${MSG[firewall.access.ban]}" "permanent=${MSG[firewall.access.permanent]}"
+    "temporary=${MSG[firewall.access.temporary]}" "unsaved=${MSG[firewall.access.unsaved]}"
+    "requests=${MSG[common.requests]}" "share=${MSG[common.share]}" "owner=${MSG[firewall.access.owner]}"
+    "summary=${MSG[firewall.access.summary]}" "counts=${MSG[firewall.access.counts]}"
+    "empty=${MSG[firewall.access.period_empty]}" "no_data=${MSG[common.no_data]}"
+    "limit=${MSG[firewall.access.byte_limit]}" "mib=${MSG[common.mib]}"
+  )
   RISH_FW_ACCESS_LABELS=(); RISH_FW_ACCESS_IPS=()
-  result=$(python3 - "$1" "$2" "$3" "$RISH_FW_GREEN" "$RISH_FW_YELLOW" "$RISH_FW_RESET" "${4:-}" "$RISH_FW_ZONE" <<'PY'
+  result=$(python3 - "$1" "$2" "$3" "$RISH_FW_GREEN" "$RISH_FW_YELLOW" "$RISH_FW_RESET" \
+    "${4:-}" "$RISH_FW_ZONE" "${messages[@]}" <<'PY'
 import bisect, datetime, ipaddress, json, sys
-source, ownership, columns, green, yellow, reset, coverage, zone = sys.argv[1:]
+source, ownership, columns, green, yellow, reset, coverage, zone, *messages = sys.argv[1:]
+msg = dict(item.split('=', 1) for item in messages)
 with open(source, encoding='utf-8') as handle:
     stats = json.load(handle)
 with open(ownership, encoding='utf-8') as handle:
@@ -6074,7 +6099,7 @@ try:
     with open(coverage, encoding='utf-8') as handle:
         bans = json.load(handle)
     if bans['zone'] != zone:
-        raise ValueError('снимок другой зоны')
+        raise ValueError()
     ranges = {}
     for kind in ('runtime', 'permanent', 'temporary'):
         for family in ('4', '6'):
@@ -6083,7 +6108,7 @@ try:
                 if (len(pair) != 2 or any(type(value) is not int for value in pair) or
                         not 0 <= pair[0] <= pair[1] < 2 ** (32 if family == '4' else 128) or
                         ends and pair[0] <= ends[-1]):
-                    raise ValueError('неверный диапазон блокировки')
+                    raise ValueError()
                 starts.append(pair[0]); ends.append(pair[1])
             ranges[(kind, family)] = (starts, ends)
 except (OSError, ValueError, KeyError, TypeError, UnicodeError):
@@ -6097,28 +6122,32 @@ def ban_status(address):
         index = bisect.bisect_right(starts, int(ip)) - 1
         return index >= 0 and int(ip) <= ends[index]
     if covered('runtime'):
-        return 'пост.' if covered('permanent') else 'не сохр.'
+        return msg['permanent'] if covered('permanent') else msg['unsaved']
     if covered('temporary'):
-        return 'врем.'
+        return msg['temporary']
     return '—'
 columns = max(30, int(columns) - 9)
 def clip(value, width):
     return value if len(value) <= width else value[:max(0, width - 1)] + '…'
-ip_width = min(max([len('IP')] + [len(row['ip']) for row in stats['rows']]), max(15, columns // 3))
-count_width = max([len('Запросов')] + [len(str(row['requests'])) for row in stats['rows']])
+def error_counts(row):
+    return '%s/%s' % (row['errors4'], row['errors5'])
+ip_width = max([len('IP')] + [len(row['ip']) for row in stats['rows']])
+ban_width = max(len(msg[key]) for key in ('ban', 'permanent', 'temporary', 'unsaved'))
+count_width = max([len(msg['requests'])] + [len(str(row['requests'])) for row in stats['rows']])
+share_width = max(6, len(msg['share']))
+error_width = max([9] + [len(error_counts(row)) for row in stats['rows']])
 errors = columns >= 79
 def render(ip, ban, requests, share, error, owner):
-    left = '%-*s │ %*s │ %6s' % (ip_width, clip(ip, ip_width), count_width, requests, share)
-    left = '%-8s │ ' % ban + left
+    left = '%-*s │ %-*s │ %*s │ %*s' % (ban_width, ban, ip_width, ip, count_width, requests, share_width, share)
     if errors:
-        left += ' │ %9s' % error
+        left += ' │ %*s' % (error_width, error)
     width = max(1, columns - len(left) - 3)
     return clip(left + ' │ ' + clip(owner, width), columns)
 def value(number):
     return green + str(number) + reset
 def period():
     if not stats['period_start'] or not stats['period_end']:
-        return 'нет запросов'
+        return msg['empty']
     months = {name: number for number, name in enumerate(('Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'), 1)}
     def moment(stamp):
         day, month, rest = stamp.split('/', 2)
@@ -6130,17 +6159,18 @@ def period():
     if first.date() == last.date():
         return first.strftime('%d.%m.%Y %H:%M:%S') + '–' + last.strftime('%H:%M:%S')
     return first.strftime('%d.%m.%Y %H:%M:%S') + ' — ' + last.strftime('%d.%m.%Y %H:%M:%S')
-print('Строк: %s из %s · учтено: %s · не распознано: %s · белый список: %s' % tuple(
+print(msg['summary'] % tuple(
     value(stats.get(key, 0)) for key in ('lines', 'requested_lines', 'parsed', 'skipped', 'excluded')))
-print('Уникальных IP: %s · показано: %s из %s%s' % (
-    value(stats['unique']), value(len(stats['rows'])), value(stats.get('top', 20)),
-    ' · достигнут предел ' + yellow + '32 МиБ' + reset if stats['byte_limited'] else ''))
+counts = msg['counts'] % (value(stats['unique']), value(len(stats['rows'])), value(stats.get('top', 20)))
+if stats['byte_limited']:
+    counts += ' · ' + msg['limit'] % (yellow + '32 ' + msg['mib'] + reset)
+print(counts)
 print(period())
-print(render('IP', 'Бан', 'Запросов', 'Доля', '4xx/5xx', 'Сеть / ASN / страна'))
+print(render('IP', msg['ban'], msg['requests'], msg['share'], '4xx/5xx', msg['owner']))
 for row in stats['rows']:
     item = owners.get(row['ip'], {})
-    owner = ' / '.join(value for value in (item.get('organization') or item.get('name') or 'нет данных', item.get('asn'), item.get('country')) if value)
-    print(render(row['ip'], ban_status(row['ip']), row['requests'], '%.1f%%' % row['share'], '%s/%s' % (row['errors4'], row['errors5']), owner) + '\t' + row['ip'])
+    owner = ' / '.join(value for value in (item.get('organization') or item.get('name') or msg['no_data'], item.get('asn'), item.get('country')) if value)
+    print(render(row['ip'], ban_status(row['ip']), row['requests'], '%.1f%%' % row['share'], error_counts(row), owner) + '\t' + row['ip'])
 PY
   ) || return 1
   while IFS= read -r line; do
@@ -6178,9 +6208,19 @@ PY
 }
 
 rish_fw_access_details() {
-  python3 - "$1" "$2" "$3" "$RISH_FW_GREEN" "$RISH_FW_YELLOW" "$RISH_FW_RESET" <<'PY'
+  local -a messages=(
+    "requests=${MSG[common.requests]}" "errors=${MSG[common.errors]}"
+    "organization=${MSG[firewall.lookup.organization]}" "name=${MSG[firewall.lookup.name]}"
+    "country=${MSG[firewall.lookup.country]}" "prefix=${MSG[firewall.lookup.prefix]}"
+    "no_data=${MSG[common.no_data]}" "source=${MSG[common.source]}"
+    "partial=${MSG[firewall.access.partial]}" "special=${MSG[firewall.lookup.special]}"
+    "unavailable=${MSG[firewall.access.unavailable]}" "urls=${MSG[firewall.access.urls]}"
+    "agents=${MSG[firewall.access.agents]}"
+  )
+  python3 - "$1" "$2" "$3" "$RISH_FW_GREEN" "$RISH_FW_YELLOW" "$RISH_FW_RESET" "${messages[@]}" <<'PY'
 import json, sys
-source, ownership, address, green, yellow, reset = sys.argv[1:]
+source, ownership, address, green, yellow, reset, *messages = sys.argv[1:]
+msg = dict(item.split('=', 1) for item in messages)
 with open(source, encoding='utf-8') as handle:
     stats = json.load(handle)
 with open(ownership, encoding='utf-8') as handle:
@@ -6192,21 +6232,20 @@ def value(text, available=True):
 def field(label, text, available=True):
     print('%s: %s' % (label, value(text, available)))
 field('IP', address)
-print('Запросов: %s (%s)\nОшибки: 4xx=%s; 5xx=%s' % (
-    value(row['requests']), value('%.2f%%' % row['share']), value(row['errors4']), value(row['errors5'])))
-for label, key in (('Организация', 'organization'), ('Название сети', 'name'), ('Страна регистрации', 'country'), ('ASN', 'asn'), ('Анонсируемая сеть', 'prefix')):
-    field(label, item.get(key) or 'нет данных', bool(item.get(key)))
+print('%s: %s (%s)' % (msg['requests'], value(row['requests']), value('%.2f%%' % row['share'])))
+print('%s: 4xx=%s · 5xx=%s' % (msg['errors'], value(row['errors4']), value(row['errors5'])))
+for key in ('organization', 'name', 'country', 'asn', 'prefix'):
+    field('ASN' if key == 'asn' else msg[key], item.get(key) or msg['no_data'], bool(item.get(key)))
 status = item.get('status')
 if status in ('ok', 'partial'):
-    print('Источник: %s / %s%s' % (value('RIPEstat'), value('RIPE Database'),
-        ' (%s)' % value('частичные сведения', False) if status == 'partial' else ''))
+    print('%s: %s / %s%s' % (msg['source'], value('RIPEstat'), value('RIPE Database'),
+        ' (%s)' % value(msg['partial'], False) if status == 'partial' else ''))
 elif status == 'special':
-    print('%s; внешний запрос не выполнялся.' % value('Локальный или специальный адрес', False))
+    print(msg['special'])
 else:
-    print('Сведения о сети не получены: %s или %s.' % (
-        value('справочник недоступен', False), value('истёк общий срок ожидания', False)))
-for label, key in (('Частые URL', 'urls'), ('Частые User-Agent (как записаны в логе)', 'agents')):
-    print('\n%s:' % label)
+    print(msg['unavailable'])
+for key in ('urls', 'agents'):
+    print('\n%s:' % msg[key])
     for text, count in row[key]:
         print('  %s × %s' % (value(count), value(text)))
 PY
@@ -6214,10 +6253,10 @@ PY
 
 rish_fw_access_menu() (
   local work lines=20000 top=20 refresh=1 bans_refresh=1 columns height choice count new_lines new_top exported export_dir=/root
-  local address prefix detail_choice result
+  local address prefix detail_choice result label prompt
   local -a detail_labels=() detail_targets=()
   [[ -n "$RISH_FW_SITE_NAME" && -n "$RISH_FW_SITE_LOG" ]] || return 1
-  work=$(mktemp -d) || return 1
+  work=$(mktemp -d) || { rish_fw_error "${MSG[common.temp_dir_failed]}"; rish_fw_pause; return 1; }
   trap 'rm -rf -- "$work"' EXIT
   if [[ "${RISH_FIREWALL_TEST_MODE:-0}" == 1 ]]; then export_dir="${RISH_FIREWALL_IMPORT_DIR:-/root}"; fi
   while true; do
@@ -6227,9 +6266,9 @@ rish_fw_access_menu() (
     fi
     if [[ "$refresh" == 1 ]]; then
       clear
-      rish_fw_field "Самые активные IP" "$RISH_FW_SITE_NAME"
-      printf 'Читаю последние %s%s%s строк; определяю сети для %s%s%s IP…\n' \
-        "$RISH_FW_GREEN" "$lines" "$RISH_FW_RESET" "$RISH_FW_GREEN" "$top" "$RISH_FW_RESET"
+      rish_fw_field "${MSG[firewall.access.title]}" "$RISH_FW_SITE_NAME"
+      printf -- "${MSG[firewall.access.reading]}\n" \
+        "${RISH_FW_GREEN}${lines}${RISH_FW_RESET}" "${RISH_FW_GREEN}${top}${RISH_FW_RESET}"
       RISH_FW_WHITELIST_SOURCE="${work}/whitelist-current" rish_fw_access_stats "$RISH_FW_SITE_LOG" "$RISH_FW_SITE_NAME" "$lines" "$top" "${work}/stats.json" || { rish_fw_pause; return 1; }
       cp -- "${work}/whitelist-current" "${work}/whitelist-used" || return 1
       rish_fw_ip_lookups "${work}/stats.json" "${work}/owners.json" "${work}/cache.json" || printf '{}\n' >"${work}/owners.json"
@@ -6249,17 +6288,19 @@ rish_fw_access_menu() (
     rish_fw_access_table "${work}/stats.json" "${work}/owners.json" "$columns" "${work}/bans.json" || return 1
     count=${#RISH_FW_ACCESS_IPS[@]}
     clear
-    rish_fw_field "Самые активные IP" "$RISH_FW_SITE_NAME"
-    rish_fw_field "Текущий лог" "$RISH_FW_SITE_LOG"
+    rish_fw_field "${MSG[firewall.access.title]}" "$RISH_FW_SITE_NAME"
+    rish_fw_field "${MSG[common.log]}" "$RISH_FW_SITE_LOG"
     printf '%s\n%s\n' "$RISH_FW_ACCESS_SUMMARY" "$RISH_FW_ACCESS_COUNTS"
-    if ((count > 0)); then rish_fw_field "Период" "$RISH_FW_ACCESS_PERIOD";
-    else rish_fw_field "Период" "$RISH_FW_ACCESS_PERIOD" "$RISH_FW_YELLOW"; fi
-    printf 'Enter — полные сведения, URL и User-Agent.\n'
-    printf 'Бан RISH в зоне %s%s%s: пост. / врем. / не сохр.\n' "$RISH_FW_GREEN" "$RISH_FW_ZONE" "$RISH_FW_RESET"
-    printf 'не сохр. — действует, но не сохранён; — нет; ? неизвестно.\n'
-    printf 'Частота запросов сама по себе не доказывает атаку.\n\n    %s\n' "$RISH_FW_ACCESS_HEADER"
+    if ((count > 0)); then rish_fw_field "${MSG[common.period]}" "$RISH_FW_ACCESS_PERIOD";
+    else rish_fw_field "${MSG[common.period]}" "$RISH_FW_ACCESS_PERIOD" "$RISH_FW_YELLOW"; fi
+    printf '%s\n' "${MSG[firewall.access.details_hint]}"
+    printf -- "${MSG[firewall.access.bans]}\n" "$RISH_FW_GREEN$RISH_FW_ZONE$RISH_FW_RESET" \
+      "${MSG[firewall.access.permanent]}" "${MSG[firewall.access.temporary]}" "${MSG[firewall.access.unsaved]}"
+    printf -- "${MSG[firewall.access.legend]}\n" "${MSG[firewall.access.unsaved]}"
+    printf '%s\n\n    %s\n' "${MSG[firewall.access.caution]}" "$RISH_FW_ACCESS_HEADER"
     choice=0
-    vertical_menu current_noclear 2 "$height" 30 "default=$((count > 0 ? 0 : 3))" "${RISH_FW_ACCESS_LABELS[@]}" "Экспортировать показанные IP" "Изменить число строк / IP" "Обновить" "Назад" || choice=$?
+    vertical_menu current_noclear 2 "$height" 30 "default=$((count > 0 ? 0 : 3))" "${RISH_FW_ACCESS_LABELS[@]}" \
+      "${MSG[firewall.access.export]}" "${MSG[firewall.access.settings]}" "${MSG[common.refresh]}" "${MSG[common.back]}" || choice=$?
     # A menu can remain open while another session changes the whitelist.
     rish_fw_whitelist_read "${work}/whitelist-current" || { rish_fw_pause; return 1; }
     if ! cmp -s -- "${work}/whitelist-current" "${work}/whitelist-used"; then
@@ -6270,11 +6311,13 @@ rish_fw_access_menu() (
       address="${RISH_FW_ACCESS_IPS[$choice]}"
       clear
       rish_fw_access_details "${work}/stats.json" "${work}/owners.json" "$address"
-      detail_labels=("Назад" "Заблокировать $address")
+      printf -v label -- "${MSG[firewall.lookup.block_address]}" "$address"
+      detail_labels=("${MSG[common.back]}" "$label")
       detail_targets=("" "$address")
       prefix=$(rish_fw_access_prefix "${work}/owners.json" "$address") || prefix=""
       if [[ -n "$prefix" ]]; then
-        detail_labels+=("Заблокировать подсеть $prefix"); detail_targets+=("$prefix")
+        printf -v label -- "${MSG[firewall.lookup.block_network]}" "$prefix"
+        detail_labels+=("$label"); detail_targets+=("$prefix")
       fi
       detail_choice=0
       vertical_menu current 2 0 25 nomouse default=0 "${detail_labels[@]}" || detail_choice=$?
@@ -6288,18 +6331,22 @@ rish_fw_access_menu() (
       case "$((choice-count))" in
         0)
           if exported=$(rish_fw_access_export "${work}/stats.json" "${work}/owners.json" "$export_dir"); then
-            rish_fw_field "Файл экспорта" "$exported"
-            printf 'Отредактируйте файл и выберите «Импорт списка» в меню Firewall.\n'
+            rish_fw_field "${MSG[common.export_file]}" "$exported"
+            printf -- "${MSG[firewall.access.import_hint]}\n" "${MSG[firewall.menu.import]}"
           fi
           rish_fw_pause ;;
         1)
-          read -r -p "Последних строк (1–200000, Enter — ${RISH_FW_GREEN}${lines}${RISH_FW_RESET}): " new_lines || return 0
-          read -r -p "Показать IP (1–200, Enter — ${RISH_FW_GREEN}${top}${RISH_FW_RESET}): " new_top || return 0
+          printf -v prompt -- "${MSG[firewall.access.lines_prompt]}" "${RISH_FW_GREEN}${lines}${RISH_FW_RESET}"
+          read -r -p "$prompt" new_lines || return 0
+          [[ "$new_lines" != $'\e' ]] || continue
+          printf -v prompt -- "${MSG[firewall.access.top_prompt]}" "${RISH_FW_GREEN}${top}${RISH_FW_RESET}"
+          read -r -p "$prompt" new_top || return 0
+          [[ "$new_top" != $'\e' ]] || continue
           new_lines="${new_lines:-$lines}"; new_top="${new_top:-$top}"
           if [[ "$new_lines" =~ ^[0-9]{1,6}$ && "$new_top" =~ ^[0-9]{1,3}$ ]] &&
               ((10#$new_lines >= 1 && 10#$new_lines <= 200000 && 10#$new_top >= 1 && 10#$new_top <= 200)); then
             lines=$((10#$new_lines)); top=$((10#$new_top)); refresh=1
-          else rish_fw_error "Требуются числа: строки 1–200000, IP 1–200."; rish_fw_pause; fi ;;
+          else rish_fw_error "${MSG[firewall.access.limits]}"; rish_fw_pause; fi ;;
         2) refresh=1 ;;
         *) return 0 ;;
       esac
