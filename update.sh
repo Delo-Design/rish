@@ -17,8 +17,8 @@ if [[ "${RISH_UPDATE_HELPER:-0}" == "1" ]]; then
   UPDATE_TMP_DIR="${0%/update.sh}"
   if [[ "$0" != "${UPDATE_TMP_DIR}/update.sh" || -L "$0" ]] ||
     ! IsOwnedUpdateTmpDir || [[ $(stat -c '%a' -- "$UPDATE_TMP_DIR") != 700 ]]; then
-    echo "Некорректный временный каталог обновления RISH." >&2
-    exit 1
+    # Never pass an unverified directory to the cleanup trap.
+    UPDATE_TMP_DIR=""
   fi
 else
   UPDATE_TMP_DIR=$(mktemp -d /tmp/rish-update.XXXXXXXXXX) || exit 1
@@ -36,13 +36,25 @@ if [[ "${RISH_UPDATE_HELPER:-0}" != "1" ]]; then
   exit 1
 fi
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-LRED='\033[1;31m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
+# The helper runs from /tmp. Read the language and catalogs from the installed RISH.
+RISH_LANG=ru
+if [[ -f "${RISH_HOME}/rish_config.sh" ]]; then
+  RISH_LANG="$(source "${RISH_HOME}/rish_config.sh" >/dev/null && printf '%s' "$RISH_LANG")" || RISH_LANG=ru
+fi
+source "${RISH_HOME}/scripts/i18n.sh" || exit 1
+rish_load_messages common || exit 1
+rish_load_messages update || exit 1
+if [[ -z "$UPDATE_TMP_DIR" ]]; then
+  printf '%s\n' "${MSG[update.invalid_tmp]}" >&2
+  exit 1
+fi
 
-source "${RISH_HOME}/windows.sh"
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+WHITE=$'\033[0m'
+YELLOW=$'\033[0;33m'
+
+source "${RISH_HOME}/windows.sh" || exit 1
 cd /root || exit 1
 if [[ -t 0 && -t 1 ]]; then
   clear -x
@@ -53,17 +65,19 @@ version_gt() {
 }
 
 PrintVersionLine() {
+  local LC_ALL=C.UTF-8
   local label="$1" version="$2" missing_label="$3"
   local hint="${4:-}" hint_color="${5:-}"
-  local color="$GREEN"
+  local color="$GREEN" padding=$((10 - ${#label}))
 
   if [[ -z "$version" ]]; then
     version="$missing_label"
     color="$YELLOW"
   fi
-  printf '  %-8s  %b%s%b' "$label" "$color" "$version" "$WHITE"
+  ((padding >= 2)) || padding=2
+  printf '  %s%*s%s%s%s' "$label" "$padding" '' "$color" "$version" "$WHITE"
   if [[ -n "$hint" ]]; then
-    printf ' · %b%s%b' "$hint_color" "$hint" "$WHITE"
+    printf ' · %s%s%s' "$hint_color" "$hint" "$WHITE"
   fi
   printf '\n'
 }
@@ -74,7 +88,7 @@ PrintInstalledVersions() {
   local -a php_versions=()
 
   if ! packages=$(rpm -qa --qf '%{NAME} %{VERSION}\n' 2>/dev/null); then
-    printf '  %bНе удалось прочитать%b установленные версии пакетов.\n' "$YELLOW" "$WHITE"
+    printf "  ${MSG[update.packages_failed]}\n" "$YELLOW" "$WHITE"
     return
   fi
 
@@ -91,28 +105,28 @@ PrintInstalledVersions() {
     php_version_list=${php_version_list//$'\n'/, }
   fi
 
-  PrintVersionLine 'PHP-FPM' "$php_version_list" 'не установлен'
-  PrintVersionLine 'Apache' "$apache_version" 'не установлен'
-  PrintVersionLine 'MariaDB' "$mariadb_version" 'не установлена'
+  PrintVersionLine 'PHP-FPM' "$php_version_list" "${MSG[common.not_installed]}"
+  PrintVersionLine 'Apache' "$apache_version" "${MSG[common.not_installed]}"
+  PrintVersionLine 'MariaDB' "$mariadb_version" "${MSG[update.mariadb_missing]}"
 }
 
 PrintSettingsWarning() {
   case "$1" in
     0) ;;
     1)
-      printf '  Требуется %bпроверка и восстановление%b настроек RISH.\n' "$YELLOW" "$WHITE"
+      printf "  ${MSG[update.settings_needed]}\n" "$YELLOW" "$WHITE"
       ;;
     *)
-      printf '  Проверка настроек RISH завершилась с %bошибкой%b.\n' "$RED" "$WHITE"
+      printf "  ${MSG[update.settings_error]}\n" "$RED" "$WHITE"
       ;;
   esac
 }
 
 Update() {
   local archive_file="${1:-}" archive_source="${2:-}"
-  local archive_version folder_version installed_version update_label def choice action_status
+  local archive_version folder_version installed_version label package def choice action_status
   local version_hint="" version_hint_color="$YELLOW"
-  local archive_warning="" menu_offset=0
+  local archive_warning menu_offset=1
   local settings_status="$rish_check_status" preserve_check_output=0
   local -a menu_items=()
 
@@ -120,41 +134,38 @@ Update() {
   folder_version="${installed_version:-0.0.0}"
   def=6
   if [[ -z "$archive_file" ]]; then
-    archive_warning="Не удалось скачать архив RISH."
+    archive_warning="${MSG[update.download_failed]}"
   elif archive_version=$(tar -xOzf "$archive_file" rish/version 2>/dev/null) && [[ -n "$archive_version" ]]; then
-    update_label="Установить RISH ${archive_version}"
+    # Only a readable archive version makes action 0 available.
+    menu_offset=0
+    printf -v label -- "${MSG[update.install]}" "$archive_version"
     if version_gt "${archive_version}" "${folder_version}"; then
       def=0
-      version_hint="доступна ${archive_version}"
+      printf -v version_hint -- "${MSG[update.available]}" "$archive_version"
     elif [[ "$archive_version" == "$folder_version" ]]; then
-      update_label="Переустановить RISH ${archive_version}"
-      version_hint="актуальна"
+      printf -v label -- "${MSG[update.reinstall]}" "$archive_version"
+      version_hint="${MSG[update.up_to_date]}"
       version_hint_color="$GREEN"
     else
-      version_hint="в архиве ${archive_version}"
+      printf -v version_hint -- "${MSG[update.in_archive]}" "$archive_version"
     fi
 
     if [[ "$archive_source" == local ]]; then
       version_hint=""
     fi
-    menu_items+=("$update_label")
+    menu_items+=("$label")
   elif [[ "$archive_source" == local ]]; then
-    archive_warning="Не удалось прочитать версию RISH из локального архива. Архив сохранён."
+    archive_warning="${MSG[update.bad_local]}"
   else
-    archive_warning="Не удалось прочитать версию RISH из скачанного архива."
+    archive_warning="${MSG[update.bad_download]}"
   fi
 
-  if [[ -n "$archive_warning" ]]; then
-    menu_offset=1
-  fi
-  menu_items+=(
-    "Проверка и восстановление настроек RISH"
-    "Проверка обновлений PHP"
-    "Проверка обновлений Apache"
-    "Проверка обновлений MariaDB"
-    "Критические обновления системы"
-    "Выйти"
-  )
+  menu_items+=("${MSG[update.settings]}")
+  for package in PHP Apache MariaDB; do
+    printf -v label -- "${MSG[update.check_package]}" "$package"
+    menu_items+=("$label")
+  done
+  menu_items+=("${MSG[update.critical]}" "${MSG[common.exit]}")
   if [[ "$settings_status" -eq 1 ]]; then
     def=1
   elif [[ "$settings_status" -ne 0 ]]; then
@@ -169,14 +180,14 @@ Update() {
     fi
     preserve_check_output=0
 
-    PrintVersionLine 'RISH' "$installed_version" 'неизвестна' "$version_hint" "$version_hint_color"
-    PrintVersionLine 'Kernel' "$(uname -r 2>/dev/null)" 'не удалось определить'
+    PrintVersionLine 'RISH' "$installed_version" "${MSG[common.version_unknown]}" "$version_hint" "$version_hint_color"
+    PrintVersionLine "${MSG[common.kernel]}" "$(uname -r 2>/dev/null)" "${MSG[common.undetermined]}"
     PrintInstalledVersions
-    if [[ -n "$archive_warning" ]]; then
+    if ((menu_offset)); then
       printf '\n  %s\n' "$archive_warning"
     elif [[ "$archive_source" == local ]]; then
-      printf '\n  Для обновления RISH использует архив %b/root/rish2.tar.gz%b.\n' "$YELLOW" "$WHITE"
-      printf '  При выходе архив удалится. Для онлайн-проверки откройте меню снова.\n'
+      printf "\n  ${MSG[update.local_notice]}\n" "$YELLOW$archive_file$WHITE"
+      printf '  %s\n' "${MSG[update.local_cleanup]}"
     fi
     PrintSettingsWarning "$settings_status"
     echo
@@ -187,19 +198,18 @@ Update() {
 
     case "$choice" in
       0)
-        #обновляем версию RISH
         if tar -tzf "$archive_file" > /dev/null 2>&1
         then
-          echo "${folder_version}" > /root/rish/version_previous
-          echo "Распаковываем файлы RISH..."
+          echo "${folder_version}" > "${RISH_HOME}/version_previous"
+          printf '%s\n' "${MSG[update.extracting]}"
           if tar --no-same-owner -xf "$archive_file"; then
-            echo -e "Файлы RISH ${GREEN}обновлены${WHITE}."
+            printf -- "${MSG[update.updated]}\n" "$GREEN" "$WHITE"
           else
-            echo -e "${RED}Не удалось${WHITE} распаковать архив RISH."
-            vertical_menu "current" 2 0 5 "Нажмите Enter"
+            printf -- "${MSG[update.extract_failed]}\n" "$RED" "$WHITE"
+            vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
             exit 1
           fi
-          cd /root/rish || exit 1
+          cd "$RISH_HOME" || exit 1
           chmod u+x ri.sh
           chmod u+x update.sh
           chmod u+x backup2.sh
@@ -207,13 +217,13 @@ Update() {
           echo
           if ! bash postupdate.sh; then
             echo
-            echo -e "${RED}Обновление RISH завершилось с ошибкой.${WHITE}"
-            echo "Исправьте указанную выше причину и повторите обновление."
+            printf -- "${MSG[update.post_failed]}\n" "$RED" "$WHITE"
+            printf '%s\n' "${MSG[update.retry]}"
             exit 1
           fi
         else
-          echo "Архив RISH повреждён"
-          vertical_menu "current" 2 0 5 "Нажмите Enter"
+          printf '%s\n' "${MSG[update.damaged]}"
+          vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
           exit 1
         fi
         break
@@ -234,8 +244,8 @@ Update() {
         bash "${RISH_HOME}/scripts/package_updates.sh" critical
         ;;
       *)
-        if [[ -n "$update_label" ]]; then
-          echo "RISH не был обновлен"
+        if ((menu_offset == 0)); then
+          printf '%s\n' "${MSG[update.skipped]}"
         fi
         break
         ;;
@@ -252,15 +262,15 @@ Update() {
     def=$choice
     echo
     [[ -t 0 && -t 1 ]] || exit 1
-    vertical_menu "current" 2 0 5 nomouse "Вернуться к сводке"
+    vertical_menu "current" 2 0 5 nomouse "${MSG[common.return_to_summary]}"
   done
 
-  if [[ "$archive_source" == local && -n "$update_label" ]]; then
+  if [[ "$archive_source" == local && "$menu_offset" == 0 ]]; then
     rm -f -- "$archive_file" > /dev/null
   fi
 }
 
-echo "Проверяем настройки RISH..."
+printf '%s\n' "${MSG[update.check_settings]}"
 bash "${RISH_HOME}/rish_check.sh" silent
 rish_check_status=$?
 
@@ -273,29 +283,30 @@ if [[ "$rish_check_status" -ne 0 ]]; then
   echo
 fi
 
-echo "Проверяем обновление..."
-if [[ -f /root/rish2.tar.gz ]]; then
+printf '%s\n' "${MSG[update.check_update]}"
+local_archive=/root/rish2.tar.gz
+if [[ -f "$local_archive" ]]; then
   echo
-  echo -e "Найден архив ${YELLOW}rish2.tar.gz${WHITE} в папке /root"
+  printf -- "${MSG[update.local_found]}\n" "$YELLOW$local_archive$WHITE"
   echo
-  Update /root/rish2.tar.gz local
+  Update "$local_archive" local
 else
   download_archive="${UPDATE_TMP_DIR}/rish2.tar.gz"
-  echo "Скачиваем архив RISH с rish.su..."
+  printf -- "${MSG[update.downloading]}\n" 'rish.su'
   if curl -L --connect-timeout 15 --max-time 60 --fail --progress-bar -o "$download_archive" https://rish.su/rish2.tar.gz
   then
-    echo "Архив RISH скачан."
+    printf '%s\n' "${MSG[update.downloaded]}"
     Update "$download_archive"
   else
-    echo "rish.su недоступен, пробуем скачать релиз с GitHub..."
+    printf -- "${MSG[update.try_github]}\n" 'rish.su'
     release_url="$(curl -fsSL --connect-timeout 15 --max-time 30 https://api.github.com/repos/Delo-Design/rish/releases/latest | awk -F \" -v RS="," '/browser_download_url/ {print $(NF-1)}' | head -n 1)"
     if [[ -n "$release_url" ]] && curl -L --connect-timeout 15 --max-time 60 --fail --progress-bar -o "$download_archive" "$release_url"
     then
-      echo "Архив RISH скачан с GitHub."
+      printf '%s\n' "${MSG[update.github_downloaded]}"
       Update "$download_archive"
     else
       Update
     fi
   fi
 fi
-vertical_menu "current" 2 0 5 nomouse "Нажмите Enter"
+vertical_menu "current" 2 0 5 nomouse "${MSG[common.press_enter]}"
