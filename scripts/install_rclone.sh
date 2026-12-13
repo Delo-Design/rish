@@ -5,7 +5,7 @@ _rish_yum_install_with_retry() {
         return 0
     fi
 
-    echo "Установка ${*} не удалась, очищаем кэш и повторяем попытку."
+    printf -- "${MSG[common.package.retry]}\n" "$*"
     yum clean all
     yum makecache
     yum -y install "$@"
@@ -23,7 +23,7 @@ _rish_download_with_retry() {
             return 0
         fi
         if [[ "$attempt" -eq 1 ]]; then
-            echo "Скачать $url не удалось, повторяем попытку."
+            printf -- "${MSG[install_rclone.download_retry]}\n" "$url"
         fi
     done
 
@@ -66,12 +66,12 @@ _rish_install_official_rclone_rpm() (
     if ! _rish_download_with_retry \
         "https://downloads.rclone.org/version.txt" \
         "$rclone_tmp_dir/version.txt"; then
-        echo "Не удалось определить актуальную версию rclone."
+        printf '%s\n' "${MSG[install_rclone.version_failed]}"
         return 1
     fi
     rclone_version_text=$(tr -d '\r\n' < "$rclone_tmp_dir/version.txt")
     if [[ ! "$rclone_version_text" =~ ^rclone\ v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        echo "Получена некорректная версия rclone: $rclone_version_text"
+        printf -- "${MSG[install_rclone.invalid_version]}\n" "$rclone_version_text"
         return 1
     fi
 
@@ -86,48 +86,48 @@ _rish_install_official_rclone_rpm() (
     if ! _rish_download_with_retry "$rclone_release_url/$rclone_rpm_name" "$rclone_rpm_path" ||
         ! _rish_download_with_retry "$rclone_release_url/SHA256SUMS" "$rclone_sums_path" ||
         ! _rish_download_with_retry "https://rclone.org/KEYS" "$rclone_keys_path"; then
-        echo "Не удалось скачать официальный RPM rclone или данные для его проверки."
+        printf '%s\n' "${MSG[install_rclone.download_failed]}"
         return 1
     fi
 
     if ! gpg --batch --homedir "$rclone_gnupg_home" \
         --import "$rclone_keys_path" >/dev/null 2>&1; then
-        echo "Не удалось импортировать ключ подписи rclone."
+        printf '%s\n' "${MSG[install_rclone.import_failed]}"
         return 1
     fi
     if ! rclone_signature_status=$(gpg --batch --homedir "$rclone_gnupg_home" \
         --status-fd 1 --verify "$rclone_sums_path" 2>/dev/null); then
-        echo "Подпись SHA256SUMS rclone недействительна."
+        printf '%s\n' "${MSG[install_rclone.invalid_signature]}"
         return 1
     fi
     if ! printf '%s\n' "$rclone_signature_status" | grep -Eq \
         "^\[GNUPG:\] VALIDSIG (${rclone_signing_fingerprint}|${rclone_new_signing_fingerprint})( |$)"; then
-        echo "SHA256SUMS подписан неизвестным ключом."
+        printf '%s\n' "${MSG[install_rclone.unknown_key]}"
         return 1
     fi
     if ! gpg --batch --homedir "$rclone_gnupg_home" \
         --decrypt "$rclone_sums_path" > "$rclone_sums_clear_path" 2>/dev/null; then
-        echo "Не удалось извлечь подписанные контрольные суммы rclone."
+        printf '%s\n' "${MSG[install_rclone.extract_failed]}"
         return 1
     fi
 
     rclone_expected_hash=$(awk -v rpm_name="$rclone_rpm_name" \
         '$2 == rpm_name { print $1; exit }' "$rclone_sums_clear_path")
     if [[ ! "$rclone_expected_hash" =~ ^[[:xdigit:]]{64}$ ]]; then
-        echo "Контрольная сумма $rclone_rpm_name не найдена."
+        printf -- "${MSG[install_rclone.checksum_missing]}\n" "$rclone_rpm_name"
         return 1
     fi
     if ! rclone_actual_hash=$(sha256sum "$rclone_rpm_path"); then
-        echo "Не удалось вычислить контрольную сумму $rclone_rpm_name."
+        printf -- "${MSG[install_rclone.checksum_failed]}\n" "$rclone_rpm_name"
         return 1
     fi
     rclone_actual_hash="${rclone_actual_hash%% *}"
     if [[ "$rclone_actual_hash" != "$rclone_expected_hash" ]]; then
-        echo "Контрольная сумма $rclone_rpm_name не совпадает."
+        printf -- "${MSG[install_rclone.checksum_mismatch]}\n" "$rclone_rpm_name"
         return 1
     fi
 
-    echo "Подпись и контрольная сумма $rclone_rpm_name проверены."
+    printf -- "${MSG[install_rclone.verified]}\n" "$rclone_rpm_name"
     _rish_yum_install_with_retry "$rclone_rpm_path"
 )
 
@@ -176,13 +176,13 @@ install_rclone() {
                 rclone_arch="mipsle"
                 ;;
             *)
-                echo "Архитектура $(uname -m) не поддерживается официальным RPM rclone."
+                printf -- "${MSG[install_rclone.unsupported_arch]}\n" "$(uname -m)"
                 return 1
                 ;;
         esac
 
-        echo "Пакет rclone недоступен в системном репозитории EL8."
-        echo "Скачиваем и проверяем официальный RPM rclone."
+        printf '%s\n' "${MSG[install_rclone.el8_missing]}"
+        printf '%s\n' "${MSG[install_rclone.downloading]}"
         _rish_install_official_rclone_rpm "$rclone_arch" || return 1
     fi
 

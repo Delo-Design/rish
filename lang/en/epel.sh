@@ -1,0 +1,21 @@
+# shellcheck shell=bash disable=SC2034,SC2154
+
+MSG[epel.openh264.os_failed]='Could not determine the OS version needed to configure the OpenH264 mirror.'
+MSG[epel.openh264.prepare_failed]='Could not prepare the OpenH264 mirror settings for %s.'
+MSG[epel.openh264.save_failed]='Could not save the OpenH264 mirror settings to %s.'
+MSG[epel.openh264.added]='Added the Yandex mirror as a fallback for OpenH264.'
+MSG[epel.openh264.install_continues]='Could not configure the fallback mirror for OpenH264. RISH installation will continue.'
+MSG[epel.openh264.update_continues]='Could not configure the fallback mirror for OpenH264. The RISH update will continue.'
+MSG[epel.openh264.retry_install]='RISH will try again the next time you run the installer or update RISH.'
+MSG[epel.openh264.retry_update]='RISH will try again on the next update.'
+
+MSG[epel.hoztnode.probe_failed]='Could not prepare to check the Hoztnode EPEL mirror.'
+MSG[epel.hoztnode.url_failed]='Could not prepare the new EPEL URL for %s.'
+MSG[epel.hoztnode.repo_failed]='Could not prepare the temporary Hoztnode EPEL repository.'
+MSG[epel.hoztnode.pinned]='RISH previously pinned the Hoztnode EPEL repository to a specific AlmaLinux minor version.'
+MSG[epel.hoztnode.archived]='Once the old branch is archived, its URL may return a 404 error.'
+MSG[epel.hoztnode.checking]='Checking the Hoztnode EPEL %s mirror…'
+MSG[epel.hoztnode.metadata_failed]='Could not download metadata for Hoztnode EPEL %s.'
+MSG[epel.hoztnode.save_failed]='Could not save the Hoztnode EPEL %s URL to %s.'
+MSG[epel.hoztnode.switched]='Switched the Hoztnode EPEL repository to the %s branch.'
+MSG[epel.hoztnode.retry]='RISH will try to restore the Hoztnode EPEL repository again on the next update.'

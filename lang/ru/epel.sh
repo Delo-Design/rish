@@ -1,0 +1,21 @@
+# shellcheck shell=bash disable=SC2034,SC2154
+
+MSG[epel.openh264.os_failed]='Не удалось определить версию ОС для настройки зеркала OpenH264.'
+MSG[epel.openh264.prepare_failed]='Не удалось подготовить настройки зеркала OpenH264 для файла %s.'
+MSG[epel.openh264.save_failed]='Не удалось сохранить настройки зеркала OpenH264 в файле %s.'
+MSG[epel.openh264.added]='Для OpenH264 добавлено резервное зеркало Яндекса.'
+MSG[epel.openh264.install_continues]='Не удалось настроить резервное зеркало OpenH264. Установка RISH продолжается.'
+MSG[epel.openh264.update_continues]='Не удалось настроить резервное зеркало OpenH264. Обновление RISH продолжается.'
+MSG[epel.openh264.retry_install]='RISH повторит попытку при следующем запуске установки или обновления.'
+MSG[epel.openh264.retry_update]='RISH повторит попытку при следующем обновлении.'
+
+MSG[epel.hoztnode.probe_failed]='Не удалось подготовить проверку зеркала EPEL Hoztnode.'
+MSG[epel.hoztnode.url_failed]='Не удалось подготовить новый адрес EPEL для файла %s.'
+MSG[epel.hoztnode.repo_failed]='Не удалось подготовить временный репозиторий EPEL Hoztnode.'
+MSG[epel.hoztnode.pinned]='Ранее RISH привязал репозиторий EPEL на зеркале Hoztnode к минорной версии AlmaLinux.'
+MSG[epel.hoztnode.archived]='После переноса старой ветки в архив прежний адрес может возвращать ошибку 404.'
+MSG[epel.hoztnode.checking]='Проверяем зеркало EPEL Hoztnode %s…'
+MSG[epel.hoztnode.metadata_failed]='Не удалось загрузить метаданные EPEL Hoztnode %s.'
+MSG[epel.hoztnode.save_failed]='Не удалось сохранить адрес EPEL Hoztnode %s в файле %s.'
+MSG[epel.hoztnode.switched]='Репозиторий EPEL на зеркале Hoztnode переключён на ветку %s.'
+MSG[epel.hoztnode.retry]='RISH повторит попытку восстановления EPEL Hoztnode при следующем обновлении.'

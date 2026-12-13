@@ -187,6 +187,8 @@ source scripts/cron_access.sh
 source scripts/user_credentials.sh
 source scripts/create_user.sh
 source scripts/dns_management.sh
+rish_load_messages install_rclone || exit 1
+rish_load_messages epel || exit 1
 source scripts/install_rclone.sh
 source scripts/epel.sh
 
@@ -508,7 +510,7 @@ echo ""
 if ! grep -q "MYSQLPASS" ~/.bashrc; then
   # На сервере с уже подключённым EPEL OpenH264 может понадобиться до шага 900.
   if ! check_step 975 && ! rish_configure_openh264_mirror; then
-    echo "Не удалось настроить резервное зеркало OpenH264. Установка RISH продолжается."
+    printf '%s\n' "${MSG[epel.openh264.install_continues]}"
   fi
 
   STEP=200
@@ -730,8 +732,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     if rish_configure_openh264_mirror; then
       mark_step_completed "$STEP"
     else
-      echo "Не удалось настроить резервное зеркало OpenH264. Установка RISH продолжается."
-      echo "Настройка будет повторена при следующем запуске установки или обновления RISH."
+      printf '%s\n' "${MSG[epel.openh264.install_continues]}" "${MSG[epel.openh264.retry_install]}"
     fi
   fi
 

@@ -69,8 +69,9 @@ rish_configure_openh264_mirror() {
     local prepare_status
     local backup_dir=""
 
-    if ! os_major="$(awk -F= '$1 == "VERSION_ID" { gsub(/["\047]/, "", $2); split($2, version, "."); print version[1]; exit }' /etc/os-release)"; then
-        echo "Не удалось определить версию ОС для настройки зеркала OpenH264." >&2
+    if ! os_major="$(awk -F= '$1 == "VERSION_ID" { gsub(/["\047]/, "", $2); split($2, version, "."); print version[1]; exit }' /etc/os-release)" ||
+        [[ ! "$os_major" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "${MSG[epel.openh264.os_failed]}" >&2
         return 1
     fi
     # На AlmaLinux 8 репозитория Cisco в EPEL нет, отдельное зеркало не требуется.
@@ -81,11 +82,11 @@ rish_configure_openh264_mirror() {
         [[ -f "$repository_file" ]] || continue
         grep -qE '^[[:space:]]*\[epel-cisco-openh264\][[:space:]]*$' "$repository_file" || continue
         if [[ -L "$repository_file" ]]; then
-            echo "Не удалось настроить зеркало OpenH264: файл является ссылкой: $repository_file" >&2
+            printf -- "${MSG[common.symlink_forbidden]}\n" "$repository_file" >&2
             return 1
         fi
         if ! prepared_file="$(mktemp "${repository_file}.rish-openh264.XXXXXX")"; then
-            echo "Не удалось создать временный файл репозитория OpenH264." >&2
+            printf '%s\n' "${MSG[common.temp_file_failed]}" >&2
             return 1
         fi
         _rish_epel_prepare_openh264_mirror "$repository_file" "$prepared_file" "$os_major"
@@ -98,7 +99,7 @@ rish_configure_openh264_mirror() {
                 ;;
             *)
                 rm -f -- "$prepared_file"
-                echo "Не удалось подготовить настройки зеркала OpenH264: $repository_file" >&2
+                printf -- "${MSG[epel.openh264.prepare_failed]}\n" "$repository_file" >&2
                 return 1
                 ;;
         esac
@@ -116,11 +117,11 @@ rish_configure_openh264_mirror() {
             ! touch -- "$prepared_file" ||
             ! mv -f -- "$prepared_file" "$repository_file"; then
             rm -f -- "$prepared_file"
-            echo "Не удалось сохранить настройки зеркала OpenH264: $repository_file" >&2
+            printf -- "${MSG[epel.openh264.save_failed]}\n" "$repository_file" >&2
             return 1
         fi
-        echo "Для OpenH264 добавлено резервное зеркало Яндекса."
-        echo "Резервная копия конфигурации: $backup_dir"
+        printf '%s\n' "${MSG[epel.openh264.added]}"
+        printf -- "${MSG[common.backup_file]}\n" "$backup_dir/${repository_file##*/}"
     done
 }
 
@@ -169,7 +170,8 @@ rish_recover_hoztnode_epel() (
     local mirror_root='https://mirror.hoztnode.net/epel/'
     local mirror_suffix='/Everything/$basearch/'
     local pinned_branch='${releasever_major}.${releasever_minor}'
-    local mirror_url="${mirror_root}10z${mirror_suffix}"
+    local mirror_branch="10z"
+    local mirror_url="${mirror_root}${mirror_branch}${mirror_suffix}"
     local -a repository_files=()
     local repository_file current_entry line_number current_url
     local legacy_backup_dir backup_file backup_entry backup_url backup_branch matched_backup=""
@@ -207,7 +209,7 @@ rish_recover_hoztnode_epel() (
     [[ -n "$matched_backup" ]] || return 0
 
     if ! temporary_dir="$(mktemp -d -- "${TMPDIR:-/tmp}/rish-epel-10z-XXXXXXXXXX")"; then
-        echo "Не удалось подготовить проверку зеркала EPEL Hoztnode." >&2
+        printf '%s\n' "${MSG[epel.hoztnode.probe_failed]}" >&2
         return 1
     fi
     trap '[[ -z "$prepared_file" ]] || rm -f -- "$prepared_file"; rm -rf -- "$temporary_dir"' EXIT
@@ -223,33 +225,32 @@ rish_recover_hoztnode_epel() (
         ! sed -E -- "$replacement" "$snapshot" >"$candidate" ||
         ! candidate_entry="$(_rish_epel_read_single_baseurl "$candidate")" ||
         [[ "${candidate_entry#*$'\t'}" != "$line_number"$'\t'"$mirror_url" ]]; then
-        echo "Не удалось подготовить новый адрес EPEL в $repository_file." >&2
+        printf -- "${MSG[epel.hoztnode.url_failed]}\n" "$repository_file" >&2
         return 1
     fi
 
     # DNF читает определения репозиториев и из основного dnf.conf.
     if ! sed -E -- 's@^[[:space:]]*\[epel\][[:space:]]*$@['"$probe_repo_id"']@' \
         "$candidate" >"$temporary_dir/probe.repo"; then
-        echo "Не удалось подготовить временный репозиторий EPEL Hoztnode." >&2
+        printf '%s\n' "${MSG[epel.hoztnode.repo_failed]}" >&2
         return 1
     fi
 
-    echo "Ранее RISH привязал EPEL Hoztnode к минорной версии AlmaLinux."
-    echo "После переноса старой ветки в архив прежний адрес может возвращать ошибку 404."
-    echo "Проверяем зеркало EPEL Hoztnode 10z..."
+    printf '%s\n' "${MSG[epel.hoztnode.pinned]}" "${MSG[epel.hoztnode.archived]}"
+    printf -- "${MSG[epel.hoztnode.checking]}\n" "$mirror_branch"
     if ! dnf --noplugins --assumeno --refresh \
         --setopt=assumeyes=False \
         --setopt="reposdir=$temporary_dir" \
         --setopt="cachedir=$temporary_dir/cache" \
         --setopt="$probe_repo_id.skip_if_unavailable=False" \
         --repo="$probe_repo_id" makecache; then
-        echo "Не удалось загрузить метаданные EPEL Hoztnode 10z." >&2
+        printf -- "${MSG[epel.hoztnode.metadata_failed]}\n" "$mirror_branch" >&2
         return 1
     fi
 
     if ! backup_dir="$(mktemp -d -- "$backup_root/hoztnode-epel-10z.XXXXXX")" ||
         ! cp -a -- "$snapshot" "$backup_dir/${repository_file##*/}"; then
-        echo "Не удалось сохранить резервную копию $repository_file." >&2
+        printf -- "${MSG[common.backup_failed]}\n" "$repository_file" >&2
         return 1
     fi
     if ! prepared_file="$(mktemp -- "${repository_file}.rish-10z.XXXXXX")" ||
@@ -259,10 +260,10 @@ rish_recover_hoztnode_epel() (
         [[ -L "$repository_file" ]] ||
         ! cmp -s -- "$snapshot" "$repository_file" ||
         ! mv -fT -- "$prepared_file" "$repository_file"; then
-        echo "Не удалось применить адрес EPEL Hoztnode 10z в $repository_file." >&2
+        printf -- "${MSG[epel.hoztnode.save_failed]}\n" "$mirror_branch" "$repository_file" >&2
         return 1
     fi
 
-    echo "Репозиторий EPEL Hoztnode переключён на 10z."
-    echo "Резервная копия конфигурации сохранена в $backup_dir."
+    printf -- "${MSG[epel.hoztnode.switched]}\n" "$mirror_branch"
+    printf -- "${MSG[common.backup_file]}\n" "$backup_dir/${repository_file##*/}"
 )

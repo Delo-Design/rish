@@ -41,6 +41,8 @@ source /root/rish/scripts/ssh_authentication.sh
 source /root/rish/scripts/cron_access.sh
 source /root/rish/scripts/user_credentials.sh
 source /root/rish/scripts/dns_management.sh
+RISH_HOME=/root/rish rish_load_messages install_rclone || exit 1
+RISH_HOME=/root/rish rish_load_messages epel || exit 1
 source /root/rish/scripts/install_rclone.sh
 source /root/rish/scripts/epel.sh
 source /root/rish/scripts/server_common.sh
@@ -187,7 +189,7 @@ rollback_php_fpm_hardening_update() {
 }
 
 if ! rish_recover_hoztnode_epel /etc/yum.repos.d "${RISH_HOME:-/root/rish}/backups/repositories"; then
-  echo "Восстановление EPEL Hoztnode будет повторено при следующем обновлении RISH."
+  printf '%s\n' "${MSG[epel.hoztnode.retry]}"
 fi
 
 STEP=925
@@ -206,8 +208,7 @@ if ! check_step "$STEP"; then
   if rish_configure_openh264_mirror; then
     mark_step_completed "$STEP"
   else
-    echo "Не удалось настроить резервное зеркало OpenH264. Обновление RISH продолжается."
-    echo "Настройка будет повторена при следующем обновлении RISH."
+    printf '%s\n' "${MSG[epel.openh264.update_continues]}" "${MSG[epel.openh264.retry_update]}"
   fi
 fi
 
