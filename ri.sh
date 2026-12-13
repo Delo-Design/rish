@@ -185,6 +185,8 @@ source windows.sh
 source scripts/server_common.sh
 source php_multi_install.sh
 source php_helpers.sh
+rish_load_messages mariadb || exit 1
+rish_load_messages mariadb_install || exit 1
 source scripts/mariadb_install.sh
 source create_hotlist.sh
 rish_load_messages swap || exit 1
@@ -1121,59 +1123,54 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   if ! check_step "$STEP"; then
     Up
     echo
-    echo -e "Установка и настройка репозиториев для ${GREEN}MariaDB${WHITE}."
+    printf -- "${MSG[mariadb.install.repo]}\n" "${GREEN}MariaDB${WHITE}"
     Down
     cd /etc/yum.repos.d/ || exit 1
 
+    mariadb_versions=(10.11 11.4 11.8 12.3)
+    mariadb_support_until=(2028-02-16 2029-05-29 2028-06-04 2029-06-12)
+    mariadb_default=1
+    mariadb_menu=()
     echo
-    echo -e "${GREEN}MariaDB${WHITE} на данный момент имеет 4 релиза с долгосрочной поддержкой:"
-    echo "10.11 со сроком поддержки до 16 февраля 2028"
-    echo -e "${GREEN}11.4${WHITE}  со сроком поддержки до 29 мая 2029"
-    echo "11.8  со сроком поддержки до 4 июня 2028"
-    echo "12.3  со сроком поддержки до 12 июня 2029"
+    printf -- "${MSG[mariadb.install.lts]}\n" "${GREEN}MariaDB${WHITE}"
+    for i in "${!mariadb_versions[@]}"; do
+      release="${mariadb_versions[i]}"
+      mariadb_menu+=("MariaDB $release")
+      if ((i == mariadb_default)); then
+        release="$GREEN$release$WHITE"
+      fi
+      printf -- "${MSG[mariadb.install.support]}\n" "$release" "${mariadb_support_until[i]}"
+    done
     echo
-    echo "Какой релиз ставить?"
+    printf '%s\n' "${MSG[mariadb.install.choose]}"
     while true; do
       Maria_Version_Custom=0
-      vertical_menu "current" 2 0 10 default=1 "MariaDB 10.11" "MariaDB 11.4" "MariaDB 11.8" "MariaDB 12.3" "Ввести другую версию вручную"
+      vertical_menu current 2 0 10 "default=$mariadb_default" "${mariadb_menu[@]}" "${MSG[mariadb.install.manual]}"
       choice=$?
-      case "$choice" in
-      0)
-        Maria_Version="10.11"
-        ;;
-      1)
-        Maria_Version="11.4"
-        ;;
-      2)
-        Maria_Version="11.8"
-        ;;
-      3)
-        Maria_Version="12.3"
-        ;;
-      4)
+      if ((choice < ${#mariadb_versions[@]})); then
+        Maria_Version="${mariadb_versions[choice]}"
+      elif ((choice == ${#mariadb_versions[@]})); then
         Maria_Version_Custom=1
-        echo -e -n "Введите версию MariaDB в формате ${GREEN}X.Y${WHITE} (пустая строка для возврата в меню): ${GREEN}"
+        printf -- "${MSG[mariadb.install.prompt]} %s" "${GREEN}X.Y${WHITE}" "$GREEN"
         read -r -e Maria_Version
-        echo -e -n "${WHITE}"
+        printf '%s' "$WHITE"
         if [[ -z "$Maria_Version" ]]; then
           continue
         fi
         if [[ ! "$Maria_Version" =~ ^[0-9]+\.[0-9]+$ ]]; then
-          echo -e "${RED}Некорректная версия.${WHITE} Используйте формат X.Y, например 12.2."
+          printf -- "${MSG[mariadb.install.invalid]}\n" "${YELLOW}X.Y${WHITE}" "${GREEN}12.2${WHITE}"
           continue
         fi
-        ;;
-      *)
+      else
         continue
-        ;;
-      esac
+      fi
 
-      echo -e "Выбрана версия ${GREEN}${Maria_Version}${WHITE}"
+      printf -- "${MSG[common.mariadb_version]}\n" "$GREEN$Maria_Version$WHITE"
 
       if ! timeout --kill-after=5s 90s bash /root/rish/scripts/mariadb_repo_setup.sh --mariadb-server-version="${Maria_Version}" --skip-maxscale
       then
         if ((Maria_Version_Custom)); then
-          echo -e "${RED}Указанная версия MariaDB недоступна.${WHITE} Выберите другую версию."
+          printf -- "${MSG[mariadb.install.unavailable]}\n" "$RED$Maria_Version$WHITE"
           continue
         fi
         {
@@ -1197,13 +1194,14 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   if ! check_step "$STEP"; then
     Up
     echo
-    echo -e "Установка ${GREEN}MariaDB${WHITE} в качестве базы данных."
+    printf -- "${MSG[common.package.install]}\n" "${GREEN}MariaDB${WHITE}"
     Down
     if mariadb_install; then
       mark_step_completed "$STEP"
     else
       Up
-      echo -e "Установка или проверка ${RED}MariaDB завершилась ошибкой${WHITE}."
+      printf -- "${MSG[common.package.verify_failed]}\n" "${RED}MariaDB${WHITE}"
+      printf '%s\n' "${MSG[installer.stopped]}"
       Down
       exit 1
     fi

@@ -9,30 +9,34 @@ mariadb_check_value() {
   query="$3"
 
   if ! actual="$(mariadb -uroot -NBe "$query" 2>/dev/null)"; then
-    echo -e "Ошибка проверки MariaDB: ${RED}${label}${WHITE}"
+    printf -- "${MSG[mariadb.install.check_failed]}\n" "$RED$label$WHITE"
     return 1
   fi
 
   if [[ "$actual" != "$expected" ]]; then
-    echo -e "Ошибка проверки MariaDB: ${label}: ожидалось ${GREEN}${expected}${WHITE}, получено ${RED}${actual}${WHITE}"
+    printf -- "${MSG[mariadb.install.mismatch]}\n" "$label" "$GREEN$expected$WHITE" "$RED$actual$WHITE"
     return 1
   fi
 }
 
 mariadb_verify_installation() {
-  local expected_buffer_pool_mb="${1:-}"
+  local expected_buffer_pool_mb="${1:-}" pool_label
 
-  mariadb_check_value "anonymous users удалены" "0" "SELECT COUNT(*) FROM mysql.user WHERE User='';" || return 1
-  mariadb_check_value "test database удалена" "0" "SELECT COUNT(*) FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='test';" || return 1
-  mariadb_check_value "root доступен только локально" "0" "SELECT COUNT(*) FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');" || return 1
-  mariadb_check_value "server charset" "utf8mb4" "SELECT @@character_set_server;" || return 1
-  mariadb_check_value "server collation" "utf8mb4_unicode_ci" "SELECT @@collation_server;" || return 1
+  mariadb_check_value "${MSG[mariadb.install.check.anonymous]}" "0" \
+    "SELECT COUNT(*) FROM mysql.user WHERE User='';" || return 1
+  mariadb_check_value "${MSG[mariadb.install.check.test]}" "0" \
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='test';" || return 1
+  mariadb_check_value "${MSG[mariadb.install.check.remote_root]}" "0" \
+    "SELECT COUNT(*) FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');" || return 1
+  mariadb_check_value "${MSG[mariadb.install.check.charset]}" "utf8mb4" "SELECT @@character_set_server;" || return 1
+  mariadb_check_value "${MSG[mariadb.install.check.collation]}" "utf8mb4_unicode_ci" "SELECT @@collation_server;" || return 1
   if [[ -n "$expected_buffer_pool_mb" ]]; then
-    mariadb_check_value "InnoDB buffer pool, MB" "$expected_buffer_pool_mb" "SELECT FLOOR(@@innodb_buffer_pool_size / 1048576);" || return 1
+    printf -v pool_label -- "${MSG[mariadb.install.check.pool]}" "${MSG[common.mib]}"
+    mariadb_check_value "$pool_label" "$expected_buffer_pool_mb" "SELECT FLOOR(@@innodb_buffer_pool_size / 1048576);" || return 1
   fi
 
   Up
-  echo -e "Проверки MariaDB: ${GREEN}OK${WHITE}"
+  printf -- "${MSG[mariadb.install.checks_ok]}\n" "${GREEN}OK${WHITE}"
   Down
 }
 
@@ -70,7 +74,7 @@ mariadb_configure_buffer_pool() {
   local buffer_pool_size
 
   if [[ -e "$config_file" ]]; then
-    echo -e "Конфигурация MariaDB ${YELLOW}${config_file}${WHITE} уже существует и не будет изменена."
+    printf -- "${MSG[mariadb.install.pool_existing]}\n" "$YELLOW$config_file$WHITE"
     return
   fi
 
@@ -91,32 +95,32 @@ innodb_buffer_pool_size=${buffer_pool_size}
 EOF
   chmod 644 "$config_file"
 
-  echo -e "Размер InnoDB buffer pool для этого сервера: ${GREEN}${buffer_pool_size}${WHITE}."
+  printf -- "${MSG[mariadb.install.pool_size]}\n" "$GREEN$buffer_pool_size$WHITE"
 }
 
 mariadb_install() {
 
   Install MariaDB-server MariaDB-client || return 1
   if ! mariadb --version >/dev/null; then
-    echo "Не удалось запустить клиент MariaDB. Настройка остановлена."
+    printf '%s\n' "${MSG[mariadb.install.client_failed]}"
     return 1
   fi
   if ! systemctl start mariadb; then
-    echo "Не удалось запустить службу MariaDB. Настройка остановлена."
-    echo "Проверьте состояние: systemctl status mariadb --no-pager -l"
+    printf -- "${MSG[common.service_start_failed]}\n" "${RED}MariaDB${WHITE}"
+    printf -- "${MSG[common.check_status]}\n" "${YELLOW}systemctl status mariadb --no-pager -l${WHITE}"
     return 1
   fi
   if ! systemctl is-active --quiet mariadb; then
-    echo "Служба MariaDB не перешла в рабочее состояние. Настройка остановлена."
+    printf '%s\n' "${MSG[mariadb.install.inactive]}"
     return 1
   fi
   if ! systemctl enable mariadb; then
-    echo "Не удалось включить автозапуск службы MariaDB. Настройка остановлена."
+    printf '%s\n' "${MSG[mariadb.install.enable_failed]}"
     return 1
   fi
 
   Up
-  echo -e "Производим настройку безопасности ${GREEN}mysql_secure_installation${WHITE}"
+  printf -- "${MSG[mariadb.install.secure]}\n" "${GREEN}mariadb-secure-installation${WHITE}"
   Down
   sed -i '/character-set-server=/d' /etc/my.cnf.d/server.cnf
   sed -i '/collation-server=/d' /etc/my.cnf.d/server.cnf
@@ -133,19 +137,18 @@ y
 
 EOF
   then
-    echo "Настройка безопасности MariaDB завершилась ошибкой. Установка остановлена."
+    printf '%s\n' "${MSG[mariadb.install.secure_failed]}"
     return 1
   fi
   # mysql -uroot  -e "ALTER USER root@localhost IDENTIFIED VIA mysql_native_password USING PASSWORD(\"${pass}\");"
   sed -i "s/^#bind-address.*$/bind-address=127.0.0.1/" /etc/my.cnf.d/server.cnf
   mariadb_configure_buffer_pool || return 1
   if ! systemctl restart mariadb; then
-    echo "Не удалось перезапустить службу MariaDB. Настройка остановлена."
-    echo "Проверьте состояние: systemctl status mariadb --no-pager -l"
+    printf '%s\n' "${MSG[mariadb.restart.failed]}" "${YELLOW}systemctl status mariadb --no-pager -l${WHITE}"
     return 1
   fi
   if ! systemctl is-active --quiet mariadb; then
-    echo "Служба MariaDB не работает после перезапуска. Настройка остановлена."
+    printf '%s\n' "${MSG[mariadb.install.after_restart]}"
     return 1
   fi
   mariadb_verify_installation "$MARIADB_EXPECTED_BUFFER_POOL_MB"
