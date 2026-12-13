@@ -1,32 +1,33 @@
 #!/bin/bash
-clear
-# Путь к конфигурационному файлу
-CONFIG_FILE="/root/rish/rish_config.sh"
-
-# Подключение файла windows.sh
-source /root/rish/windows.sh
-
-# Проверяем, существует ли конфигурационный файл
-if [ ! -f "$CONFIG_FILE" ]; then
-    touch "$CONFIG_FILE"
+RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || exit 1
+CONFIG_FILE="$RISH_HOME/rish_config.sh"
+unset RISH_LANG
+if [[ ! -f "$CONFIG_FILE" ]]; then
+    touch "$CONFIG_FILE" || exit 1
 fi
+# shellcheck source=/dev/null
+source "$CONFIG_FILE" || exit 1
+source "$RISH_HOME/scripts/i18n.sh" || exit 1
+rish_load_messages common || exit 1
+rish_load_messages local_router || exit 1
+source "$RISH_HOME/windows.sh" || exit 1
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-WHITE='\033[0m'
-# Подключаем конфигурационный файл
-source "$CONFIG_FILE"
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+YELLOW=$'\033[0;33m'
+WHITE=$'\033[0m'
+clear
 
 # Функция для запроса логина и пароля у пользователя
 request_credentials() {
-    echo "Введите логин для роутера (или нажмите Enter для выхода):"
+    printf '%s\n' "${MSG[local_router.login]}"
     read -r -e ROUTER_LOGIN
     if [ -z "$ROUTER_LOGIN" ]; then
-        echo "Логин не введен. Выход из скрипта."
+        printf '%s\n' "${MSG[local_router.login_empty]}"
         exit 1
     fi
-    echo "Введите пароль для роутера:"
-    read -r -e ROUTER_PASSWORD
+    printf '%s\n' "${MSG[local_router.password]}"
+    read -r -s ROUTER_PASSWORD
     echo
 }
 
@@ -43,10 +44,10 @@ check_router_ip() {
 if [ -z "$ROUTER_IP" ]; then
     DEFAULT_ROUTER_IP=$(ip route | grep default | awk '{print $3}')
     if [ -z "$DEFAULT_ROUTER_IP" ]; then
-        echo "Не удалось определить адрес роутера. Используем адрес 192.168.1.1"
         DEFAULT_ROUTER_IP="192.168.1.1"
+        printf -- "${MSG[local_router.ip_default]}\n" "$YELLOW$DEFAULT_ROUTER_IP$WHITE"
     fi
-    echo "Введите IP адрес роутера (нажмите Enter для значения по умолчанию):"
+    printf '%s\n' "${MSG[local_router.ip_prompt]}"
     read -r -e -i "$DEFAULT_ROUTER_IP" ROUTER_IP
     sed -i '/^ROUTER_IP=/d' "$CONFIG_FILE"
     echo "ROUTER_IP=\"$ROUTER_IP\"" >> "$CONFIG_FILE"
@@ -54,30 +55,31 @@ fi
 
 # Проверяем доступность существующего ROUTER_IP
 if ! check_router_ip "$ROUTER_IP"; then
-    echo -e "${RED}Роутер недоступен ${WHITE} по  адресу ${RED}$ROUTER_IP${WHITE}."
-    echo "Попробуйте ввести другой IP адрес роутера."
+    printf -- "${MSG[local_router.unreachable]}\n" "$RED$ROUTER_IP$WHITE"
+    printf '%s\n' "${MSG[local_router.retry_ip]}"
     echo
     DEFAULT_ROUTER_IP=$(ip route | grep default | awk '{print $3}')
     if [ -z "$DEFAULT_ROUTER_IP" ]; then
         DEFAULT_ROUTER_IP="192.168.1.1"
     fi
-    echo "Введите новый IP адрес роутера (нажмите Enter для значения по умолчанию):"
+    printf '%s\n' "${MSG[local_router.ip_prompt]}"
     read -r -e -i "$DEFAULT_ROUTER_IP" ROUTER_IP
     sed -i '/^ROUTER_IP=/d' "$CONFIG_FILE"
     echo "ROUTER_IP=\"$ROUTER_IP\"" >> "$CONFIG_FILE"
     if ! check_router_ip "$ROUTER_IP"; then
         echo
-        echo -e "${RED}Роутер недоступен ${WHITE} по  адресу ${RED}$ROUTER_IP${WHITE}. Проверьте подключение и повторите попытку."
+        printf -- "${MSG[local_router.unreachable]}\n" "$RED$ROUTER_IP$WHITE"
+        printf '%s\n' "${MSG[local_router.check_connection]}"
         echo
-        vertical_menu "current" 2 0 5 "Нажмите Enter"
+        vertical_menu current 2 0 5 "${MSG[common.press_enter]}"
         exit 1
     fi
 fi
 
-echo "IP адрес роутера: $ROUTER_IP"
+printf -- "${MSG[local_router.ip]}\n" "$GREEN$ROUTER_IP$WHITE"
 
 # Директория для хранения временных файлов
-WORK_DIR="/root/rish"
+WORK_DIR="$RISH_HOME"
 COOKIE_JAR="$WORK_DIR/cookies.txt"
 HEADER_FILE="$WORK_DIR/headers.txt"
 RESPONSE_FILE="$WORK_DIR/response.txt"
@@ -93,16 +95,12 @@ authenticate() {
 
     # Обновляем переменные из конфига (очищаем текущие значения)
     unset ROUTER_LOGIN MD5_HASH REALM_SAVED
+    # shellcheck source=/dev/null
     [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
 
     # Проверяем, что ВСЕ поля есть и md5 соответствует актуальному realm
     if [ -z "$ROUTER_LOGIN" ] || [ -z "$MD5_HASH" ] || [ -z "$REALM_SAVED" ] || [ "$REALM_SAVED" != "$REALM" ]; then
-        echo "Введите логин для роутера (или нажмите Enter для выхода):"
-        read -r -e ROUTER_LOGIN
-        [ -z "$ROUTER_LOGIN" ] && exit 1
-        echo "Введите пароль для роутера:"
-        read -r -e ROUTER_PASSWORD
-        echo
+        request_credentials
         MD5_HASH=$(echo -n "$ROUTER_LOGIN:$REALM:$ROUTER_PASSWORD" | openssl md5 | awk '{print $2}')
         # Обновляем только при полной информации
         sed -i '/^MD5_HASH=/d' "$CONFIG_FILE"
@@ -128,8 +126,8 @@ authenticate() {
     if [ "$response" -eq 200 ]; then
         return 0
     else
-        echo "Ошибка авторизации. Код ответа: $response"
-        echo "Пожалуйста, введите корректный логин и пароль."
+        printf -- "${MSG[local_router.auth_failed]}\n" "$RED$response$WHITE"
+        printf '%s\n' "${MSG[local_router.retry_login]}"
         sed -i '/^MD5_HASH=/d' "$CONFIG_FILE"
         sed -i '/^ROUTER_LOGIN=/d' "$CONFIG_FILE"
         sed -i '/^REALM_SAVED=/d' "$CONFIG_FILE"
@@ -147,7 +145,7 @@ save_config() {
     -H "Content-Type: application/json" -d "{}")
 
   if [ "$code" -eq 401 ]; then
-    echo "Сессия истекла, повторная авторизация перед сохранением..."
+    printf '%s\n' "${MSG[local_router.session_expired]}"
     authenticate
     code=$(curl --connect-timeout 10 -m 10 -s -o /dev/null -w "%{http_code}" \
       -b "$COOKIE_JAR" -X POST "$url" \
@@ -155,9 +153,9 @@ save_config() {
   fi
 
   if [ "$code" -eq 200 ]; then
-    echo -e "Конфигурация успешно ${GREEN}сохранена${WHITE}."
+    printf -- "${MSG[local_router.saved]}\n" "$GREEN" "$WHITE"
   else
-    echo -e "Конфигурацию ${RED}не удалось${WHITE} сохранить (${YELLOW}код${WHITE} $code)."
+    printf -- "${MSG[local_router.save_failed]}\n" "$RED$code$WHITE"
   fi
 }
 
@@ -174,7 +172,7 @@ add_domain() {
         -d "$ADD_DATA")
 
     if [ "$RESPONSE_CODE" -eq 401 ]; then
-        echo "Сессия истекла, повторная авторизация..."
+        printf '%s\n' "${MSG[local_router.session_expired]}"
         authenticate
         RESPONSE_CODE=$(curl --connect-timeout 10 -m 10 -s -o "$RESPONSE_FILE" -w "%{http_code}" -b "$COOKIE_JAR" \
             -X POST "$ADD_URL" \
@@ -183,10 +181,10 @@ add_domain() {
     fi
 
     if [ "$RESPONSE_CODE" -eq 200 ]; then
-        echo -e "Домен ${GREEN}$domain${WHITE} успешно добавлен с IP ${GREEN}$ip_address${WHITE}."
+        printf -- "${MSG[local_router.added]}\n" "$GREEN$domain$WHITE" "$GREEN$ip_address$WHITE"
         save_config
     else
-        echo -e "Ошибка при добавлении домена. Код ответа: ${RED}$RESPONSE_CODE${WHITE}"
+        printf -- "${MSG[local_router.add_failed]}\n" "$domain" "$RED$RESPONSE_CODE$WHITE"
         cat "$RESPONSE_FILE"
     fi
     rm -f "$RESPONSE_FILE"
@@ -198,17 +196,17 @@ delete_domain() {
         -X DELETE "$DELETE_URL")
 
     if [ "$RESPONSE_CODE" -eq 401 ]; then
-        echo "Сессия истекла, повторная авторизация..."
+        printf '%s\n' "${MSG[local_router.session_expired]}"
         authenticate
         RESPONSE_CODE=$(curl -s -o "$DELETE_RESPONSE_FILE" -w "%{http_code}" -b "$COOKIE_JAR" \
             -X DELETE "$DELETE_URL")
     fi
 
     if [ "$RESPONSE_CODE" -eq 200 ]; then
-        echo -e "Запись ${GREEN}$selected_domain${WHITE} успешно удалена."
+        printf -- "${MSG[local_router.deleted]}\n" "$GREEN$selected_domain$WHITE"
         save_config
     else
-        echo -e "Ошибка при удалении записи. Код ответа: ${RED}$RESPONSE_CODE${WHITE}"
+        printf -- "${MSG[local_router.delete_failed]}\n" "$selected_domain" "$RED$RESPONSE_CODE$WHITE"
         cat "$DELETE_RESPONSE_FILE"
     fi
     rm -f "$DELETE_RESPONSE_FILE"
@@ -220,24 +218,29 @@ do
   RESPONSE_CODE=$(curl -s -o "$RESPONSE_FILE" -w "%{http_code}" -b "$COOKIE_JAR" "http://$ROUTER_IP/rci/show/running-config")
 
   if [ "$RESPONSE_CODE" -eq 401 ]; then
-      echo "Сессия истекла, повторная авторизация..."
+      printf '%s\n' "${MSG[local_router.session_expired]}"
       authenticate
       RESPONSE_CODE=$(curl -s -o "$RESPONSE_FILE" -w "%{http_code}" -b "$COOKIE_JAR" "http://$ROUTER_IP/rci/show/running-config")
   fi
 
+  if [[ "$RESPONSE_CODE" != 200 ]]; then
+      printf -- "${MSG[local_router.list_failed]}\n" "$RED$RESPONSE_CODE$WHITE"
+      rm -f "$RESPONSE_FILE"
+      vertical_menu current 2 0 5 "${MSG[common.press_enter]}"
+      exit 1
+  fi
   RESPONSE_CONTENT=$(<"$RESPONSE_FILE")
   rm -f "$RESPONSE_FILE"
 
-  messages=$(echo "$RESPONSE_CONTENT" | sed -n '/"message": \[/,/^\s*\]/p' | sed '1d;$d' | sed 's/^[ \t]*"//;s/",\?$//')
+  messages=$(printf '%s\n' "$RESPONSE_CONTENT" | sed -n '/"message": \[/,/^[[:space:]]*\]/p' | sed -E '1d;$d;s/^[[:space:]]*"//;s/",?$//')
   mapfile -t array < <(echo "$messages" | grep "^ip host" | tr -d '\r')
   echo
-  echo "Выберите нужную запись для удаления или добавьте новый домен."
-  echo "Нажмите Esc для выхода"
+  printf '%s\n' "${MSG[local_router.choose]}" "${MSG[local_router.exit_hint]}"
   echo
 
-  if [ ${#array[@]} -eq 0 ]; then
-    sorted_array=("Добавить домен")
-  else
+  record_menu=("${MSG[local_router.add]}")
+  record_domains=()
+  if (( ${#array[@]} )); then
     max_length=0
     unset domains_ips
     declare -A domains_ips
@@ -250,19 +253,15 @@ do
         fi
     done
 
-    formatted_array=()
-    for domain in "${!domains_ips[@]}"; do
-        ip=${domains_ips["$domain"]}
-        formatted_line=$(printf "%-${max_length}s %s" "$domain" "$ip")
-        formatted_array+=("$formatted_line")
+    # Выбор записи зависит от индекса, а не от текста строки меню.
+    mapfile -t record_domains < <(printf '%s\n' "${!domains_ips[@]}" | sort)
+    for domain in "${record_domains[@]}"; do
+        printf -v formatted_line '%-*s %s' "$max_length" "$domain" "${domains_ips[$domain]}"
+        record_menu+=("$formatted_line")
     done
-
-    sorted_array=()
-    mapfile -t sorted_array < <(printf '%s\n' "${formatted_array[@]}" | sort)
-    sorted_array=("Добавить домен" "${sorted_array[@]}")
   fi
 
-  vertical_menu "current" 2 30 30 "${sorted_array[@]}"
+  vertical_menu current 2 30 30 "${record_menu[@]}"
   choice=$?
   if (( choice > 254 )); then
       exit
@@ -272,6 +271,7 @@ do
     conf_dir="/etc/httpd/conf.d"
     domain_files=()
     for file in "$conf_dir"/*.conf; do
+        [[ -f "$file" ]] || continue
         filename=$(basename "$file")
         if [[ "$filename" == "userdir.conf" || "$filename" == "welcome.conf" || "$filename" == "ssl.conf" || \
               "$filename" == "README" || "$filename" == "000-default.conf" || "$filename" == "000-default-ssl.conf" ]]; then
@@ -290,42 +290,43 @@ do
         domain_files+=("$domain")
     done
 
-    if [ ${#domain_files[@]} -eq 0 ]; then
-        echo -e "${RED}Внимание!${WHITE}. Не найдено ни одного хоста для добавления."
-        echo "Вам следует создать хотя бы один сайт, чтобы домен работал."
+    sorted_domains=()
+    if (( ${#domain_files[@]} )); then
+        mapfile -t sorted_domains < <(printf '%s\n' "${domain_files[@]}" | sort)
+    else
+        printf '%s! %s\n' "$YELLOW${MSG[common.warning]}$WHITE" "${MSG[local_router.no_sites]}"
+        printf '%s\n' "${MSG[local_router.site_hint]}"
         echo
     fi
 
-    sorted_domains=($(printf '%s\n' "${domain_files[@]}" | sort))
-    sorted_domains=("Ввести свой домен" "${sorted_domains[@]}")
-
-    echo "Выберите домен для добавления или введите свой."
-    echo "Нажмите Esc для выхода."
-
-    vertical_menu "current" 2 30 30 "${sorted_domains[@]}"
+    printf '%s\n' "${MSG[local_router.choose_domain]}" "${MSG[local_router.exit_hint]}"
+    vertical_menu current 2 30 30 "${MSG[local_router.manual]}" "${sorted_domains[@]}"
     choice=$?
     if (( choice > 254 )); then
         exit
     fi
 
-    selected_domain="${sorted_domains[$choice]}"
     if (( choice == 0 )); then
-        echo "Введите доменное имя, которое хотите добавить (Enter чтобы выйти):"
-        read -e selected_domain
+        printf '%s\n' "${MSG[local_router.domain_prompt]}"
+        read -r -e selected_domain
         selected_domain=$(echo "$selected_domain" | xargs)
         if [ -z "$selected_domain" ]; then
-            echo "Домен не введен. Выход из скрипта."
-            vertical_menu "current" 2 0 5 "Нажмите Enter"
+            printf '%s\n' "${MSG[local_router.domain_empty]}"
+            vertical_menu current 2 0 5 "${MSG[common.press_enter]}"
             exit 1
         fi
+    else
+        selected_domain="${sorted_domains[choice - 1]}"
     fi
 
     ip_address=$(hostname -I | awk '{print $1}')
 
     echo
-    echo -e "Домен: ${GREEN}${selected_domain}${WHITE} будет добавлен с IP ${GREEN}$ip_address${WHITE}"
+    printf -- "${MSG[local_router.preview]}\n" "$GREEN$selected_domain$WHITE" "$GREEN$ip_address$WHITE"
     echo
-    vertical_menu "current" 2 0 5 "Добавить ${selected_domain}" "Добавить ${selected_domain} и www.${selected_domain}" "Ничего не добавлять"
+    printf -v add_one -- "${MSG[local_router.add_one]}" "$selected_domain"
+    printf -v add_www -- "${MSG[local_router.add_www]}" "$selected_domain" "www.$selected_domain"
+    vertical_menu current 2 0 5 "$add_one" "$add_www" "${MSG[common.cancel]}"
     choice=$?
     case "$choice" in
     0)
@@ -339,13 +340,12 @@ do
       ;;
     esac
   else
-    selected_entry=${sorted_array[$choice]}
-    selected_domain=$(echo "$selected_entry" | awk '{print $1}')
+    selected_domain="${record_domains[choice - 1]}"
 
     echo
-    echo -e "Домен: ${GREEN}${selected_domain}${WHITE} будет ${RED}удален${WHITE}"
+    printf -- "${MSG[local_router.confirm_delete]}\n" "$RED$selected_domain$WHITE"
     echo
-    if vertical_menu "current" 2 0 5 "Да" "Нет"
+    if vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"
     then
       delete_domain
     fi
