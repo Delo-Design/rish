@@ -48,3 +48,9 @@ MSG[postupdate.yandex.updated]='Enabled permanent deletion for the %s remote (%s
 MSG[postupdate.yandex.update_failed]='Could not update the %s remote with %s.'
 MSG[postupdate.yandex.summary]='Yandex Disk remotes — total %s, already configured %s, updated %s, failed %s.'
 MSG[postupdate.yandex.retry]='RISH will check the Yandex Disk remotes again on the next update.'
+
+MSG[postupdate.upload.missing]='The pool file %s has no %s setting.'
+MSG[postupdate.upload.confirm]='Create the missing directories and add %s to these pools?'
+MSG[postupdate.upload.restart]='RISH will check the configuration and restart only the affected versions of %s.'
+MSG[postupdate.upload.created]='Created directory %s.'
+MSG[postupdate.upload.added]='Set the temporary upload directory for pool %s to %s.'

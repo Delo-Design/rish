@@ -48,3 +48,9 @@ MSG[postupdate.yandex.updated]='Для подключения %s включен�
 MSG[postupdate.yandex.update_failed]='Для подключения %s не удалось установить %s.'
 MSG[postupdate.yandex.summary]='Яндекс Диск — всего подключений %s, уже настроено %s, обновлено %s, ошибок %s.'
 MSG[postupdate.yandex.retry]='RISH повторит проверку подключений Яндекс Диска при следующем обновлении.'
+
+MSG[postupdate.upload.missing]='В файле %s не задан параметр %s.'
+MSG[postupdate.upload.confirm]='Создать недостающие каталоги и добавить %s в эти пулы?'
+MSG[postupdate.upload.restart]='RISH проверит конфигурацию и перезапустит только затронутые версии %s.'
+MSG[postupdate.upload.created]='Создан каталог %s.'
+MSG[postupdate.upload.added]='Для пула %s задан временный каталог загрузки %s.'

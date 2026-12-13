@@ -573,102 +573,68 @@ if [[ -f /root/rish/index.html ]]; then
   fi
 fi
 
-declare -A missing_tmp_param # ассоциативный массив: php_version_dir => username
+# Настройка upload_tmp_dir в пользовательских пулах PHP-FPM
+missing_tmp_param=()
+while IFS= read -r version; do
+  for conf_file in /etc/opt/remi/"$version"/php-fpm.d/*.conf; do
+    [[ -f "$conf_file" && "${conf_file##*/}" != www.conf ]] || continue
+    if grep -Eq '^[[:space:]]*php(_admin)?_value\[upload_tmp_dir\][[:space:]]*=' "$conf_file"; then
+      continue
+    elif [[ $? != 1 ]]; then
+      printf -- "${MSG[common.file_read_failed]}\n" "$RED$conf_file$WHITE" >&2
+      continue
+    fi
+    missing_tmp_param+=("$conf_file")
+    printf -- "${MSG[postupdate.upload.missing]}\n" "$YELLOW$conf_file$WHITE" 'php_value[upload_tmp_dir]'
+  done
+done < <(get_installed_php_versions)
 
-shopt -s nullglob   # если *.conf не найден — массив пустой, цикл не выполнится
-for php_version_dir in /etc/opt/remi/*; do
-    [ -d "$php_version_dir" ] || continue
-
-    php_fpm_dir="$php_version_dir/php-fpm.d"
-    [[ -d "$php_fpm_dir" ]] || continue
-
-    for conf_file in "$php_version_dir/php-fpm.d"/*.conf; do
-        [[ $(basename "$conf_file") == "www.conf" ]] && continue
-        username=$(basename "$conf_file" .conf)
-        if ! grep -q "php_value\[upload_tmp_dir\]" "$conf_file"; then
-            missing_tmp_param["$conf_file"]="/var/www/$username/tmp"
-            echo -e "${YELLOW}${username} ($(basename "$php_version_dir"))${WHITE}: отсутствует параметр php_value[upload_tmp_dir] "
+if ((${#missing_tmp_param[@]})); then
+  printf "\n${MSG[postupdate.upload.restart]}\n" "${YELLOW}PHP-FPM${WHITE}"
+  printf -- "${MSG[postupdate.upload.confirm]}\n" 'php_value[upload_tmp_dir]'
+  if vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+    RISH_HOME=/root/rish rish_load_messages php_fpm || exit 1
+    source /root/rish/scripts/php_restart.sh || exit 1
+    declare -A changed_tmp_versions=()
+    for conf_file in "${missing_tmp_param[@]}"; do
+      username="${conf_file##*/}"
+      username="${username%.conf}"
+      tmp_dir="/var/www/$username/tmp"
+      if [[ ! -d "$tmp_dir" ]]; then
+        if ! mkdir -- "$tmp_dir"; then
+          printf -- "${MSG[common.folder_create_failed]}\n" "$RED$tmp_dir$WHITE" >&2
+          continue
         fi
+        if ! chown "$username:$username" "$tmp_dir"; then
+          printf -- "${MSG[common.owner_failed]}\n" "$username:$username" "$RED$tmp_dir$WHITE" >&2
+          rmdir -- "$tmp_dir"
+          continue
+        fi
+        printf -- "${MSG[postupdate.upload.created]}\n" "$GREEN$tmp_dir$WHITE"
+      fi
+
+      # Подстановка команды убирает завершающий перевод строки.
+      if ! last_char=$(tail -c 1 "$conf_file"); then
+        printf -- "${MSG[common.file_read_failed]}\n" "$RED$conf_file$WHITE" >&2
+        continue
+      fi
+      separator=''
+      if [[ -n "$last_char" ]]; then separator=$'\n'; fi
+      if ! printf '%sphp_value[upload_tmp_dir] = %s\n' "$separator" "$tmp_dir" >>"$conf_file"; then
+        printf -- "${MSG[common.write_failed]}\n" "$RED$conf_file$WHITE" >&2
+        continue
+      fi
+      php_version_dir="${conf_file%/php-fpm.d/*}"
+      version="${php_version_dir##*/}"
+      changed_tmp_versions["$version"]=1
+      printf -- "${MSG[postupdate.upload.added]}\n" "$GREEN$username ($version)$WHITE" "$GREEN$tmp_dir$WHITE"
     done
-done
-shopt -u nullglob
 
-if [ ${#missing_tmp_param[@]} -gt 0 ]; then
-  echo
-  echo -e "Обнаружены пользователи без параметра ${YELLOW}php_value[upload_tmp_dir]. ${GREEN}Исправить?${WHITE}"
-  if vertical_menu "current" 2 0 5 "Да" "Нет"; then
-      for dir in /var/www/*; do
-        # Проверяем, что это директория и она не является cgi-bin или html
-        dir_name=$(basename "$dir")
-        if [ -d "$dir" ] && [[ "$dir_name" != "cgi-bin" && "$dir_name" != "html" ]]; then
-            # Проверяем, существует ли папка tmp
-            if [ ! -d "$dir/tmp" ]; then
-                # Если папки нет, создаем её и выводим сообщение
-                mkdir "$dir/tmp"
-                echo -e "${GREEN}${dir_name}${WHITE}: папка tmp создана в $dir"
-                chown "${dir_name}:${dir_name}" "$dir/tmp"
-            fi
-        fi
-      done
-      echo
-      # Проходим по каждой версии PHP в /etc/opt/remi/
-      for php_version_dir in /etc/opt/remi/*; do
-          # Проверяем, что это директория
-          if [ -d "$php_version_dir" ]; then
-              # Ищем все конфиги php-fpm.d/ для каждого пользователя, кроме www.conf
-              for conf_file in "$php_version_dir/php-fpm.d"/*.conf; do
-                  # Пропускаем файл www.conf
-                  if [[ $(basename "$conf_file") == "www.conf" ]]; then
-                      continue
-                  fi
-
-                  # Извлекаем имя пользователя из имени файла
-                  username=$(basename "$conf_file" .conf)
-
-                  # Проверяем, существует ли параметр php_value[upload_tmp_dir]
-                  if ! grep -q "php_value\[upload_tmp_dir\]" "$conf_file"; then
-                      # Проверка последнего символа с помощью od
-                      last_char=$(tail -c 1 "$conf_file" | od -An -t u1)
-                      # ASCII код для перевода строки (\n) — это 10
-                      if [ "$last_char" -ne 10 ]; then
-                          echo "Добавляем перевод строки в конец '$conf_file'"
-                          echo "" >> "$conf_file"
-                      fi
-                      # Если параметра нет, добавляем его в конец файла.
-                      echo "php_value[upload_tmp_dir] = /var/www/$username/tmp" >> "$conf_file"
-                      echo -e "${GREEN}${username} ($(basename "$php_version_dir"))${WHITE}: Добавлен параметр php_value[upload_tmp_dir] в $conf_file"
-                  else
-                      echo -e "${username} ($(basename "$php_version_dir")): Параметр php_value[upload_tmp_dir] уже существует в $conf_file"
-                  fi
-              done
-          fi
-      done
-      echo
-      mapfile -t versions < <(rpm -qa | grep php | grep -oP 'php[0-9]{2}' | sort -r | uniq)
-
-      # Перезапуск всех версий
-      for version in "${versions[@]}"; do
-        if /opt/remi/"${version}"/root/usr/sbin/php-fpm -t; then
-          if systemctl restart "${version}-php-fpm"; then
-            echo -e "Версия ${GREEN}${version}${WHITE} корректно перезапущена."
-            echo
-          else
-            echo
-            echo -e "Ошибка при перезапуске ${RED}${version}-php-fpm${WHITE}. Проверьте журналы для диагностики."
-            echo
-          fi
-
-        else
-          echo
-          echo -e "Версия ${RED}${version}${WHITE} имеет проблемы в конфигурационных файлах."
-          echo -e "Сервис ${RED}не был перезапущен${WHITE} и продолжает работать."
-          echo
-          systemctl status "${version}-php-fpm"
-        fi
-      done
+    for version in "${!changed_tmp_versions[@]}"; do
+      php_fpm_restart_version "$version"
+    done
   else
-        echo -e "${YELLOW}Добавление параметра отменено пользователем.${WHITE}"
-        echo
+    printf '%s\n' "${MSG[common.action_cancelled]}"
   fi
 fi
 
