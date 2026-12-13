@@ -579,6 +579,10 @@ check_vhost_handlers() {
     user_name="${key#*:}"
     pool_file="/etc/opt/remi/${php_version}/php-fpm.d/${user_name}.conf"
     source_files="${REFERENCED_POOL_FILES[$key]:-${MSG[check.web.unknown_conf]}}"
+    if [[ ! -x "/opt/remi/${php_version}/root/usr/sbin/php-fpm" ]]; then
+      add_issue check.web.pool_unavailable "" "" "$(highlight_path_list_files "$source_files")" \
+        "$(highlight_path_file "$pool_file")" "${YELLOW}${php_version}-php-fpm${WHITE}"
+    fi
     if [[ ! -f "$pool_file" ]]; then
       add_issue check.web.pool_missing "" "" "$(highlight_path_list_files "$source_files")" "$(highlight_path_file "$pool_file")"
     fi
@@ -618,6 +622,24 @@ check_php_fpm() {
     php_version="$(basename "$php_dir")"
     php_fpm_dir="${php_dir}/php-fpm.d"
     [[ -d "$php_fpm_dir" ]] || continue
+
+    # После удаления пакетов Remi могут остаться созданные RISH пулы.
+    # Ссылки сайтов на эту версию уже показаны в check_vhost_handlers.
+    if [[ ! -x "/opt/remi/${php_version}/root/usr/sbin/php-fpm" ]]; then
+      for pool_file in "$php_fpm_dir"/*.conf; do
+        pool_base="${pool_file##*/}"
+        [[ -f "$pool_file" && "$pool_base" != www.conf ]] || continue
+        key="${php_version}:${pool_base%.conf}"
+        [[ -z "${REFERENCED_POOLS[$key]:-}" ]] || continue
+        if [[ -e "$pool_file.bak" || -L "$pool_file.bak" ]]; then
+          add_issue check.web.pool_backup_exists "" "" "$(highlight_path_file "$pool_file")" "$(highlight_path_file "$pool_file.bak")"
+        else
+          add_issue check.web.pool_orphan "fix_disable_orphan_pool" "$pool_file" \
+            "${YELLOW}${php_version}-php-fpm${WHITE}" "$(highlight_path_file "$pool_file")"
+        fi
+      done
+      continue
+    fi
 
     user_pool_count="$(count_user_pools "$php_fpm_dir")"
     www_conf="${php_fpm_dir}/www.conf"
@@ -1719,7 +1741,7 @@ apply_fix() {
       sed -i 's|^[[:space:]]*Listen[[:space:]]\+443[[:space:]]\+https.*$|Listen 443 https\nProtocols h2 http/1.1|' "$fix_arg" || return 1
       grep -qE '^[[:space:]]*Protocols[[:space:]]+h2[[:space:]]+http/1\.1[[:space:]]*$' "$fix_arg" || return 1
       ;;
-    fix_disable_file)
+    fix_disable_file|fix_disable_orphan_pool)
       if [[ -f "$fix_arg" ]]; then
         disabled_file="${fix_arg}.bak"
         if [[ "${fix_arg##*/}" == "www.conf" ]]; then
