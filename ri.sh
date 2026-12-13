@@ -20,6 +20,19 @@ if grep -q "MYSQLPASS" ~/.bashrc 2>/dev/null; then
   exec bash "${RISH_HOME}/scripts/server_management.sh"
 fi
 
+# До проверки CPU читаем существующие настройки, не создавая файлов.
+cd "${RISH_HOME}" || exit 1
+config_file="/root/rish/rish_config.sh"
+RISH_LANG=ru
+if [[ -f "$config_file" ]]; then
+  # shellcheck source=/dev/null
+  source "$config_file" || exit 1
+fi
+source "${RISH_HOME}/scripts/i18n.sh" || exit 1
+rish_load_messages common || exit 1
+rish_load_messages installer || exit 1
+rish_load_messages server_management || exit 1
+
 RISH_CPU_ARCH=""
 RISH_CPU_MODEL=""
 RISH_CPU_ISA_LEVEL=""
@@ -45,6 +58,7 @@ rish_read_os_release() {
 
 rish_print_cpu_info() {
   local level_color="$GREEN"
+  local level="${RISH_CPU_ISA_LEVEL:-${MSG[server.info.unknown]}}"
 
   if [[ -z "$RISH_CPU_ISA_LEVEL" ]]; then
     level_color="$YELLOW"
@@ -52,12 +66,15 @@ rish_print_cpu_info() {
     level_color="$RED"
   fi
 
-  printf 'Процессор: %b%s%b\n' "$GREEN" "$RISH_CPU_MODEL" "$WHITE"
-  printf 'Архитектура CPU: %b%s%b\n' "$GREEN" "$RISH_CPU_ARCH" "$WHITE"
+  printf -- "${MSG[server.info.cpu]}\n" "${GREEN}${RISH_CPU_MODEL:-${MSG[server.info.unknown]}}${WHITE}"
+  printf -- "${MSG[server.info.arch]}\n" "$GREEN$RISH_CPU_ARCH$WHITE"
   if [[ "$RISH_CPU_ARCH" == "x86_64" ]]; then
-    printf 'Доступный уровень инструкций CPU: %b%s%b\n' "$level_color" "${RISH_CPU_ISA_LEVEL:-не определён}" "$WHITE"
+    if [[ "$RISH_CPU_ISA_LEVEL" == x86-64 ]]; then
+      printf -v level -- "${MSG[installer.cpu.baseline]}" "$RISH_CPU_ISA_LEVEL"
+    fi
+    printf -- "${MSG[installer.cpu.level]}\n" "$level_color$level$WHITE"
     if ((RISH_CPU_REQUIRES_V3)); then
-      printf 'Требование RISH на EL10: не ниже %bx86-64-v3%b.\n' "$GREEN" "$WHITE"
+      printf -- "${MSG[installer.cpu.required]}\n" EL10 "${GREEN}x86-64-v3${WHITE}"
     fi
   fi
 }
@@ -68,11 +85,10 @@ rish_check_cpu_compatibility() {
   RISH_CPU_REQUIRES_V3=0
   RISH_CPU_ISA_LEVEL=""
   if ! RISH_CPU_ARCH="$(uname -m)" || [[ -z "$RISH_CPU_ARCH" ]]; then
-    echo "Не удалось определить архитектуру CPU. Установка RISH остановлена."
+    printf '%s\n' "${MSG[installer.cpu.arch_failed]}"
     return 1
   fi
   RISH_CPU_MODEL="$(awk '/^model name[[:space:]]*:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' /proc/cpuinfo 2>/dev/null)"
-  RISH_CPU_MODEL="${RISH_CPU_MODEL:-не определена}"
 
   if [[ "$RISH_CPU_ARCH" == "x86_64" ]]; then
     if [[ "$OS_VERSION" == "10" ]]; then
@@ -87,7 +103,7 @@ rish_check_cpu_compatibility() {
       [[ -x "$loader" ]] || continue
       if loader_help="$(LC_ALL=C "$loader" --help 2>/dev/null)" &&
         [[ "$loader_help" == *"Subdirectories of glibc-hwcaps directories"* ]]; then
-        RISH_CPU_ISA_LEVEL="x86-64 (baseline)"
+        RISH_CPU_ISA_LEVEL="x86-64"
         for level in 4 3 2; do
           if [[ "$loader_help" == *"x86-64-v${level} (supported"* ]]; then
             RISH_CPU_ISA_LEVEL="x86-64-v${level}"
@@ -103,22 +119,22 @@ rish_check_cpu_compatibility() {
   if ((RISH_CPU_REQUIRES_V3)) && [[ "$RISH_CPU_ISA_LEVEL" != "x86-64-v3" && "$RISH_CPU_ISA_LEVEL" != "x86-64-v4" ]]; then
     echo
     if [[ -z "$RISH_CPU_ISA_LEVEL" ]]; then
-      echo "Не удалось проверить поддержку x86-64-v3 через загрузчик glibc."
+      printf -- "${MSG[installer.cpu.check_failed]}\n" x86-64-v3 glibc
     else
-      printf 'Внимание: доступный CPU не поддерживает %bx86-64-v3%b.\n' "$RED" "$WHITE"
+      printf -- "${MSG[installer.cpu.unsupported]}\n" "${RED}x86-64-v3${WHITE}"
     fi
-    echo "PHP из Remi и MariaDB из внешнего репозитория для EL10 требуют x86-64-v3."
-    echo "Штатная MariaDB AlmaLinux для v2 не решает несовместимость PHP из Remi."
+    printf -- "${MSG[installer.cpu.packages]}\n" EL10 x86-64-v3
+    printf -- "${MSG[installer.cpu.mariadb]}\n" x86-64-v2
     echo
-    echo "Используйте AlmaLinux 9 либо VPS с доступной поддержкой x86-64-v3."
-    echo "Установка RISH остановлена до изменения настроек и установки пакетов."
+    printf -- "${MSG[installer.cpu.advice]}\n" 'AlmaLinux 9' x86-64-v3
+    printf '%s\n' "${MSG[installer.cpu.stopped]}"
     return 1
   fi
   return 0
 }
 
 if ! rish_read_os_release /etc/os-release && ! rish_read_os_release /usr/lib/os-release; then
-  echo "Не удалось определить ID и основной номер версии Linux из os-release. Установка RISH остановлена."
+  printf -- "${MSG[installer.os.release_failed]}\n" os-release
   exit 1
 fi
 
@@ -126,9 +142,6 @@ fi
 if ! rish_check_cpu_compatibility; then
   exit 1
 fi
-
-# Путь к конфигурационному файлу
-config_file="/root/rish/rish_config.sh"
 
 # Проверяем существование файла
 if [ ! -f "$config_file" ]; then
@@ -156,14 +169,6 @@ add_var_if_not_exists "RISH_LANG" "RISH_LANG=ru"
 SYSTEM_UPDATE_MARKER="/run/rish/system-update-performed"
 EARLY_REBOOT_REASONS=()
 
-cd "${RISH_HOME}" || exit
-
-RISH_LANG=ru
-# shellcheck source=/dev/null
-source "$config_file" || exit 1
-source "${RISH_HOME}/scripts/i18n.sh" || exit 1
-rish_load_messages common || exit 1
-rish_load_messages installer || exit 1
 rish_load_messages steps || exit 1
 source scripts/steps.sh || exit 1
 if ! initialize_completed_steps true; then
@@ -193,12 +198,11 @@ rish_load_messages epel || exit 1
 source scripts/install_rclone.sh
 source scripts/epel.sh
 
-if ! rish_initialize_split_screen; then
+if ! rish_initialize_split_screen "${MSG[server.terminal.size_error]}"; then
   exit 1
 fi
 
 if ! check_step "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"; then
-  rish_load_messages server_management || exit 1
   rish_dns_management_migrate_legacy_state
   dns_migration_status=$?
   case "$dns_migration_status" in
@@ -219,13 +223,12 @@ fi
 
 if (( lines < 40 || columns < 140 )); then
   echo
-  echo "Размер окна вашего терминала слишком маленький."
-  echo -e "Советуем увеличить окно терминала до размера ${RED}140x40${WHITE} символов."
-  echo "Иначе вывод на экран возможно будет некорректным."
+  printf '%s\n' "${MSG[server.terminal.small]}"
+  printf -- "${MSG[server.terminal.recommended]}\n" "${YELLOW}140x40${WHITE}"
+  printf '%s\n' "${MSG[server.terminal.warning]}"
   echo
-  if vertical_menu "current" 2 0 5  "Остановить выполнение скрипта установки" "Хорошо понятно. Продолжаем"
-  then
-    echo -e "Продолжить выполнение можно выполнив команду ${GREEN}/root/rish/ri.sh${WHITE}"
+  if vertical_menu current 2 0 5 "${MSG[installer.terminal.stop]}" "${MSG[server.terminal.continue]}"; then
+    printf -- "${MSG[installer.terminal.resume]}\n" "${GREEN}/root/rish/ri.sh${WHITE}"
     exit 1
   fi
 fi
@@ -236,31 +239,29 @@ if [[ -s "${RISH_HOME}/version" ]]; then
   RISH_VERSION=$(tr -d '\r' < "${RISH_HOME}/version" | awk '{$1=$1; print; exit}')
 fi
 
-if [[ -n "${RISH_VERSION}" ]]; then
-  echo -e "Устанавливаемая версия RISH: ${GREEN}${RISH_VERSION}${WHITE}"
+if [[ -n "${RISH_VERSION:-}" ]]; then
+  printf -- "${MSG[server.info.version]}\n" "$GREEN$RISH_VERSION$WHITE"
 else
-  echo -e "Устанавливаемая версия RISH: ${YELLOW}не определена${WHITE}"
+  printf -- "${MSG[server.info.version]}\n" "$YELLOW${MSG[server.info.version_unknown]}$WHITE"
 fi
 
 if command -v lsb_release >/dev/null 2>&1; then
   CURRENT_OS=$(lsb_release -d -s)
-  echo -e "Ваша версия Linux: ${RED}${CURRENT_OS}${WHITE}"
 elif [[ -f /etc/system-release ]]; then
   CURRENT_OS=$(head -1 /etc/system-release)
-  echo -e "Ваша версия Linux: ${GREEN}${CURRENT_OS}${WHITE}"
 elif [[ -f /etc/issue ]]; then
   CURRENT_OS=$(head -2 /etc/issue)
-  echo -e "Ваша версия Linux: ${RED}${CURRENT_OS}${WHITE}"
 else
-  echo -e "${RED}Невозможно определить вашу версию Linux${WHITE}"
+  printf '%s\n' "${MSG[installer.os.unknown]}"
   exit 1
 fi
+printf -- "${MSG[server.info.linux]}\n" "$GREEN$CURRENT_OS$WHITE"
 
 if [[ -f /etc/redhat-release ]] || grep -q 'ID_LIKE=.*rhel' /etc/os-release 2>/dev/null; then
-    echo "Система относится к семейству RHEL."
+  printf -- "${MSG[installer.os.family]}\n" RHEL
 else
-    echo "Система НЕ относится к семейству RHEL."
-    exit 1
+  printf -- "${MSG[installer.os.unsupported]}\n" RHEL
+  exit 1
 fi
 
 rish_print_cpu_info
@@ -482,13 +483,13 @@ OpenFirewall() {
   fi
 }
 
-echo -e "${GREEN}System memory:${WHITE}"
+printf '%s\n' "${GREEN}${MSG[server.info.memory]}${WHITE}"
 free -m
-echo ""
+echo
 
-echo -e "${GREEN}Disk space:${WHITE}"
+printf '%s\n' "${GREEN}${MSG[server.info.disk]}${WHITE}"
 df -h -P -l -x tmpfs -x devtmpfs
-echo ""
+echo
 
 if ! grep -q "MYSQLPASS" ~/.bashrc; then
   # На сервере с уже подключённым EPEL OpenH264 может понадобиться до шага 900.
