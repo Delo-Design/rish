@@ -1529,23 +1529,28 @@ rish_fw_server_lock_enable() (
   local peer="$1" seconds="$2" actual work expiry rule result remaining rc rules failed=0
   [[ "$seconds" == 0 || "$seconds" == 900 || "$seconds" == 3600 || "$seconds" == 86400 ]] || return 1
   actual=$(rish_fw_server_lock_peer) || return 1
-  [[ "$actual" == "$peer" ]] || { rish_fw_error "IP не совпадает с текущим SSH-клиентом."; return 1; }
+  [[ "$actual" == "$peer" ]] || { rish_fw_error "${MSG[firewall.lock.peer_mismatch]}"; return 1; }
   rish_fw_active && rish_fw_lock && rish_fw_server_lock_refresh || return 1
-  [[ "$RISH_FW_SERVER_LOCK_STATE" == off ]] || { rish_fw_error "Сначала снимите или проверьте существующее ограничение сервера."; return 1; }
-  work=$(mktemp -d) || return 1
+  [[ "$RISH_FW_SERVER_LOCK_STATE" == off ]] || { rish_fw_error "${MSG[firewall.lock.existing]}"; return 1; }
+  work=$(mktemp -d) || { rish_fw_error "${MSG[common.temp_dir_failed]}"; return 1; }
   trap 'rm -rf -- "$work"' EXIT
   rules=$(rish_fw_server_lock_rules "$peer") || return 1
   # Clean expired/reloaded rules and their old timers before another attempt.
-  if [[ -n "$RISH_FW_SERVER_LOCK_IP" ]]; then rish_fw_server_lock_cleanup || return 1; fi
+  if [[ -n "$RISH_FW_SERVER_LOCK_IP" ]]; then
+    rish_fw_server_lock_cleanup || { rish_fw_error "${MSG[firewall.lock.cleanup_failed]}"; return 1; }
+  fi
   rish_fw_server_lock_preflight "$work" || return 1
   expiry=0; [[ "$seconds" == 0 ]] || expiry=$(($(rish_fw_now) + seconds))
-  printf '%s\t%s\t%s\n' "$RISH_FW_ZONE" "$peer" "$expiry" >"${work}/journal" || return 1
-  printf '%s\n' "$rules" >>"${work}/journal" || return 1
   # Reserve ownership before any firewalld mutation, including interrupted adds.
-  rish_fw_atomic_file "${work}/journal" "$RISH_FW_SERVER_LOCK_FILE" || return 1
+  if ! printf '%s\t%s\t%s\n' "$RISH_FW_ZONE" "$peer" "$expiry" >"${work}/journal" ||
+      ! printf '%s\n' "$rules" >>"${work}/journal" ||
+      ! rish_fw_atomic_file "${work}/journal" "$RISH_FW_SERVER_LOCK_FILE"; then
+    rish_fw_error "${MSG[firewall.lock.write_failed]}" "$RISH_FW_SERVER_LOCK_FILE"
+    return 1
+  fi
   RISH_FW_SERVER_LOCK_ZONE="$RISH_FW_ZONE"; RISH_FW_SERVER_LOCK_IP="$peer"; RISH_FW_SERVER_LOCK_EXPIRY="$expiry"
   RISH_FW_SERVER_LOCK_RULES="$rules"
-  trap 'rish_fw_server_lock_cleanup no || rish_fw_error "Очистка правил режима не завершена; журнал сохранён."; exit 130' INT TERM HUP
+  trap 'rish_fw_server_lock_cleanup no || rish_fw_error "${MSG[firewall.lock.interrupted]}"; exit 130' INT TERM HUP
   while IFS= read -r rule; do
     remaining=0
     if [[ "$expiry" != 0 ]]; then
@@ -1565,8 +1570,8 @@ rish_fw_server_lock_enable() (
     [[ "$RISH_FW_SERVER_LOCK_STATE" == active ]] || failed=1
   fi
   if [[ "$failed" == 1 ]]; then
-    rish_fw_server_lock_cleanup no || rish_fw_error "Откат выполнен не полностью. Откройте проверку состояния блокировки сервера; журнал сохранён."
-    rish_fw_error "Блокировка сервера не включена полностью."
+    rish_fw_server_lock_cleanup no || rish_fw_error "${MSG[firewall.lock.rollback_failed]}" "$RISH_FW_SERVER_LOCK_FILE"
+    rish_fw_error "${MSG[firewall.lock.apply_incomplete]}"
     return 1
   fi
   trap - INT TERM HUP
@@ -1575,12 +1580,12 @@ rish_fw_server_lock_enable() (
 
 rish_fw_server_lock_disable() (
   rish_fw_lock && rish_fw_server_lock_refresh || {
-    rish_fw_error "Не удалось достоверно прочитать состояние режима. Правила не изменены."; return 1;
+    rish_fw_error "${MSG[firewall.lock.state_failed]}"; return 1;
   }
-  [[ -n "$RISH_FW_SERVER_LOCK_IP" ]] || { rish_fw_error "Учтённая блокировка сервера не найдена."; return 1; }
-  rish_fw_server_lock_cleanup || { rish_fw_error "Не все правила режима сняты; журнал сохранён для повторной попытки."; return 1; }
-  printf 'Блокировка сервера %sснята%s.\n' "$RISH_FW_GREEN" "$RISH_FW_RESET"
-  printf 'Обычные правила firewall сохранены.\n'
+  [[ -n "$RISH_FW_SERVER_LOCK_IP" ]] || { rish_fw_error "${MSG[firewall.lock.not_found]}"; return 1; }
+  rish_fw_server_lock_cleanup || { rish_fw_error "${MSG[firewall.lock.cleanup_failed]}"; return 1; }
+  printf -- "${MSG[firewall.lock.disabled]}\n" "$RISH_FW_GREEN" "$RISH_FW_RESET"
+  printf '%s\n' "${MSG[firewall.lock.ordinary]}"
 )
 
 rish_fw_server_lock_add_timed() {
@@ -1696,72 +1701,76 @@ rish_fw_server_lock_whitelist_apply() (
 # A long explanation/confirmation flow can scroll an early error off screen.
 # Collect both streams and show the complete operation result on a fresh screen.
 rish_fw_server_lock_run() {
-  local operation="$1" output rc
+  local operation="$1" output rc=0
   shift
   case "$operation" in enable|disable) ;; *) return 2 ;; esac
-  printf '\nВыполняется операция с блокировкой сервера…\n'
-  output=$("rish_fw_server_lock_${operation}" "$@" 2>&1); rc=$?
+  printf '\n%s\n' "${MSG[firewall.lock.progress]}"
+  output=$("rish_fw_server_lock_${operation}" "$@" 2>&1) || rc=$?
   clear
-  printf 'Результат операции с блокировкой сервера\n\n'
+  printf '%s\n\n' "${MSG[firewall.lock.result]}"
   if [[ "$rc" != 0 ]]; then
     if [[ "$operation" == enable ]]; then
-      rish_fw_error "Включение блокировки сервера не завершено."
+      rish_fw_error "${MSG[firewall.lock.enable_failed]}"
     else
-      rish_fw_error "Снятие блокировки сервера не завершено."
+      rish_fw_error "${MSG[firewall.lock.disable_failed]}"
     fi
-    printf '\nПричина и результаты проверки:\n'
+    [[ -z "$output" ]] || printf '\n%s\n' "${MSG[firewall.lock.details]}"
   fi
   [[ -z "$output" ]] || printf '%s\n' "$output"
   return "$rc"
 }
 
 rish_fw_server_lock_menu() {
-  local expected="${1:-}" peer choice=0 seconds label
-  rish_fw_server_lock_refresh || true
+  local expected="${1:-}" peer choice=0 seconds
+  local -a durations=(
+    "${MSG[firewall.duration.minutes15]}" "${MSG[firewall.duration.hour1]}"
+    "${MSG[firewall.duration.hours24]}" "${MSG[firewall.lock.manual]}"
+  )
+  rish_fw_server_lock_refresh verbose || true
   printf '\n'
   if [[ -n "$expected" && "$expected" != "$RISH_FW_SERVER_LOCK_STATE" ]]; then
-    printf 'Состояние блокировки сервера изменилось. Меню будет обновлено.\n'
+    printf '%s\n' "${MSG[firewall.lock.changed]}"
     rish_fw_server_lock_summary
     return 0
   fi
   case "$RISH_FW_SERVER_LOCK_STATE" in
     active)
       rish_fw_server_lock_summary
-      printf '\nБудут удалены только правила этого режима.\nОбычные правила firewall продолжат действовать.\n'
-      rish_fw_confirm "Снять блокировку сервера?" || return 0
+      printf '\n%s\n%s\n' "${MSG[firewall.lock.disable_notice]}" "${MSG[firewall.lock.ordinary_kept]}"
+      rish_fw_confirm "${MSG[firewall.lock.disable_confirm]}" || return 0
       rish_fw_server_lock_run disable ;;
     off)
       peer=$(rish_fw_server_lock_peer) || return 1
-      printf 'Будут заблокированы новые входящие подключения всех,\nкроме текущего SSH-IP и адресов белого списка.\n'
-      printf 'Остальные пользователи потеряют доступ к сайтам и другим службам сервера.\n'
-      printf 'Установленные соединения, ответы на исходящие запросы\nи необходимый служебный трафик IPv6 сохраняются.\n'
-      printf 'Для исключений доступны порты, разрешённые настройками firewalld.\n\n'
-      rish_fw_field "Разрешённый IP текущего SSH" "$peer"
-      rish_fw_field "Рабочая зона" "$RISH_FW_ZONE"
-      printf '\nВыберите срок ограничения:\n'
-      vertical_menu current 2 0 38 default=4 "15 минут" "1 час" "24 часа" "До ручного снятия" "Отмена" || choice=$?
+      printf '%s\n' "${MSG[firewall.lock.connections]}" "${MSG[firewall.lock.impact]}" \
+        "${MSG[firewall.lock.preserved]}" "${MSG[firewall.lock.ipv6]}" "${MSG[firewall.lock.allowed_ports]}"
+      printf '\n'
+      rish_fw_field "${MSG[firewall.lock.peer]}" "$peer"
+      rish_fw_field "${MSG[firewall.lock.working_zone]}" "$RISH_FW_ZONE"
+      printf '\n%s\n' "${MSG[firewall.lock.choose_duration]}"
+      vertical_menu current 2 0 38 default=4 "${durations[@]}" "${MSG[common.cancel]}" || choice=$?
       case "$choice" in
-        0) seconds=900; label="15 минут" ;;
-        1) seconds=3600; label="1 час" ;;
-        2) seconds=86400; label="24 часа" ;;
-        3) seconds=0; label="до ручного снятия" ;;
+        0) seconds=900 ;;
+        1) seconds=3600 ;;
+        2) seconds=86400 ;;
+        3) seconds=0 ;;
         *) return 0 ;;
       esac
-      printf '\n'; rish_fw_field "Срок" "$label" "$RISH_FW_YELLOW"
-      printf 'Перезагрузка сервера или reload firewalld также %sснимает ограничение%s.\n' "$RISH_FW_YELLOW" "$RISH_FW_RESET"
-      printf 'Для досрочного снятия используйте пункт «Снять блокировку сервера».\n'
-      rish_fw_confirm "Включить блокировку сервера с исключениями SSH-IP и белого списка?" || return 0
+      printf '\n'
+      rish_fw_field "${MSG[common.duration]}" "${durations[$choice]}" "$RISH_FW_YELLOW"
+      printf -- "${MSG[firewall.lock.reset]}\n" "$RISH_FW_YELLOW" "$RISH_FW_RESET"
+      printf -- "${MSG[firewall.lock.remove_hint]}\n" "${MSG[firewall.menu.unlock]}"
+      rish_fw_confirm "${MSG[firewall.lock.enable_confirm]}" || return 0
       rish_fw_server_lock_run enable "$peer" "$seconds" ;;
     *)
       rish_fw_server_lock_summary
-      printf '\nПолная блокировка сервера не подтверждена.\n'
+      printf '\n%s\n' "${MSG[firewall.lock.unconfirmed]}"
       if [[ -n "$RISH_FW_SERVER_LOCK_IP" && "$RISH_FW_SERVER_LOCK_STATE" == partial ]]; then
-        printf 'Можно очистить собственные правила режима и затем включить его заново.\n'
-        rish_fw_confirm "Очистить оставшиеся правила режима?" || return 0
+        printf '%s\n' "${MSG[firewall.lock.cleanup_hint]}"
+        rish_fw_confirm "${MSG[firewall.lock.cleanup_confirm]}" || return 0
         rish_fw_server_lock_run disable
       else
-        printf 'Проверьте доступность firewalld и журнал режима:\n'
-        rish_fw_field "Журнал" "$RISH_FW_SERVER_LOCK_FILE"
+        printf '%s\n' "${MSG[firewall.lock.check_log]}"
+        rish_fw_field "${MSG[common.log]}" "$RISH_FW_SERVER_LOCK_FILE"
         return 1
       fi ;;
   esac
