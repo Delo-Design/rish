@@ -19,6 +19,32 @@ MSG[installer.os.unsupported]='The system is not part of the %s family. RISH ins
 MSG[installer.terminal.stop]='Stop installation'
 MSG[installer.terminal.resume]='To resume installation, run %s.'
 
+MSG[installer.update.recommend]='We strongly recommend updating the system when installing RISH for the first time.'
+MSG[installer.update.not_started]='The system update did not start.'
+
+MSG[installer.locale.current]='The console already uses %s.'
+MSG[installer.locale.failed]='Could not set the console encoding to %s.'
+MSG[installer.locale.configured]='New console sessions will use %s.'
+
+MSG[installer.selinux.state_failed]='Could not determine the current SELinux mode.'
+MSG[installer.selinux.config_invalid]='SELinux is active, but %s is missing or is not a regular file.'
+MSG[installer.selinux.configure_failed]='Could not configure %s to disable SELinux.'
+MSG[installer.selinux.verify_failed]='Could not verify the setting to disable SELinux in %s.'
+MSG[installer.selinux.mode]='SELinux is running in %s mode.'
+MSG[installer.selinux.pending]='SELinux will be disabled after the next reboot.'
+
+MSG[installer.reboot.checking]='Checking whether the server needs to reboot…'
+MSG[installer.reboot.unneeded]='no reboot required'
+MSG[installer.reboot.check_failed]='The %s check could not determine whether a reboot is needed.'
+MSG[installer.reboot.required]='Reboot the server to continue installation.'
+MSG[installer.reboot.updates]='The installed updates require a reboot.'
+MSG[installer.reboot.uncertain]='RISH could not determine whether a reboot is needed after the update.'
+MSG[installer.reboot.selinux]='The server must reboot to disable SELinux.'
+MSG[installer.reboot.resume]='After the reboot, run %s again.'
+MSG[installer.reboot.history]='After signing in, press %s twice to find %s in your command history.'
+MSG[installer.reboot.confirm]='Reboot the server now?'
+MSG[installer.reboot.starting]='Rebooting the server…'
+
 MSG[installer.firewall.inactive]='The %s service is not installed or is not running.'
 MSG[installer.firewall.runtime_failed]='Could not remove the %s rule from the runtime configuration of zone %s. It may already be absent.'
 MSG[installer.firewall.apply]='Applying changes to %s.'

@@ -19,6 +19,32 @@ MSG[installer.os.unsupported]='Система не относится к сем�
 MSG[installer.terminal.stop]='Остановить установку'
 MSG[installer.terminal.resume]='Чтобы продолжить установку, запустите %s.'
 
+MSG[installer.update.recommend]='При первой установке настоятельно рекомендуем обновить систему.'
+MSG[installer.update.not_started]='Обновление системы не начато.'
+
+MSG[installer.locale.current]='Консоль уже использует кодировку %s.'
+MSG[installer.locale.failed]='Не удалось установить кодировку %s для консоли.'
+MSG[installer.locale.configured]='Новые сеансы консоли будут использовать кодировку %s.'
+
+MSG[installer.selinux.state_failed]='Не удалось определить текущий режим SELinux.'
+MSG[installer.selinux.config_invalid]='SELinux активен, но файл %s отсутствует или имеет недопустимый тип.'
+MSG[installer.selinux.configure_failed]='Не удалось настроить отключение SELinux в %s.'
+MSG[installer.selinux.verify_failed]='Не удалось подтвердить настройку отключения SELinux в %s.'
+MSG[installer.selinux.mode]='SELinux сейчас работает в режиме %s.'
+MSG[installer.selinux.pending]='После перезагрузки SELinux будет отключён.'
+
+MSG[installer.reboot.checking]='Проверяем, нужна ли перезагрузка сервера…'
+MSG[installer.reboot.unneeded]='перезагрузка не требуется'
+MSG[installer.reboot.check_failed]='Не удалось проверить необходимость перезагрузки с помощью %s.'
+MSG[installer.reboot.required]='Для продолжения установки требуется перезагрузка.'
+MSG[installer.reboot.updates]='Установленные обновления требуют перезагрузки.'
+MSG[installer.reboot.uncertain]='После обновления не удалось определить, нужна ли перезагрузка.'
+MSG[installer.reboot.selinux]='Чтобы отключить SELinux, нужно перезагрузить сервер.'
+MSG[installer.reboot.resume]='После перезагрузки снова запустите %s.'
+MSG[installer.reboot.history]='После входа на сервер дважды нажмите %s, чтобы найти команду %s в истории.'
+MSG[installer.reboot.confirm]='Перезагрузить сервер сейчас?'
+MSG[installer.reboot.starting]='Перезагружаем сервер…'
+
 MSG[installer.firewall.inactive]='Служба %s не установлена или не запущена.'
 MSG[installer.firewall.runtime_failed]='Не удалось удалить правило %s из действующих настроек зоны %s. Возможно, его там уже нет.'
 MSG[installer.firewall.apply]='Применяем изменения в %s.'

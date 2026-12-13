@@ -193,6 +193,7 @@ source scripts/cron_access.sh
 source scripts/user_credentials.sh
 source scripts/create_user.sh
 source scripts/dns_management.sh
+rish_load_messages package_updates || exit 1
 rish_load_messages install_rclone || exit 1
 rish_load_messages epel || exit 1
 source scripts/install_rclone.sh
@@ -305,39 +306,43 @@ GetRebootStatus() {
   esac
 }
 
+PromptInstallerReboot() {
+  local installer=/root/rish/ri.sh
+
+  printf '%s\n' "$installer" >> /root/.bash_history
+  printf -- "${MSG[installer.reboot.resume]}\n" "$GREEN$installer$WHITE"
+  printf -- "${MSG[installer.reboot.history]}\n" "${GREEN}↑${WHITE}" "$GREEN$installer$WHITE"
+  Down
+  printf '%s\n' "${MSG[installer.reboot.confirm]}"
+  if vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+    printf '%s\n' "${MSG[installer.reboot.starting]}"
+    reboot
+  else
+    RemoveRim
+    printf '%s\n' "${MSG[common.reboot_manually]}" "${GREEN}reboot${WHITE}"
+    printf -- "${MSG[installer.reboot.resume]}\n" "$GREEN$installer$WHITE"
+  fi
+  exit 0
+}
+
 CheckRebootRequired() {
   local reboot_status
 
-  echo -n "Проверяем необходимость перезагрузки сервера... "
+  printf '%s ' "${MSG[installer.reboot.checking]}"
   GetRebootStatus
   reboot_status=$?
 
   case "$reboot_status" in
     0)
-      echo -e "${GREEN}перезагрузка не требуется${WHITE}"
+      printf '%s\n' "$GREEN${MSG[installer.reboot.unneeded]}$WHITE"
       return 0
       ;;
     1)
-      echo -e "${YELLOW}требуется перезагрузка${WHITE}"
-      tet=$(pwd)
-      echo "/root/rish/ri.sh" >> /root/.bash_history
-      echo -e "После перезагрузки запустите скрипт заново командой ${GREEN}${tet}/ri.sh${WHITE}"
-      echo -e "Или войдите на сервер и нажмите стрелку ${GREEN}↑${WHITE} два раза: команда ${GREEN}/root/rish/ri.sh${WHITE} уже будет в истории команд."
-      Down
-      echo "Перезагрузить сервер?"
-      if vertical_menu "current" 2 0 5 "Да" "Нет"; then
-        echo "Перезагрузка сервера начата..."
-        reboot
-        exit 0
-      else
-        RemoveRim
-        echo -e "Перезагрузите сервер самостоятельно командой ${GREEN}reboot${WHITE}"
-        echo -e "После перезагрузки запустите скрипт заново командой ${GREEN}${tet}/ri.sh${WHITE}"
-        exit 0
-      fi
+      printf '%s\n' "$YELLOW${MSG[common.reboot_required]}$WHITE"
+      PromptInstallerReboot
       ;;
     *)
-      echo -e "${YELLOW}не удалось проверить${WHITE}"
+      printf '%s\n' "$YELLOW${MSG[common.check_failed]}$WHITE"
       return 0
       ;;
   esac
@@ -352,19 +357,19 @@ RequestEarlyRebootIfNeeded() {
   case "$reboot_status" in
     0)
       if [[ -e "$SYSTEM_UPDATE_MARKER" ]] && ! rm -f -- "$SYSTEM_UPDATE_MARKER"; then
-        echo -e "${RED}Не удалось удалить временный маркер обновления ${SYSTEM_UPDATE_MARKER}.${WHITE}"
+        printf -- "${MSG[common.remove_file]}\n" "$RED$SYSTEM_UPDATE_MARKER$WHITE"
         RemoveRim
         exit 1
       fi
       ;;
     1)
-      EARLY_REBOOT_REASONS+=("установлены системные обновления, требующие перезагрузки")
+      EARLY_REBOOT_REASONS+=("${MSG[installer.reboot.updates]}")
       ;;
     2)
       if [[ -f "$SYSTEM_UPDATE_MARKER" ]]; then
-        EARLY_REBOOT_REASONS+=("после обновления не удалось надежно исключить необходимость перезагрузки")
+        EARLY_REBOOT_REASONS+=("${MSG[installer.reboot.uncertain]}")
       else
-        echo -e "${YELLOW}Не удалось проверить необходимость перезагрузки через needs-restarting.${WHITE}"
+        printf -- "${MSG[installer.reboot.check_failed]}\n" "${YELLOW}needs-restarting${WHITE}"
       fi
       ;;
   esac
@@ -372,27 +377,13 @@ RequestEarlyRebootIfNeeded() {
   ((${#EARLY_REBOOT_REASONS[@]} > 0)) || return 0
 
   echo
-  echo "Для продолжения установки требуется перезагрузка:"
+  printf '%s\n' "${MSG[installer.reboot.required]}"
   echo
   for reason in "${EARLY_REBOOT_REASONS[@]}"; do
-    echo "  - ${reason}"
+    printf '  - %s\n' "$reason"
   done
   echo
-  echo "/root/rish/ri.sh" >> /root/.bash_history
-  echo -e "После перезагрузки повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-  echo -e "Или войдите на сервер и нажмите стрелку ${GREEN}↑${WHITE} два раза: команда ${GREEN}/root/rish/ri.sh${WHITE} уже будет в истории команд."
-  Down
-  echo "Перезагрузить сервер сейчас?"
-  if vertical_menu "current" 2 0 5 "Да" "Нет"; then
-    echo "Перезагрузка сервера начата..."
-    reboot
-    exit 0
-  else
-    RemoveRim
-    echo -e "Перезагрузите сервер самостоятельно командой ${GREEN}reboot${WHITE}."
-    echo -e "После перезагрузки повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-    exit 0
-  fi
+  PromptInstallerReboot
 }
 
 GetSELinuxState() {
@@ -505,17 +496,16 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
 
   STEP=300
   if ! check_step "$STEP"; then
-    echo -n "Проверяем обновления сервера... "
+    printf '%s ' "${MSG[packages.checking]}"
     dnf check-update >/dev/null
     check_update_status=$?
     if ((check_update_status == 0)); then
-      echo "Сервер не требует обновления"
+      printf '%s\n' "${MSG[packages.none]}"
     elif ((check_update_status == 100)); then
       Down
-      echo ""
-      echo 'Обновляем сервер? '
-      echo 'Настоятельно рекомендуем обновить при первом запуске.'
-      vertical_menu "current" 2 0 5 "Да" "Нет" "Выйти"
+      echo
+      printf '%s\n' "${MSG[packages.confirm]}" "${MSG[installer.update.recommend]}"
+      vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}" "${MSG[common.exit]}"
       ret=$?
       if ((ret > 1)); then
         exit 1
@@ -524,26 +514,27 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
         ((upperY--))
         Up
         echo
-        echo -e "Идет обновление сервера..."${ERASEUNTILLENDOFLINE}
+        printf '%s%b\n' "${MSG[packages.installing]}" "$ERASEUNTILLENDOFLINE"
         Down
         if ! install -d -m 700 /run/rish || ! install -m 600 /dev/null "$SYSTEM_UPDATE_MARKER"; then
           RemoveRim
-          echo -e "${RED}Не удалось создать временный маркер обновления ${SYSTEM_UPDATE_MARKER}.${WHITE}"
-          echo "Обновление сервера не начато. Повторите установку после исправления ошибки."
+          printf -- "${MSG[common.file_create_failed]}\n" "$RED$SYSTEM_UPDATE_MARKER$WHITE"
+          printf '%s\n' "${MSG[installer.update.not_started]}"
+          printf -- "${MSG[common.rerun_installer]}\n" "${GREEN}/root/rish/ri.sh${WHITE}"
           exit 1
         fi
         if ! dnf update -y; then
           RemoveRim
-          echo -e "${RED}Обновить сервер не удалось.${WHITE}"
-          echo "Повторите установку после исправления ошибки обновления."
+          printf -- "${MSG[packages.failed]}\n" "$RED" "$WHITE"
+          printf -- "${MSG[common.rerun_installer]}\n" "${GREEN}/root/rish/ri.sh${WHITE}"
           exit 1
         fi
       fi
       Up
     else
       RemoveRim
-      echo -e "${RED}Не удалось проверить обновления сервера.${WHITE}"
-      echo "Повторите установку после исправления ошибки проверки обновлений."
+      printf '%s\n' "${MSG[packages.check_failed]}"
+      printf -- "${MSG[common.rerun_installer]}\n" "${GREEN}/root/rish/ri.sh${WHITE}"
       exit 1
     fi
     mark_step_completed "$STEP"
@@ -562,15 +553,15 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   if ! check_step "$STEP"; then
     if localectl status | grep -q UTF-8; then
       echo
-      echo -e "Кодировка консоли уже установлена правильно - ${GREEN}UTF-8${WHITE}."
+      printf -- "${MSG[installer.locale.current]}\n" "${GREEN}UTF-8${WHITE}"
     else
       if ! localectl set-locale LANG=en_US.UTF-8; then
-        echo -e "${RED}Не удалось установить кодировку консоли UTF-8.${WHITE}"
+        printf -- "${MSG[installer.locale.failed]}\n" "${RED}UTF-8${WHITE}"
         RemoveRim
         exit 1
       fi
       echo
-      echo -e "Кодировка консоли ${GREEN}UTF-8${WHITE} установлена и будет использоваться в новых сеансах."
+      printf -- "${MSG[installer.locale.configured]}\n" "${GREEN}UTF-8${WHITE}"
     fi
     mark_step_completed "$STEP"
   fi
@@ -578,7 +569,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   STEP=600
   if ! check_step "$STEP"; then
     if ! SELINUX_STATE="$(GetSELinuxState)"; then
-      echo -e "${RED}Не удалось определить фактическое состояние SELinux.${WHITE}"
+      printf '%s\n' "${MSG[installer.selinux.state_failed]}"
       RemoveRim
       exit 1
     fi
@@ -586,30 +577,30 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     case "$SELINUX_STATE" in
       Enforcing|Permissive)
         if [[ ! -f /etc/selinux/config || -L /etc/selinux/config ]]; then
-          echo -e "${RED}SELinux активен, но /etc/selinux/config отсутствует или имеет недопустимый тип.${WHITE}"
+          printf -- "${MSG[installer.selinux.config_invalid]}\n" "${RED}/etc/selinux/config${WHITE}"
           RemoveRim
           exit 1
         fi
         if grep -Eq '^[[:space:]]*SELINUX=' /etc/selinux/config; then
           if ! sed -i 's/^[[:space:]]*SELINUX=.*/SELINUX=disabled/' /etc/selinux/config; then
-            echo -e "${RED}Не удалось настроить отключение SELinux.${WHITE}"
+            printf -- "${MSG[installer.selinux.configure_failed]}\n" "${RED}/etc/selinux/config${WHITE}"
             RemoveRim
             exit 1
           fi
         elif ! printf '\nSELINUX=disabled\n' >> /etc/selinux/config; then
-          echo -e "${RED}Не удалось записать настройку отключения SELinux.${WHITE}"
+          printf -- "${MSG[installer.selinux.configure_failed]}\n" "${RED}/etc/selinux/config${WHITE}"
           RemoveRim
           exit 1
         fi
         if ! grep -qx 'SELINUX=disabled' /etc/selinux/config; then
-          echo -e "${RED}Не удалось подтвердить настройку отключения SELinux.${WHITE}"
+          printf -- "${MSG[installer.selinux.verify_failed]}\n" "${RED}/etc/selinux/config${WHITE}"
           RemoveRim
           exit 1
         fi
         echo
-        echo -e "SELinux сейчас работает в режиме ${YELLOW}${SELINUX_STATE}${WHITE}."
-        echo "После перезагрузки SELinux будет отключен."
-        EARLY_REBOOT_REASONS+=("SELinux настроен на отключение")
+        printf -- "${MSG[installer.selinux.mode]}\n" "$YELLOW$SELINUX_STATE$WHITE"
+        printf '%s\n' "${MSG[installer.selinux.pending]}"
+        EARLY_REBOOT_REASONS+=("${MSG[installer.reboot.selinux]}")
         ;;
       Disabled)
         mark_step_completed "$STEP"
