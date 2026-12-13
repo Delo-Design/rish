@@ -54,3 +54,17 @@ MSG[postupdate.upload.confirm]='Create the missing directories and add %s to the
 MSG[postupdate.upload.restart]='RISH will check the configuration and restart only the affected versions of %s.'
 MSG[postupdate.upload.created]='Created directory %s.'
 MSG[postupdate.upload.added]='Set the temporary upload directory for pool %s to %s.'
+
+MSG[postupdate.autoindex.removed]='Removed %s.'
+MSG[postupdate.autoindex.restart]='We recommend restarting %s after the RISH update.'
+
+MSG[postupdate.www.title]='Site isolation across user accounts'
+MSG[postupdate.www.read_failed]='Could not read the owner and permissions of %s.'
+MSG[postupdate.www.change]='%s — current settings %s, required settings %s.'
+MSG[postupdate.www.scope]='RISH will change ownership and permissions only for the listed directories. Site files will stay unchanged.'
+MSG[postupdate.www.access]='Sites may lose access to files owned by other users.'
+MSG[postupdate.www.sharing]='To share data, host the sites under the same account or use an API.'
+MSG[postupdate.www.confirm]='Fix directory ownership and permissions?'
+MSG[postupdate.www.skipped]='Changes cancelled. RISH will check the directories again on the next update.'
+MSG[postupdate.www.partial]='Some directories could not be configured. RISH will check them again on the next update.'
+MSG[postupdate.www.done]='Directory ownership and permissions have been corrected.'

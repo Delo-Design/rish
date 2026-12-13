@@ -111,6 +111,40 @@ rish_draw_split_screen() {
   Up
 }
 
+configure_httpd_tmpfiles_override() {
+  local vendor_conf="/usr/lib/tmpfiles.d/httpd.conf"
+  local override_conf="/etc/tmpfiles.d/httpd.conf"
+  local tmp_conf="${override_conf}.rish-tmp.$$"
+  local manages_www="" status=0
+
+  if [[ -f "$vendor_conf" ]]; then
+    manages_www=$(awk '$1 == "d" && $2 == "/var/www" { print 1; exit }' "$vendor_conf") || return 1
+  fi
+  if [[ -z "$manages_www" ]]; then
+    if [[ -f "$override_conf" ]]; then
+      printf -- "${MSG[common.tmpfiles.remove]}\n" "${YELLOW}/var/www${WHITE}"
+      rm -f "$override_conf" || return 1
+    fi
+    return 0
+  fi
+
+  install -d -m 755 /etc/tmpfiles.d || return 1
+  if ! awk '$1 == "d" && $2 == "/var/www" { $3="751"; $4="root"; $5="root" } { print }' "$vendor_conf" > "$tmp_conf"; then
+    rm -f "$tmp_conf"
+    return 1
+  fi
+  if [[ "${1:-}" == update && -f "$override_conf" ]] && cmp -s "$tmp_conf" "$override_conf"; then
+    rm -f "$tmp_conf"
+    return 0
+  fi
+
+  printf -- "${MSG[common.tmpfiles.apply]}\n" "${YELLOW}/var/www${WHITE}"
+  # Сохраняем правило только после применения, чтобы при ошибке его можно было повторить.
+  systemd-tmpfiles --create "$tmp_conf" && install -m 644 "$tmp_conf" "$override_conf" || status=1
+  rm -f "$tmp_conf"
+  return "$status"
+}
+
 Install() {
     local ensure_latest=0
     local optional=0

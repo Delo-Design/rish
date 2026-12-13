@@ -321,3 +321,7 @@ MSG[common.fpm.rollback]='  Restoring the previous systemd configuration for %s.
 
 MSG[common.cron.restrict]='Restricting management of user cron jobs to %s.'
 MSG[common.cron.failed]='Could not configure %s.'
+
+MSG[common.tmpfiles.apply]='Configuring tmpfiles to preserve permissions on %s.'
+MSG[common.tmpfiles.remove]='Removing the obsolete tmpfiles rule for %s.'
+MSG[common.tmpfiles.failed]='Could not configure tmpfiles to preserve permissions on %s.'

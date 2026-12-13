@@ -138,32 +138,6 @@ InstallOptional() {
   return 1
 }
 
-configure_httpd_tmpfiles_override() {
-  local vendor_conf="/usr/lib/tmpfiles.d/httpd.conf"
-  local override_conf="/etc/tmpfiles.d/httpd.conf"
-  local tmp_conf="${override_conf}.rish-tmp.$$"
-
-  if [[ ! -f "$vendor_conf" ]] || ! awk '$1 == "d" && $2 == "/var/www" { found=1 } END { exit !found }' "$vendor_conf"; then
-    if [[ -f "$override_conf" ]]; then
-      echo "Удаляем больше не требуемую настройку tmpfiles для /var/www."
-      rm -f "$override_conf" || return 1
-    fi
-    return 0
-  fi
-
-  install -d -m 755 /etc/tmpfiles.d || return 1
-  awk '$1 == "d" && $2 == "/var/www" { $3="751"; $4="root"; $5="root" } { print }' "$vendor_conf" > "$tmp_conf" || return 1
-  if [[ -f "$override_conf" ]] && cmp -s "$tmp_conf" "$override_conf"; then
-    rm -f "$tmp_conf"
-    return 0
-  fi
-
-  echo "Настраиваем постоянные права /var/www через tmpfiles."
-  install -m 644 "$tmp_conf" "$override_conf" || return 1
-  rm -f "$tmp_conf"
-  systemd-tmpfiles --create "$override_conf"
-}
-
 rollback_php_fpm_hardening_update() {
   local php_version="$1"
   local restart_service="$2"
@@ -639,142 +613,77 @@ if ((${#missing_tmp_param[@]})); then
 fi
 
 # Удаление файла autoindex для httpd
-# файл autoindex может появиться при обновлении httpd
-if [ -f /etc/httpd/conf.d/autoindex.conf ]; then
-    echo "Файл /etc/httpd/conf.d/autoindex.conf найден. Удаляем его."
-    echo "Рекомендуем перезапустить сервер Apache после завершения обновления RISH."
-    rm -f /etc/httpd/conf.d/autoindex.conf
+# При обновлении Apache файл может появиться снова.
+autoindex_conf=/etc/httpd/conf.d/autoindex.conf
+if [[ -f "$autoindex_conf" ]] && rm -f "$autoindex_conf"; then
+  printf -- "${MSG[postupdate.autoindex.removed]}\n" "$GREEN$autoindex_conf$WHITE"
+  printf -- "${MSG[postupdate.autoindex.restart]}\n" "${YELLOW}Apache${WHITE}"
 fi
 
-configure_httpd_tmpfiles_override || {
-  echo -e "${RED}Не удалось${WHITE} настроить постоянные права /var/www через tmpfiles."
+if ! configure_httpd_tmpfiles_override update; then
+  printf -- "${MSG[common.tmpfiles.failed]}\n" "${RED}/var/www${WHITE}" >&2
   exit 1
-}
-
-ERROR_FOUND=0
-ERRORS=()
-
-check_dir() {
-  local dir="$1"
-  local expected_perm="$2"
-  local expected_owner="$3"
-
-  local actual_perm
-  local actual_owner
-  actual_perm=$(stat -c "%a" "$dir")
-  actual_owner=$(stat -c "%U:%G" "$dir")
-
-  if [[ "$actual_perm" != "$expected_perm" || "$actual_owner" != "$expected_owner" ]]; then
-    if [[ "$dir" == "/var/www" ]]; then
-      ERRORS+=("${YELLOW}$dir${WHITE} имеет права ${YELLOW}$actual_owner $actual_perm${WHITE} ")
-    else
-      dir_name=$(basename "$dir")
-      ERRORS+=("${YELLOW}$dir_name${WHITE} имеет права ${YELLOW}$actual_owner $actual_perm${WHITE} ")
-    fi
-    ERROR_FOUND=1
-    return 1
-  fi
-  return 0
-}
-
-# Проверяем основную папку /var/www
-check_dir "/var/www" "751" "root:root"
-
-# Проверяем все подпапки первого уровня (кроме исключенных)
-for subdir in /var/www/*/; do
-  if [[ -d "$subdir" ]]; then
-    dir_name=$(basename "$subdir")
-
-    # Пропускаем исключенные папки
-    case "$dir_name" in
-    "cgi-bin"|"html")
-      continue
-      ;;
-    *)
-    # Проверяем подпапку: ожидаем root:<имя_папки> 750
-      check_dir "$subdir" "750" "root:$dir_name"
-      ;;
-    esac
-  fi
-done
-
-# Если найдены ошибки - выводим сообщение
-if [[ $ERROR_FOUND -eq 1 ]]; then
-  echo "Рекомендация: Усиление изоляции сайтов по пользователям"
-  echo ""
-  echo "Сейчас каталоги пользователей изолированы недостаточно."
-  echo ""
-
-  for error in "${ERRORS[@]}"; do
-    echo -e "$error"
-  done
-  echo
-  echo "Мы усилим изоляцию сайтов на уровне UNIX-пользователей."
-  echo
-  echo -e "${YELLOW}Что будет сделано?${WHITE}"
-  echo "------------------"
-  echo "  Будут исправлены права и владельцы корневых папок пользователей. "
-  echo "  Это не затронет никакие файлы в сайтах и не скажется на их работе."
-  echo
-  echo -e "  ${YELLOW}На что повлияет?${WHITE}"
-  echo "----------------"
-  echo "  Если сайты одного пользователя читали данные из папок сайта другого пользователя, это будет заблокировано."
-  echo "  Такие сайты должны находиться в папке одного пользователя или обмениваться данными через API."
-  echo
-  echo -e "Вы согласны на ${YELLOW}исправление прав папок?${WHITE}"
-
-  if vertical_menu "current" 2 0 5 "Да" "Нет"
-  then
-    echo
-    cur_owner=$(stat -c "%U:%G" /var/www)
-    cur_perm=$(stat -c "%a" /var/www)
-
-    if [[ "$cur_owner" != "root:root" ]]; then
-      echo -e "Меняем владельца папки ${YELLOW}/var/www${WHITE} на ${YELLOW}root:root${WHITE} "
-      chown root:root /var/www
-    fi
-
-    if [[ "$cur_perm" != "751" ]]; then
-      echo -e "Меняем права папки ${YELLOW}/var/www${WHITE} на ${YELLOW}751${WHITE} "
-      chmod 751 /var/www
-    fi
-
-    want_perm="750"
-
-    for subdir in /var/www/*/; do
-      dir_name=$(basename "$subdir")
-
-      # Пропускаем системные каталоги
-      case "$dir_name" in
-      cgi-bin|html)
-        continue
-        ;;
-      esac
-
-      want_owner="root:${dir_name}"
-      cur_owner=$(stat -c "%U:%G" "$subdir")
-      cur_perm=$(stat -c "%a" "$subdir")
-
-      if [[ "$cur_owner" != "$want_owner" ]]; then
-        echo -e "Меняем владельца ${YELLOW}${want_owner}${WHITE} для ${YELLOW}$subdir${WHITE}"
-        if ! chown "$want_owner" "$subdir" 2>/dev/null; then
-          echo -e "Не удалось установить группу ${YELLOW}'${dir_name}'${WHITE} (возможно, группы нет). Пропускаю chown."
-        fi
-      fi
-
-      if [[ "$cur_perm" != "$want_perm" ]]; then
-        echo -e "Меняем права на ${YELLOW}${want_perm}${WHITE} для ${YELLOW}$subdir${WHITE}"
-        chmod "$want_perm" "$subdir"
-      fi
-    done
-
-    echo -e "Готово. Права и владельцы ${GREEN}приведены в порядок${WHITE}."
-  else
-    echo -e "Права папок ${YELLOW}не были исправлены${WHITE}."
-    echo -e "При следующем обновлении ${YELLOW}RISH${WHITE} вам будет повторно предложено исправить права папок."
-  fi
-
 fi
+
+check_www_permissions() {
+  local root=/var/www dir owner mode current failed=0
+  local -a dirs=()
+  local -A owners=() modes=()
+
+  for dir in "$root" "$root"/*; do
+    if [[ "$dir" == "$root" ]]; then
+      owner=root:root
+      mode=751
+    else
+      [[ -d "$dir" && ! -L "$dir" ]] || continue
+      case "${dir##*/}" in html|cgi-bin) continue ;; esac
+      owner="root:${dir##*/}"
+      mode=750
+    fi
+
+    if ! current=$(stat -c '%U:%G %a' "$dir"); then
+      printf -- "${MSG[postupdate.www.read_failed]}\n" "$RED$dir$WHITE" >&2
+      failed=1
+      continue
+    fi
+    [[ "$current" == "$owner $mode" ]] && continue
+
+    if ((${#dirs[@]} == 0)); then
+      printf '\n%s\n\n' "${MSG[postupdate.www.title]}"
+    fi
+    printf -- "${MSG[postupdate.www.change]}\n" "$dir" "$YELLOW$current$WHITE" "$GREEN$owner $mode$WHITE"
+    dirs+=("$dir")
+    [[ "${current% *}" == "$owner" ]] || owners["$dir"]="$owner"
+    [[ "${current##* }" == "$mode" ]] || modes["$dir"]="$mode"
+  done
+
+  ((${#dirs[@]})) || return 0
+  printf '\n%s\n%s\n%s\n\n' "${MSG[postupdate.www.scope]}" "${MSG[postupdate.www.access]}" "${MSG[postupdate.www.sharing]}"
+  printf '%s\n' "${MSG[postupdate.www.confirm]}"
+  if ! vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+    printf '%s\n' "${MSG[postupdate.www.skipped]}"
+    return 0
+  fi
+
+  for dir in "${dirs[@]}"; do
+    if [[ -n "${owners[$dir]:-}" ]] && ! chown "${owners[$dir]}" "$dir"; then
+      printf -- "${MSG[common.owner_failed]}\n" "${owners[$dir]}" "$RED$dir$WHITE" >&2
+      failed=1
+      continue
+    fi
+    if [[ -n "${modes[$dir]:-}" ]] && ! chmod "${modes[$dir]}" "$dir"; then
+      printf -- "${MSG[common.mode_failed]}\n" "${modes[$dir]}" "$RED$dir$WHITE" >&2
+      failed=1
+    fi
+  done
+
+  if ((failed)); then
+    printf '%s\n' "${MSG[postupdate.www.partial]}" >&2
+  else
+    printf '%s\n' "${MSG[postupdate.www.done]}"
+  fi
+}
+check_www_permissions
 
 # Уведомление о хранении месячных резервных копий
 backup_retention_config="/root/rish/rish_config.sh"

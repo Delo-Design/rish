@@ -321,3 +321,7 @@ MSG[common.fpm.rollback]='  Восстанавливаем предыдущую 
 
 MSG[common.cron.restrict]='Оставляем право управлять заданиями CRON только пользователю %s.'
 MSG[common.cron.failed]='Не удалось настроить %s.'
+
+MSG[common.tmpfiles.apply]='Настраиваем постоянные права доступа к %s через tmpfiles.'
+MSG[common.tmpfiles.remove]='Удаляем ненужное правило tmpfiles для %s.'
+MSG[common.tmpfiles.failed]='Не удалось настроить постоянные права доступа к %s через tmpfiles.'

@@ -54,3 +54,17 @@ MSG[postupdate.upload.confirm]='Создать недостающие катал
 MSG[postupdate.upload.restart]='RISH проверит конфигурацию и перезапустит только затронутые версии %s.'
 MSG[postupdate.upload.created]='Создан каталог %s.'
 MSG[postupdate.upload.added]='Для пула %s задан временный каталог загрузки %s.'
+
+MSG[postupdate.autoindex.removed]='Удалён файл %s.'
+MSG[postupdate.autoindex.restart]='После обновления RISH рекомендуем перезапустить %s.'
+
+MSG[postupdate.www.title]='Изоляция сайтов разных пользователей'
+MSG[postupdate.www.read_failed]='Не удалось определить владельца и права доступа к %s.'
+MSG[postupdate.www.change]='%s — сейчас %s, требуется %s.'
+MSG[postupdate.www.scope]='RISH изменит владельцев и права только у перечисленных каталогов. Файлы сайтов останутся без изменений.'
+MSG[postupdate.www.access]='Сайты могут потерять доступ к файлам других пользователей.'
+MSG[postupdate.www.sharing]='Для обмена данными разместите сайты у одного пользователя или используйте API.'
+MSG[postupdate.www.confirm]='Исправить владельцев и права доступа к каталогам?'
+MSG[postupdate.www.skipped]='Изменения отменены. RISH повторит проверку при следующем обновлении.'
+MSG[postupdate.www.partial]='Не все каталоги удалось настроить. RISH повторит проверку при следующем обновлении.'
+MSG[postupdate.www.done]='Владельцы и права доступа к каталогам исправлены.'
