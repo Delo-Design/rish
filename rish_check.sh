@@ -4,7 +4,7 @@ GREEN=$'\033[0;32m'
 RED=$'\033[0;31m'
 WHITE=$'\033[0m'
 YELLOW=$'\033[0;33m'
-CYAN='\033[0;36m'
+CYAN=$'\033[0;36m'
 
 MODE="check"
 ASSUME_YES=0
@@ -39,18 +39,22 @@ APACHE_RESTART_REQUIRED=0
 KERNEL_REBOOT_REQUIRED=0
 
 usage() {
-  cat <<EOF
-Использование:
-  ${SCRIPT_NAME}          подробная проверка без исправлений
-  ${SCRIPT_NAME} silent   тихая проверка
-  ${SCRIPT_NAME} fix      интерактивное исправление
-  ${SCRIPT_NAME} fix --yes
-EOF
+  printf '%s\n' "${MSG[common.usage]}"
+  printf '  %s %-10s %s\n' \
+    "$SCRIPT_NAME" ''          "${MSG[check.usage.report]}" \
+    "$SCRIPT_NAME" silent      "${MSG[check.usage.silent]}" \
+    "$SCRIPT_NAME" fix         "${MSG[check.usage.fix]}" \
+    "$SCRIPT_NAME" 'fix --yes' "${MSG[check.usage.yes]}"
 }
 
 log() {
   [[ "$SILENT" -eq 1 ]] && return
-  printf '%b\n' "$*"
+  printf '%s\n' "$*"
+}
+
+log_msg() {
+  [[ "$SILENT" -eq 1 ]] && return
+  printf -- "${MSG[$1]}\n" "${@:2}"
 }
 
 highlight_path_file() {
@@ -83,9 +87,18 @@ highlight_path_list_files() {
 }
 
 add_issue() {
-  ISSUE_MESSAGES+=("$1")
+  # Translation arguments follow the action and its original, untranslated input.
+  local message
+  printf -v message -- "${MSG[$1]}" "${@:4}"
+  ISSUE_MESSAGES+=("$message")
   ISSUE_FIXES+=("${2:-}")
   ISSUE_ARGS+=("${3:-}")
+}
+
+add_error() {
+  local message
+  printf -v message -- "${MSG[$1]}" "${@:2}"
+  ERRORS+=("$message")
 }
 
 mark_apache_restart_required() {
@@ -139,22 +152,22 @@ rollback_php_fpm_check_change() {
   local restart_service="$2"
 
   if ! rollback_php_fpm_systemd_conf "$php_version"; then
-    log "  ${RED}${php_version}-php-fpm${WHITE}: не удалось восстановить предыдущий local.conf"
+    log_msg check.web.rollback_failed "${RED}${php_version}-php-fpm${WHITE}"
     return 1
   fi
   if ! systemctl daemon-reload; then
-    log "  ${RED}${php_version}-php-fpm${WHITE}: local.conf восстановлен, но systemd не перечитал конфигурацию"
+    log_msg check.web.rollback_reload_failed "${RED}${php_version}-php-fpm${WHITE}"
     return 1
   fi
 
   if [[ "$restart_service" -eq 1 ]]; then
     if ! systemctl restart "${php_version}-php-fpm"; then
-      log "  ${RED}${php_version}-php-fpm${WHITE}: не удалось запустить сервис после отката"
+      log_msg check.web.rollback_start_failed "${RED}${php_version}-php-fpm${WHITE}"
       return 1
     fi
-    log "  ${YELLOW}${php_version}-php-fpm${WHITE}: предыдущая конфигурация восстановлена, сервис снова запущен"
+    log_msg check.web.rollback_started "${YELLOW}${php_version}-php-fpm${WHITE}"
   else
-    log "  ${YELLOW}${php_version}-php-fpm${WHITE}: предыдущая конфигурация восстановлена"
+    log_msg check.web.rollback_done "${YELLOW}${php_version}-php-fpm${WHITE}"
   fi
 }
 
@@ -178,14 +191,14 @@ restart_required_php_fpm() {
   [[ "$SILENT" -eq 1 ]] && return 0
 
   log
-  log "${YELLOW}Изменены настройки PHP-FPM. ${WHITE}Перезапускаем затронутые версии PHP-FPM:"
+  log_msg check.web.fpm_restart "${YELLOW}PHP-FPM${WHITE}"
 
   while IFS= read -r php_version; do
     [[ -n "$php_version" ]] || continue
     fpm_binary="/opt/remi/${php_version}/root/usr/sbin/php-fpm"
 
     if [[ ! -x "$fpm_binary" ]]; then
-      log "  ${RED}${php_version}-php-fpm${WHITE}: не найден ${fpm_binary}"
+      log_msg check.web.fpm_binary_missing "${RED}${php_version}-php-fpm${WHITE}" "$fpm_binary"
       if php_fpm_systemd_rollback_is_prepared "$php_version"; then
         rollback_php_fpm_check_change "$php_version" 0 || status=1
       fi
@@ -195,7 +208,7 @@ restart_required_php_fpm() {
 
     output="$("$fpm_binary" -t 2>&1)"
     if [[ "$?" -ne 0 ]]; then
-      log "  ${RED}${php_version}-php-fpm${WHITE}: ошибка конфигурации, сервис не перезапущен"
+      log_msg check.web.fpm_invalid "${RED}${php_version}-php-fpm${WHITE}"
       printf '%s\n' "$output"
       if php_fpm_systemd_rollback_is_prepared "$php_version"; then
         rollback_php_fpm_check_change "$php_version" 0 || status=1
@@ -206,15 +219,15 @@ restart_required_php_fpm() {
 
     if systemctl restart "${php_version}-php-fpm"; then
       if commit_php_fpm_systemd_conf "$php_version"; then
-        log "  ${GREEN}${php_version}-php-fpm${WHITE} перезапущен"
+        log_msg check.web.fpm_restarted "${GREEN}${php_version}-php-fpm${WHITE}"
       else
-        log "  ${YELLOW}${php_version}-php-fpm${WHITE}: сервис перезапущен, но временный rollback-файл не удалён"
+        log_msg check.web.fpm_cleanup_failed "${YELLOW}${php_version}-php-fpm${WHITE}"
         status=1
       fi
     else
-      log "  ${RED}${php_version}-php-fpm${WHITE}: ошибка перезапуска"
+      log_msg check.web.fpm_restart_failed "${RED}${php_version}-php-fpm${WHITE}"
       if php_fpm_systemd_rollback_is_prepared "$php_version"; then
-        log "  Выполняем откат systemd-конфигурации ${YELLOW}${php_version}-php-fpm${WHITE}."
+        log_msg check.web.fpm_rollback "${YELLOW}${php_version}-php-fpm${WHITE}"
         rollback_php_fpm_check_change "$php_version" 1 || status=1
       fi
       status=1
@@ -232,30 +245,28 @@ reload_required_apache() {
 
   log
   if [[ "$ASSUME_YES" -eq 1 ]]; then
-    log "${YELLOW}Изменены настройки Apache.${WHITE} Применяем изменения без остановки сайтов..."
+    log_msg check.web.apache_apply "${YELLOW}Apache${WHITE}"
   else
     echo
-    echo -e "${YELLOW}Изменены настройки Apache.${WHITE}"
-    echo "Apache может перечитать настройки без остановки сайтов."
-    echo "Сделать это сейчас?"
-    vertical_menu "current" 2 0 13 "Да" "Нет"
+    log_msg check.web.apache_changed "${YELLOW}Apache${WHITE}"
+    log_msg check.web.apache_reload
+    log_msg check.web.apache_now
+    vertical_menu "current" 2 0 13 "${MSG[common.yes]}" "${MSG[common.no]}"
     choice=$?
     if [[ "$choice" -ne 0 ]]; then
-      log "${YELLOW}Настройки Apache изменены, но пока не применены.${WHITE}"
-      log "Их можно применить позже через меню ${CYAN}MC${WHITE}:"
-      log "  Перезaпуск и стaтус серверa apache"
+      log_msg check.web.apache_pending "${YELLOW}Apache${WHITE}"
+      log_msg check.web.apache_later "${CYAN}MC${WHITE}" "${MSG[server.menu.apache]}"
       return 0
     fi
   fi
 
   if systemctl reload httpd; then
-    log "${GREEN}Apache перечитал настройки.${WHITE}"
+    log_msg check.web.apache_reloaded "${GREEN}Apache${WHITE}"
     return 0
   fi
 
-  log "${RED}Не удалось применить настройки Apache.${WHITE}"
-  log "Проверьте статус Apache через меню ${CYAN}MC${WHITE}:"
-  log "  Перезaпуск и стaтус серверa apache"
+  log_msg check.web.apache_failed "${RED}Apache${WHITE}"
+  log_msg check.web.apache_status "${CYAN}MC${WHITE}" "${MSG[server.menu.apache]}"
   return 1
 }
 
@@ -271,15 +282,15 @@ reset_state() {
 check_prerequisites() {
   if [[ ! -f "$NOINDEX_TEMPLATE" ]]; then
     if [[ ! -f "$DEFAULT_NOINDEX_TEMPLATE" ]]; then
-      ERRORS+=("Не найден шаблон ${DEFAULT_NOINDEX_TEMPLATE}. Переустановите RISH.")
+      add_error check.web.template_reinstall "$DEFAULT_NOINDEX_TEMPLATE"
     elif ! install -m 644 "$DEFAULT_NOINDEX_TEMPLATE" "$NOINDEX_TEMPLATE"; then
-      ERRORS+=("Не удалось создать шаблон ${NOINDEX_TEMPLATE}. Проверьте права доступа и свободное место на диске.")
+      add_error check.web.template_failed "$NOINDEX_TEMPLATE"
     fi
   fi
 
-  [[ -f "$WWW_TEMPLATE" ]] || ERRORS+=("Не найден шаблон ${WWW_TEMPLATE}")
-  [[ -f "$DEFAULT_VHOST_TEMPLATE" ]] || ERRORS+=("Не найден шаблон ${DEFAULT_VHOST_TEMPLATE}")
-  [[ -f "$DEFAULT_SSL_VHOST_TEMPLATE" ]] || ERRORS+=("Не найден шаблон ${DEFAULT_SSL_VHOST_TEMPLATE}")
+  [[ -f "$WWW_TEMPLATE" ]] || add_error check.web.template_missing "$WWW_TEMPLATE"
+  [[ -f "$DEFAULT_VHOST_TEMPLATE" ]] || add_error check.web.template_missing "$DEFAULT_VHOST_TEMPLATE"
+  [[ -f "$DEFAULT_SSL_VHOST_TEMPLATE" ]] || add_error check.web.template_missing "$DEFAULT_SSL_VHOST_TEMPLATE"
 
 }
 
@@ -305,7 +316,7 @@ write_www_conf() {
 
   if [[ -f "$conf_file" ]]; then
     mv -f "$conf_file" "${conf_file}.old" || return 1
-    log "Сохранен предыдущий ${YELLOW}${conf_file}${WHITE} как ${YELLOW}${conf_file}.old${WHITE}"
+    log_msg check.web.saved "${YELLOW}${conf_file}${WHITE}" "${YELLOW}${conf_file}.old${WHITE}"
   fi
 
   mv "$tmp_file" "$conf_file"
@@ -320,7 +331,7 @@ write_template_file() {
 
   if [[ -f "$target_file" ]]; then
     mv -f "$target_file" "${target_file}.old" || return 1
-    log "Сохранен предыдущий ${YELLOW}${target_file}${WHITE} как ${YELLOW}${target_file}.old${WHITE}"
+    log_msg check.web.saved "${YELLOW}${target_file}${WHITE}" "${YELLOW}${target_file}.old${WHITE}"
   fi
 
   mv "$tmp_file" "$target_file"
@@ -391,15 +402,15 @@ check_var_www() {
   local expected_owner
 
   if [[ ! -d /var/www ]]; then
-    add_issue "/var/www отсутствует" "fix_var_www_root" ""
+    add_issue common.folder_missing "fix_var_www_root" "" /var/www
     return
   fi
 
-  owner="$(stat -c '%U:%G' /var/www 2>/dev/null)" || ERRORS+=("Не удалось прочитать владельца /var/www")
-  perm="$(stat -c '%a' /var/www 2>/dev/null)" || ERRORS+=("Не удалось прочитать права /var/www")
+  owner="$(stat -c '%U:%G' /var/www 2>/dev/null)" || add_error check.web.owner_failed /var/www
+  perm="$(stat -c '%a' /var/www 2>/dev/null)" || add_error check.web.permissions_failed /var/www
 
-  [[ "$owner" == "root:root" ]] || add_issue "/var/www имеет владельца ${owner}, требуется root:root" "fix_chown" "/var/www|root:root"
-  [[ "$perm" == "751" ]] || add_issue "/var/www имеет права ${perm}, требуется 751" "fix_chmod" "/var/www|751"
+  [[ "$owner" == "root:root" ]] || add_issue check.web.owner "fix_chown" "/var/www|root:root" /var/www "$owner" root:root
+  [[ "$perm" == "751" ]] || add_issue check.web.permissions "fix_chmod" "/var/www|751" /var/www "$perm" 751
 
   shopt -s nullglob
   for user_dir in /var/www/*; do
@@ -412,19 +423,19 @@ check_var_www() {
     esac
 
     if ! id "$user_name" >/dev/null 2>&1; then
-      add_issue "Для ${user_dir} не найден системный пользователь ${user_name}" "" ""
+      add_issue check.web.user_missing "" "" "$user_dir" "$user_name"
     fi
 
     if ! getent group "$user_name" >/dev/null 2>&1; then
-      add_issue "Для ${user_dir} не найдена группа ${user_name}" "" ""
+      add_issue check.web.group_missing "" "" "$user_dir" "$user_name"
     fi
 
     expected_owner="root:${user_name}"
-    owner="$(stat -c '%U:%G' "$user_dir" 2>/dev/null)" || ERRORS+=("Не удалось прочитать владельца ${user_dir}")
-    perm="$(stat -c '%a' "$user_dir" 2>/dev/null)" || ERRORS+=("Не удалось прочитать права ${user_dir}")
+    owner="$(stat -c '%U:%G' "$user_dir" 2>/dev/null)" || add_error check.web.owner_failed "$user_dir"
+    perm="$(stat -c '%a' "$user_dir" 2>/dev/null)" || add_error check.web.permissions_failed "$user_dir"
 
-    [[ "$owner" == "$expected_owner" ]] || add_issue "${user_dir} имеет владельца ${owner}, требуется ${expected_owner}" "fix_chown" "${user_dir}|${expected_owner}"
-    [[ "$perm" == "750" ]] || add_issue "${user_dir} имеет права ${perm}, требуется 750" "fix_chmod" "${user_dir}|750"
+    [[ "$owner" == "$expected_owner" ]] || add_issue check.web.owner "fix_chown" "${user_dir}|${expected_owner}" "$user_dir" "$owner" "$expected_owner"
+    [[ "$perm" == "750" ]] || add_issue check.web.permissions "fix_chmod" "${user_dir}|750" "$user_dir" "$perm" 750
 
     check_user_tmp_dir "$user_name"
   done
@@ -434,16 +445,16 @@ check_var_www() {
 check_httpd_tmpfiles_override() {
   if httpd_vendor_manages_var_www; then
     if ! httpd_tmpfiles_override_matches; then
-      add_issue "$(highlight_path_file "$HTTPD_TMPFILES_OVERRIDE") не сохраняет права 751 для /var/www при обработке tmpfiles" "fix_httpd_tmpfiles_override" ""
+      add_issue check.web.tmpfiles "fix_httpd_tmpfiles_override" "" "$(highlight_path_file "$HTTPD_TMPFILES_OVERRIDE")"
     fi
   elif [[ -f "$HTTPD_TMPFILES_OVERRIDE" ]]; then
-    add_issue "$(highlight_path_file "$HTTPD_TMPFILES_OVERRIDE") больше не требуется: пакет httpd не управляет /var/www через tmpfiles" "fix_httpd_tmpfiles_override" ""
+    add_issue check.web.tmpfiles_obsolete "fix_httpd_tmpfiles_override" "" "$(highlight_path_file "$HTTPD_TMPFILES_OVERRIDE")"
   fi
 }
 
 check_cron_allow() {
   if ! cron_allow_is_secure; then
-    add_issue "$(highlight_path_file "$RISH_CRON_ALLOW_FILE") должен разрешать управление пользовательским CRON только пользователю ${YELLOW}root${WHITE} и иметь права ${YELLOW}root:root${WHITE} 644" "fix_cron_allow" ""
+    add_issue check.web.cron_allow "fix_cron_allow" "" "$(highlight_path_file "$RISH_CRON_ALLOW_FILE")" "${YELLOW}root${WHITE}" "${YELLOW}root:root${WHITE}" 644
   fi
 }
 
@@ -452,7 +463,7 @@ check_legacy_backup_cron() {
 
   cron_jobs="$(crontab -l 2>/dev/null || true)"
   if printf '%s\n' "$cron_jobs" | grep -Eq '^[[:space:]]*[^#].*/root/rish/backup\.sh([[:space:]]|$)'; then
-    add_issue "В CRON пользователя ${YELLOW}root${WHITE} используется устаревший $(highlight_path_file "/root/rish/backup.sh"). Замените его вручную на $(highlight_path_file "/root/rish/backup2.sh") auto" "" ""
+    add_issue check.web.cron_legacy "" "" "${YELLOW}root${WHITE}" "$(highlight_path_file /root/rish/backup.sh)" "$(highlight_path_file /root/rish/backup2.sh) auto"
   fi
 }
 
@@ -469,7 +480,7 @@ check_backup_identity_exports() {
     [[ "$first_line" == "-----BEGIN AGE ENCRYPTED FILE-----" ]] || continue
     last_line="$(tail -n 1 -- "$identity_file" 2>/dev/null)" || continue
     [[ "$last_line" == "-----END AGE ENCRYPTED FILE-----" ]] || continue
-    add_issue "В /root оставлен защищённый приватный ключ бэкапов: $(highlight_path_file "$identity_file"). Скопируйте файл на свой компьютер, убедитесь, что он сохранён, затем удалите серверную копию" "" ""
+    add_issue check.web.backup_key "" "" "$(highlight_path_file "$identity_file")"
   done
   for identity_file in /root/*; do
     [[ -f "$identity_file" && ! -L "$identity_file" ]] || continue
@@ -478,7 +489,7 @@ check_backup_identity_exports() {
       "-----BEGIN OPENSSH PRIVATE KEY-----"|"-----BEGIN RSA PRIVATE KEY-----"|"-----BEGIN PRIVATE KEY-----"|"-----BEGIN ENCRYPTED PRIVATE KEY-----")
         key_summary="$(LC_ALL=C ssh-keygen -lf "$identity_file" 2>/dev/null)" || continue
         if [[ "$key_summary" == *" (ED25519)" || "$key_summary" == *" (RSA)" ]]; then
-          add_issue "В /root оставлен файл приватного ключа: $(highlight_path_file "$identity_file"). Если он был загружен для восстановления бэкапа, удалите серверную копию" "" ""
+          add_issue check.web.private_key "" "" "$(highlight_path_file "$identity_file")"
         fi
         ;;
     esac
@@ -493,27 +504,27 @@ check_user_tmp_dir() {
   local perm
 
   if [[ ! -d "$tmp_dir" ]]; then
-    add_issue "${tmp_dir} отсутствует" "fix_user_tmp" "$user_name"
+    add_issue common.folder_missing "fix_user_tmp" "$user_name" "$tmp_dir"
     return
   fi
 
-  owner="$(stat -c '%U:%G' "$tmp_dir" 2>/dev/null)" || ERRORS+=("Не удалось прочитать владельца ${tmp_dir}")
-  perm="$(stat -c '%a' "$tmp_dir" 2>/dev/null)" || ERRORS+=("Не удалось прочитать права ${tmp_dir}")
+  owner="$(stat -c '%U:%G' "$tmp_dir" 2>/dev/null)" || add_error check.web.owner_failed "$tmp_dir"
+  perm="$(stat -c '%a' "$tmp_dir" 2>/dev/null)" || add_error check.web.permissions_failed "$tmp_dir"
 
-  [[ "$owner" == "${user_name}:${user_name}" ]] || add_issue "${tmp_dir} имеет владельца ${owner}, требуется ${user_name}:${user_name}" "fix_chown" "${tmp_dir}|${user_name}:${user_name}"
-  [[ "$perm" == "755" ]] || add_issue "${tmp_dir} имеет права ${perm}, требуется 755" "fix_chmod" "${tmp_dir}|755"
+  [[ "$owner" == "${user_name}:${user_name}" ]] || add_issue check.web.owner "fix_chown" "${tmp_dir}|${user_name}:${user_name}" "$tmp_dir" "$owner" "${user_name}:${user_name}"
+  [[ "$perm" == "755" ]] || add_issue check.web.permissions "fix_chmod" "${tmp_dir}|755" "$tmp_dir" "$perm" 755
 }
 
 check_noindex() {
   local target="/usr/share/httpd/noindex/index.html"
 
   if [[ ! -f "$target" ]]; then
-    add_issue "$(highlight_path_file "$target") отсутствует" "fix_noindex" ""
+    add_issue common.file_missing "fix_noindex" "" "$(highlight_path_file "$target")"
     return
   fi
 
   if ! cmp -s "$NOINDEX_TEMPLATE" "$target"; then
-    add_issue "$(highlight_path_file "$target") отличается от шаблона RISH" "fix_noindex" ""
+    add_issue check.web.template_diff "fix_noindex" "" "$(highlight_path_file "$target")"
   fi
 }
 
@@ -523,27 +534,27 @@ check_apache_conf_files() {
   local default_ssl_vhost="/etc/httpd/conf.d/000-default-ssl.conf"
 
   if [[ -f /etc/httpd/conf.d/autoindex.conf ]]; then
-    add_issue "Открыт служебный URL /icons/ на всех сайтах в файле /etc/httpd/conf.d/autoindex.conf" "fix_remove_file" "/etc/httpd/conf.d/autoindex.conf"
+    add_issue check.web.icons "fix_remove_file" "/etc/httpd/conf.d/autoindex.conf" /icons/ /etc/httpd/conf.d/autoindex.conf
   fi
 
   if [[ ! -f "$default_vhost" ]]; then
-    add_issue "$(highlight_path_file "$default_vhost") отсутствует" "fix_template_file" "${DEFAULT_VHOST_TEMPLATE}|${default_vhost}"
+    add_issue common.file_missing "fix_template_file" "${DEFAULT_VHOST_TEMPLATE}|${default_vhost}" "$(highlight_path_file "$default_vhost")"
   elif ! cmp -s "$DEFAULT_VHOST_TEMPLATE" "$default_vhost"; then
-    add_issue "$(highlight_path_file "$default_vhost") отличается от шаблона RISH" "fix_template_file" "${DEFAULT_VHOST_TEMPLATE}|${default_vhost}"
+    add_issue check.web.template_diff "fix_template_file" "${DEFAULT_VHOST_TEMPLATE}|${default_vhost}" "$(highlight_path_file "$default_vhost")"
   fi
 
   if [[ ! -f "$default_ssl_vhost" ]]; then
-    add_issue "$(highlight_path_file "$default_ssl_vhost") отсутствует" "fix_template_file" "${DEFAULT_SSL_VHOST_TEMPLATE}|${default_ssl_vhost}"
+    add_issue common.file_missing "fix_template_file" "${DEFAULT_SSL_VHOST_TEMPLATE}|${default_ssl_vhost}" "$(highlight_path_file "$default_ssl_vhost")"
   elif ! cmp -s "$DEFAULT_SSL_VHOST_TEMPLATE" "$default_ssl_vhost"; then
-    add_issue "$(highlight_path_file "$default_ssl_vhost") отличается от шаблона RISH" "fix_template_file" "${DEFAULT_SSL_VHOST_TEMPLATE}|${default_ssl_vhost}"
+    add_issue check.web.template_diff "fix_template_file" "${DEFAULT_SSL_VHOST_TEMPLATE}|${default_ssl_vhost}" "$(highlight_path_file "$default_ssl_vhost")"
   fi
 
   shopt -s nullglob
   for conf_file in /etc/httpd/conf.d/php[0-9][0-9]-php.conf; do
     if grep -qE 'SetHandler "proxy:unix:/var/opt/remi/php[0-9][0-9]/run/php-fpm/www\.sock\|fcgi://localhost"' "$conf_file"; then
-      add_issue "Найден Remi Apache PHP-конфиг с глобальным www.sock: $(highlight_path_file "$conf_file")" "fix_disable_file" "$conf_file"
+      add_issue check.web.remi_socket "fix_disable_file" "$conf_file" "$(highlight_path_file "$conf_file")"
     else
-      add_issue "Найден Remi Apache PHP-конфиг: $(highlight_path_file "$conf_file")" "fix_disable_file" "$conf_file"
+      add_issue check.web.remi_conf "fix_disable_file" "$conf_file" "$(highlight_path_file "$conf_file")"
     fi
   done
   shopt -u nullglob
@@ -555,7 +566,7 @@ check_apache_ssl_conf() {
   [[ -f "$ssl_conf" ]] || return
 
   if ! grep -qE '^[[:space:]]*Protocols[[:space:]]+h2[[:space:]]+http/1\.1[[:space:]]*$' "$ssl_conf"; then
-    add_issue "${ssl_conf} не содержит активную строку Protocols h2 http/1.1" "fix_ssl_protocols" "$ssl_conf"
+    add_issue check.web.ssl_protocols "fix_ssl_protocols" "$ssl_conf" "$ssl_conf" 'Protocols h2 http/1.1'
   fi
 }
 
@@ -570,9 +581,9 @@ check_vhost_handlers() {
     php_version="${key%%:*}"
     user_name="${key#*:}"
     pool_file="/etc/opt/remi/${php_version}/php-fpm.d/${user_name}.conf"
-    source_files="${REFERENCED_POOL_FILES[$key]:-неизвестный Apache-конфиг}"
+    source_files="${REFERENCED_POOL_FILES[$key]:-${MSG[check.web.unknown_conf]}}"
     if [[ ! -f "$pool_file" ]]; then
-      add_issue "В настройках сайта $(highlight_path_list_files "$source_files") указан отсутствующий PHP-пул $(highlight_path_file "$pool_file")" "" ""
+      add_issue check.web.pool_missing "" "" "$(highlight_path_list_files "$source_files")" "$(highlight_path_file "$pool_file")"
     fi
   done
 }
@@ -616,13 +627,13 @@ check_php_fpm() {
 
     if [[ "$user_pool_count" -gt 0 ]]; then
       if [[ -f "$www_conf" ]]; then
-        add_issue "$(highlight_path_file "$www_conf") активен при наличии пользовательских pools" "fix_disable_file" "$www_conf"
+        add_issue check.web.default_active "fix_disable_file" "$www_conf" "$(highlight_path_file "$www_conf")"
       fi
     else
       if [[ ! -f "$www_conf" ]]; then
-        add_issue "Для ${php_version} нет пользовательских pools и отсутствует $(highlight_path_file "$www_conf")" "fix_www_template" "${php_version}|${www_conf}"
+        add_issue check.web.default_missing "fix_www_template" "${php_version}|${www_conf}" "$php_version" "$(highlight_path_file "$www_conf")"
       elif ! www_conf_matches_template "$php_version" "$www_conf"; then
-        add_issue "$(highlight_path_file "$www_conf") отличается от RISH-шаблона default pool" "fix_www_template" "${php_version}|${www_conf}"
+        add_issue check.web.default_diff "fix_www_template" "${php_version}|${www_conf}" "$(highlight_path_file "$www_conf")"
       fi
     fi
 
@@ -634,24 +645,24 @@ check_php_fpm() {
       expected_listen="/var/opt/remi/${php_version}/run/php-fpm/${user_name}.sock"
 
       if [[ -z "${REFERENCED_POOLS[$key]:-}" ]]; then
-        add_issue "Pool $(highlight_path_file "$pool_file") не используется ни одним Apache vhost" "fix_disable_file" "$pool_file"
+        add_issue check.web.pool_unused "fix_disable_file" "$pool_file" "$(highlight_path_file "$pool_file")"
         continue
       fi
 
       if ! id "$user_name" >/dev/null 2>&1; then
-        add_issue "Pool $(highlight_path_file "$pool_file") ссылается на отсутствующего пользователя ${user_name}" "" ""
+        add_issue check.web.pool_user_missing "" "" "$(highlight_path_file "$pool_file")" "$user_name"
       fi
 
       if [[ ! -d "/var/www/${user_name}" ]]; then
-        add_issue "Pool $(highlight_path_file "$pool_file") есть, но /var/www/${user_name} отсутствует" "" ""
+        add_issue check.web.pool_dir_missing "" "" "$(highlight_path_file "$pool_file")" "/var/www/${user_name}"
       fi
 
       if ! grep -qE '^[[:space:]]*php_value\[upload_tmp_dir\][[:space:]]*=[[:space:]]*/var/www/'"${user_name}"'/tmp[[:space:]]*$' "$pool_file"; then
-        add_issue "В $(highlight_path_file "$pool_file") отсутствует php_value[upload_tmp_dir] = /var/www/${user_name}/tmp" "fix_pool_upload_tmp" "${pool_file}|${user_name}"
+        add_issue check.web.pool_tmp_missing "fix_pool_upload_tmp" "${pool_file}|${user_name}" "$(highlight_path_file "$pool_file")" "php_value[upload_tmp_dir] = /var/www/${user_name}/tmp"
       fi
 
       if ! grep -qE '^[[:space:]]*listen[[:space:]]*=[[:space:]]*'"${expected_listen}"'[[:space:]]*$' "$pool_file"; then
-        add_issue "В $(highlight_path_file "$pool_file") listen не совпадает с ${expected_listen}" "" ""
+        add_issue check.web.pool_listen "" "" "$(highlight_path_file "$pool_file")" "$expected_listen"
       fi
     done
   done
@@ -672,11 +683,11 @@ check_php_fpm_systemd_policy() {
     conf_file="$(php_fpm_systemd_conf_path "$php_version")" || continue
 
     if [[ ! -f "$conf_file" ]]; then
-      add_issue "Для ${YELLOW}${php_version}-php-fpm${WHITE} отсутствует защищенная systemd-настройка $(highlight_path_file "$conf_file")" "fix_php_fpm_systemd_conf" "$php_version"
+      add_issue check.web.systemd_missing "fix_php_fpm_systemd_conf" "$php_version" "${YELLOW}${php_version}-php-fpm${WHITE}" "$(highlight_path_file "$conf_file")"
     elif ! php_fpm_systemd_conf_matches "$php_version"; then
-      add_issue "$(highlight_path_file "$conf_file") не соответствует настройкам автоперезапуска и защиты PHP-FPM" "fix_php_fpm_systemd_conf" "$php_version"
+      add_issue check.web.systemd_diff "fix_php_fpm_systemd_conf" "$php_version" "$(highlight_path_file "$conf_file")"
     elif ! php_fpm_systemd_security_is_effective "$php_version"; then
-      add_issue "Для ${YELLOW}${php_version}-php-fpm${WHITE} systemd-защита записана, но фактически не загружена" "fix_php_fpm_systemd_conf" "$php_version"
+      add_issue check.web.systemd_inactive "fix_php_fpm_systemd_conf" "$php_version" "${YELLOW}${php_version}-php-fpm${WHITE}"
     fi
   done <<< "$installed_versions"
 
@@ -689,7 +700,7 @@ check_php_fpm_systemd_policy() {
       found=1
     fi
     if [[ "$found" -eq 0 ]]; then
-      add_issue "Найдена systemd-настройка для удаленного PHP-FPM: ${orphan_dir}" "fix_remove_php_fpm_restart_dir" "$orphan_dir"
+      add_issue check.web.systemd_orphan "fix_remove_php_fpm_restart_dir" "$orphan_dir" "$orphan_dir"
     fi
   done
   shopt -u nullglob
@@ -700,24 +711,24 @@ check_hotlist() {
   local hotlist_file="${HOME}/.config/mc/hotlist"
 
   if [[ ! -f "$hotlist_file" ]]; then
-    add_issue "Midnight Commander hotlist ${hotlist_file} отсутствует" "fix_hotlist" ""
+    add_issue check.hotlist.missing "fix_hotlist" "" "$hotlist_file"
     return
   fi
 
   expected_hotlist="$(mktemp)" || {
-    ERRORS+=("Не удалось создать временный файл для проверки Midnight Commander hotlist")
+    add_error check.hotlist.temp_failed
     return
   }
 
   source "${SCRIPT_DIR}/create_hotlist.sh" || {
     rm -f "$expected_hotlist"
-    ERRORS+=("Не удалось загрузить генератор Midnight Commander hotlist")
+    add_error check.hotlist.load_failed
     return
   }
 
   if ! create_hotlist "$expected_hotlist"; then
     rm -f "$expected_hotlist"
-    ERRORS+=("Не удалось сформировать ожидаемый Midnight Commander hotlist")
+    add_error check.hotlist.generate_failed
     return
   fi
 
@@ -740,9 +751,9 @@ check_hotlist() {
       print (different || expected_count != actual_count) ? "different" : "same"
     }
   ' "$expected_hotlist" "$hotlist_file")"; then
-    ERRORS+=("Не удалось сравнить закладки Midnight Commander ${hotlist_file}")
+    add_error check.hotlist.compare_failed "$hotlist_file"
   elif [[ "$comparison" == different ]]; then
-    add_issue "Midnight Commander hotlist не соответствует текущим настройкам сервера" "fix_hotlist" ""
+    add_issue check.hotlist.outdated "fix_hotlist" ""
   fi
 
   rm -f "$expected_hotlist"
@@ -756,15 +767,15 @@ check_apache_configtest() {
     output="$(apachectl configtest 2>&1)"
     status=$?
     if grep -q 'AH01882' <<< "$output"; then
-      log "Проверка конфигурации Apache: ${RED}несовместимые версии mod_ssl и OpenSSL${WHITE}"
+      log_msg check.web.configtest Apache "${RED}${MSG[check.web.ssl_incompatible]}${WHITE}"
       log
       printf '%s\n' "$output"
       log
       return 1
     elif [[ "$status" -eq 0 ]]; then
-      log "Проверка конфигурации Apache: ${GREEN}ok${WHITE}"
+      log_msg check.web.configtest Apache "${GREEN}${MSG[check.web.config_ok]}${WHITE}"
     else
-      log "Проверка конфигурации Apache: ${RED}ошибка${WHITE}"
+      log_msg check.web.configtest Apache "${RED}${MSG[common.error]}${WHITE}"
       log
       printf '%s\n' "$output"
       log
@@ -788,9 +799,9 @@ check_php_fpm_configtests() {
     [[ -x "$fpm_binary" ]] || continue
     output="$("$fpm_binary" -t 2>&1)"
     if [[ "$?" -eq 0 ]]; then
-      log "Проверка конфигурации ${php_version}-php-fpm: ${GREEN}ok${WHITE}"
+      log_msg check.web.configtest "${php_version}-php-fpm" "${GREEN}${MSG[check.web.config_ok]}${WHITE}"
     else
-      log "Проверка конфигурации ${php_version}-php-fpm: ${RED}ошибка${WHITE}"
+      log_msg check.web.configtest "${php_version}-php-fpm" "${RED}${MSG[common.error]}${WHITE}"
       log
       printf '%s\n' "$output"
       log
@@ -873,11 +884,11 @@ check_hostname_hosts() {
   local names
   [[ -r /etc/hosts ]] || return 0
   names="$(hostname_hosts_site_names)" || {
-    ERRORS+=("Не удалось проверить домены сайтов в /etc/hosts.")
+    add_error check.host.sites_failed
     return 1
   }
   [[ -n "$names" ]] || return 0
-  add_issue "В /etc/hosts указаны домены сайтов: ${names//$'\n'/, }. Возможны ошибки запросов публичного DNS." "fix_hostname_hosts"
+  add_issue check.host.sites_issue fix_hostname_hosts '' "$YELLOW${names//$'\n'/, }$WHITE"
 }
 
 hostname_hosts_has_name() {
@@ -992,8 +1003,8 @@ hostname_hosts_plan() {
 }
 
 hostname_fix_error() {
-  ERRORS+=("$1")
-  log "$1"
+  add_error "$@"
+  log_msg "$@"
   return 1
 }
 
@@ -1010,57 +1021,61 @@ fix_hostname_configuration() {
 
   if [[ ! -f "$hosts_file" || -L "$hosts_file" || ! -w "$hosts_file" ]] ||
     ! server_ip="$(hostname_primary_ipv4)"; then
-    log "Исправление пропущено: нужен обычный доступный для записи /etc/hosts и постоянный основной IPv4."
+    log_msg check.host.hosts_required
     return 0
   fi
   if [[ "$new_name" != "$old_name" ]]; then
     old_alias="$old_name"
     if [[ ! -f "$hostname_file" || -L "$hostname_file" ]] ||
       [[ "$(hostnamectl --static 2>/dev/null)" != "$old_name" ]]; then
-      log "Переименование пропущено: сначала согласуйте текущее и постоянное имя сервера; /etc/hostname должен быть обычным файлом."
+      log_msg check.host.rename_skipped
       return 0
     fi
   fi
   backup="$(mktemp -d /etc/.rish-hostname.XXXXXXXX)" || {
-    hostname_fix_error "Не удалось создать каталог резервной копии hostname."; return 1
+    hostname_fix_error check.host.backup_dir_failed
+    return 1
   }
   if ! cp --preserve=all -- "$hosts_file" "$backup/hosts" ||
     ! cp --preserve=all -- "$hosts_file" "$backup/hosts.new" ||
     { [[ -n "$old_alias" ]] && ! cp --preserve=all -- "$hostname_file" "$backup/hostname"; }; then
-    hostname_fix_error "Не удалось сохранить резервные копии в ${backup}."; return 1
+    hostname_fix_error check.host.backup_failed "$YELLOW$backup$WHITE"
+    return 1
   fi
   site_names="$(hostname_hosts_site_names "$backup/hosts")" || {
     hostname_discard_preview "$backup"
-    hostname_fix_error "Не удалось проверить домены сайтов в /etc/hosts."; return 1
+    hostname_fix_error check.host.sites_failed
+    return 1
   }
   hostname_hosts_plan "$backup/hosts" "$server_ip" "$new_name" "$old_alias" "$site_names" > "$backup/hosts.new" || status=$?
   if [[ "$status" -ne 0 ]]; then
     hostname_discard_preview "$backup"
     if [[ "$status" -eq 2 ]]; then
-      log "Исправление пропущено: конфликт имён/адресов или нет единственной записи для ${server_ip} в /etc/hosts. Требуется ручная правка."
+      log_msg check.host.entry_conflict "$YELLOW$server_ip$WHITE"
       return 0
     fi
-    hostname_fix_error "Не удалось подготовить изменение /etc/hosts."; return 1
+    hostname_fix_error check.host.plan_failed
+    return 1
   fi
 
   if [[ -n "$old_alias" ]]; then
-    log "Имя сервера: ${YELLOW}${old_name}${WHITE} → ${GREEN}${new_name}${WHITE}."
+    log_msg check.host.rename "$YELLOW$old_name$WHITE" "$GREEN$new_name$WHITE"
   else
     if [[ -n "$(hostname_hosts_canonical "$server_ip" "$backup/hosts")" ]]; then
-      log "Техническое имя будет записано первым, посторонние алиасы сохранятся."
+      log_msg check.host.keep_aliases
     fi
-    log "Hostname сервера изменён не будет."
+    log_msg check.host.unchanged
   fi
   if [[ -n "$site_names" ]]; then
-    log "Домены сайтов будут удалены из локальных записей /etc/hosts: ${YELLOW}${site_names//$'\n'/, }${WHITE}."
+    log_msg check.host.remove_sites "$YELLOW${site_names//$'\n'/, }$WHITE"
   fi
-  log "Резервная копия подготовлена."
-  log "Предлагаемые изменения /etc/hosts:"
+  log_msg check.host.backup_ready
+  log_msg check.host.preview
   diff -u -- "$backup/hosts" "$backup/hosts.new" || true
   if [[ -n "$old_alias" ]]; then
-    confirm_fix "имя сервера и его запись в /etc/hosts"
+    confirm_fix "${MSG[check.host.confirm_rename]}"
   else
-    confirm_fix "запись имени сервера в /etc/hosts"
+    confirm_fix "${MSG[check.host.confirm_entry]}"
   fi
   status=$?
   if [[ "$status" -ne 0 ]]; then
@@ -1070,22 +1085,25 @@ fix_hostname_configuration() {
   fi
 
   # The preview must still describe the files and hostname being changed.
-  conflicts="$(hostname_site_conflicts "$new_name")" || conflicts="не удалось проверить"
-  current_site_names="$(hostname_hosts_site_names "$hosts_file")" || current_site_names="не удалось проверить"
-  if [[ -n "$conflicts" || "$current_site_names" != "$site_names" || -L "$hosts_file" || "$(uname -n)" != "$old_name" ||
-    "$(hostname_primary_ipv4)" != "$server_ip" ]] || ! cmp -s "$hosts_file" "$backup/hosts" ||
+  if ! conflicts="$(hostname_site_conflicts "$new_name")" ||
+    ! current_site_names="$(hostname_hosts_site_names "$hosts_file")" ||
+    [[ -n "$conflicts" || "$current_site_names" != "$site_names" || -L "$hosts_file" ||
+      "$(uname -n)" != "$old_name" || "$(hostname_primary_ipv4)" != "$server_ip" ]] ||
+    ! cmp -s "$hosts_file" "$backup/hosts" ||
     { [[ -n "$old_alias" ]] && { [[ -L "$hostname_file" ]] || ! cmp -s "$hostname_file" "$backup/hostname"; }; }; then
     hostname_discard_preview "$backup"
-    log "Исправление отменено: имя, адрес или конфигурация изменились после подготовки."
+    log_msg check.host.preview_changed
     return 0
   fi
   checksum="$(sha256sum "$backup/hosts.new")" || {
-    hostname_fix_error "Не удалось проверить подготовленный /etc/hosts. Резервная копия: ${backup}"; return 1
+    hostname_fix_error check.host.verify_failed "$YELLOW$backup$WHITE"
+    return 1
   }
   checksum="${checksum%% *}"
-  log "Резервная копия: ${YELLOW}${backup}${WHITE}"
+  log_msg check.host.backup_dir "$YELLOW$backup$WHITE"
   if ! mv -f -- "$backup/hosts.new" "$hosts_file"; then
-    hostname_fix_error "Не удалось заменить /etc/hosts. Резервная копия: ${backup}"; return 1
+    hostname_fix_error check.host.replace_failed "$YELLOW$backup$WHITE"
+    return 1
   fi
   status=0
   if [[ -n "$old_alias" ]]; then
@@ -1102,7 +1120,7 @@ fix_hostname_configuration() {
   [[ -z "$current_site_names" ]] || status=1
   if [[ "$status" -eq 0 ]]; then
     [[ -n "$old_alias" ]] && APACHE_RESTART_REQUIRED=1
-    log "Имя сервера ${GREEN}${new_name}${WHITE} согласовано с /etc/hosts."
+    log_msg check.host.fixed "$GREEN$new_name$WHITE"
     return 0
   fi
 
@@ -1123,9 +1141,9 @@ fix_hostname_configuration() {
     fi
   fi
   if [[ "$rollback_failed" -eq 0 ]]; then
-    hostname_fix_error "Исправление имени не прошло проверку; исходные настройки восстановлены. Резервная копия: ${backup}"
+    hostname_fix_error check.host.restored "$YELLOW$backup$WHITE"
   else
-    hostname_fix_error "Исправление имени не прошло проверку; откат выполнен не полностью. Проверьте настройки вручную. Резервная копия: ${backup}"
+    hostname_fix_error check.host.rollback_failed "$YELLOW$backup$WHITE"
   fi
   return 1
 }
@@ -1137,12 +1155,14 @@ print_hostname_configuration_warning() {
   server_name="$(uname -n 2>/dev/null)"
   [[ -n "$server_name" ]] || return 0
   conflicts="$(hostname_site_conflicts "$server_name")" || {
-    log "Не удалось прочитать домены сайтов Apache; проверка hostname пропущена."; return 0
+    log_msg check.host.apache_failed
+    return 0
   }
   if [[ -z "$conflicts" ]]; then
     [[ -r /etc/hosts ]] || return 0
     site_names="$(hostname_hosts_site_names)" || {
-      log "Не удалось проверить домены сайтов в /etc/hosts."; return 0
+      log_msg check.host.sites_failed
+      return 0
     }
     server_ip="$(hostname_primary_ipv4)" || server_ip=""
     canonical=""
@@ -1151,32 +1171,32 @@ print_hostname_configuration_warning() {
     fi
     [[ -n "$site_names" || ( -n "$canonical" && "${canonical,,}" != "${server_name,,}" ) ]] || return 0
 
-    log "Текущее имя сервера: ${YELLOW}${server_name}${WHITE}."
+    log_msg check.host.current "$YELLOW$server_name$WHITE"
     if [[ -n "$canonical" && "${canonical,,}" != "${server_name,,}" ]]; then
-      log "В /etc/hosts для основного IP ${YELLOW}${server_ip}${WHITE} первым указано другое имя: ${YELLOW}${canonical}${WHITE}."
+      log_msg check.host.different_name "$YELLOW$server_ip$WHITE" "$YELLOW$canonical$WHITE"
     fi
     if [[ -n "$site_names" ]]; then
-      log "В /etc/hosts указаны домены сайтов: ${YELLOW}${site_names//$'\n'/, }${WHITE}."
-      log "Локальные записи могут мешать запросам публичного DNS, включая NS, MX и TXT."
+      log_msg check.host.sites_issue "$YELLOW${site_names//$'\n'/, }$WHITE"
+      log_msg check.host.dns_warning
     fi
     [[ "${1:-}" == "fix" && "$MODE" == "fix" ]] || return 0
-    hostname_valid_name "$server_name" || { log "Некорректное имя сервера; исправление пропущено."; return 0; }
+    hostname_valid_name "$server_name" || { log_msg check.host.invalid; return 0; }
     fix_hostname_configuration "$server_name" "$server_name"
     return $?
   fi
 
-  log "Имя сервера ${YELLOW}${server_name}${WHITE} совпадает с доменом сайта:"
+  log_msg check.host.conflict "$YELLOW$server_name$WHITE"
   printf '%s\n' "$conflicts"
-  log "Возможен конфликт выбора виртуального хоста Apache. Рекомендуется отдельное техническое имя сервера."
+  log_msg check.host.apache_warning
   [[ "${1:-}" == "fix" && "$MODE" == "fix" ]] || return 0
 
-  [[ -t 0 ]] || { log "Для выбора нового hostname запустите rish_check.sh fix в терминале."; return 0; }
-  read -r -e -p "Новое техническое имя сервера (Enter — пропустить): " new_name || return 0
+  [[ -t 0 ]] || { log_msg check.host.terminal "rish_check.sh fix"; return 0; }
+  read -r -e -p "${MSG[check.host.new_name]} " new_name || return 0
   [[ -n "$new_name" ]] || return 0
   new_name="${new_name,,}"
   conflicts="$(hostname_site_conflicts "$new_name")" || return 0
-  [[ -z "$conflicts" ]] || { log "Выбранное имя тоже совпадает с доменом сайта; исправление пропущено."; return 0; }
-  hostname_valid_name "$new_name" || { log "Некорректное имя сервера; исправление пропущено."; return 0; }
+  [[ -z "$conflicts" ]] || { log_msg check.host.new_conflict; return 0; }
+  hostname_valid_name "$new_name" || { log_msg check.host.invalid; return 0; }
   fix_hostname_configuration "$server_name" "$new_name"
 }
 
@@ -1206,9 +1226,9 @@ print_ssh_password_auth_warning() {
 
   if [[ "$password_authentication" == "yes" || "$kbd_interactive_authentication" == "yes" ]]; then
     log
-    printf -- "${MSG[ssh.check.password]}\n" "$YELLOW" "$WHITE"
-    log "${MSG[ssh.password_risk]}"
-    log "${MSG[ssh.check.use_keys]}"
+    log_msg ssh.check.password "$YELLOW" "$WHITE"
+    log_msg ssh.password_risk
+    log_msg ssh.check.use_keys
   fi
 }
 
@@ -1243,16 +1263,16 @@ format_certificate_sites() {
     [[ -z "$result" ]] || result+=", "
     result+="${sites[$index]}"
   done
-  if ((${#sites[@]} > limit)); then
-    result+=", и ещё $((${#sites[@]} - limit))"
-  fi
   printf '%s' "$result"
+  if ((${#sites[@]} > limit)); then
+    # shellcheck disable=SC2059
+    printf ", ${MSG[certs.more]}" "$((${#sites[@]} - limit))"
+  fi
 }
 
 print_selectel_certificate_sync_warning() {
-  local followup_message=""
   local sites_text
-  local -a selectel_sites=()
+  local -a selectel_sites=() followup=()
 
   [[ "$SILENT" -eq 1 ]] && return
   mapfile -t selectel_sites < <(selectel_certificate_sites)
@@ -1268,19 +1288,19 @@ print_selectel_certificate_sync_warning() {
   log
   if command -v systemctl >/dev/null 2>&1 &&
     systemctl is-failed --quiet "$RISH_SELECTEL_CERT_SYNC_SERVICE" 2>/dev/null; then
-    log "Последняя автоматическая синхронизация сертификатов Selectel ${YELLOW}завершилась ошибкой${WHITE}."
-    followup_message="Подробности: journalctl -u ${RISH_SELECTEL_CERT_SYNC_SERVICE}"
+    log_msg certs.sync_failed
+    followup=(common.details "journalctl -u $RISH_SELECTEL_CERT_SYNC_SERVICE")
   elif command -v systemctl >/dev/null 2>&1 &&
     systemctl is-enabled --quiet "$RISH_SELECTEL_CERT_SYNC_TIMER" 2>/dev/null; then
-    log "Автоматическая синхронизация сертификатов Selectel ${YELLOW}включена, но timer не активен${WHITE}."
+    log_msg certs.sync_inactive
   else
-    log "Для установленных сертификатов Selectel автоматическая синхронизация ${YELLOW}не включена${WHITE}."
-    followup_message="Синхронизацию можно включить в основном меню сертификатов любого сайта."
+    log_msg certs.sync_off
+    followup=(certs.sync_hint)
   fi
   sites_text="$(format_certificate_sites "${selectel_sites[@]}")"
-  log "SSL-конфигурации Selectel найдены для: ${YELLOW}${sites_text}${WHITE}."
-  log "Новые версии сертификатов не будут загружаться автоматически."
-  [[ -z "$followup_message" ]] || log "$followup_message"
+  log_msg certs.sync_sites "$YELLOW$sites_text$WHITE"
+  log_msg check.cert.no_download
+  ((${#followup[@]} == 0)) || log_msg "${followup[@]}"
 }
 
 certbot_certificate_sites() {
@@ -1310,9 +1330,8 @@ certbot_certificate_sites() {
 }
 
 print_certbot_certificate_renewal_warning() {
-  local followup_message=""
   local sites_text
-  local -a certbot_sites=()
+  local -a certbot_sites=() followup=()
 
   [[ "$SILENT" -eq 1 ]] && return
   mapfile -t certbot_sites < <(certbot_certificate_sites)
@@ -1329,38 +1348,36 @@ print_certbot_certificate_renewal_warning() {
 
   log
   if ! command -v certbot >/dev/null 2>&1; then
-    log "Для установленных сертификатов Let’s Encrypt команда ${YELLOW}certbot не найдена${WHITE}."
+    log_msg certs.renew_missing "${YELLOW}certbot$WHITE"
   elif ! command -v systemctl >/dev/null 2>&1; then
-    log "Не удалось проверить автоматическое обновление Certbot: команда ${YELLOW}systemctl не найдена${WHITE}."
+    log_msg certs.renew_check "${YELLOW}systemctl$WHITE"
   elif ! systemctl cat "$CERTBOT_RENEW_TIMER" >/dev/null 2>&1; then
-    log "Для установленных сертификатов Let’s Encrypt timer ${YELLOW}${CERTBOT_RENEW_TIMER} не найден${WHITE}."
+    log_msg certs.renew_timer "$YELLOW$CERTBOT_RENEW_TIMER$WHITE"
   elif systemctl is-failed --quiet "$CERTBOT_RENEW_SERVICE" 2>/dev/null; then
-    log "Последнее автоматическое обновление сертификатов Certbot ${YELLOW}завершилось ошибкой${WHITE}."
-    followup_message="Подробности: journalctl -u ${CERTBOT_RENEW_SERVICE}"
+    log_msg certs.renew_failed
+    followup=(common.details "journalctl -u $CERTBOT_RENEW_SERVICE")
   elif systemctl is-enabled --quiet "$CERTBOT_RENEW_TIMER" 2>/dev/null; then
-    log "Автоматическое обновление сертификатов Certbot ${YELLOW}включено, но timer не активен${WHITE}."
+    log_msg certs.renew_inactive
   else
-    log "Для установленных сертификатов Certbot автоматическое обновление ${YELLOW}не включено${WHITE}."
-    followup_message="Включить timer: systemctl enable --now ${CERTBOT_RENEW_TIMER}"
+    log_msg certs.renew_off
+    followup=(certs.renew_hint "systemctl enable --now $CERTBOT_RENEW_TIMER")
   fi
   sites_text="$(format_certificate_sites "${certbot_sites[@]}")"
-  log "SSL-конфигурации Certbot найдены для: ${YELLOW}${sites_text}${WHITE}."
-  log "Автоматическое обновление этих сертификатов требует внимания."
-  [[ -z "$followup_message" ]] || log "$followup_message"
+  log_msg certs.renew_sites "$YELLOW$sites_text$WHITE"
+  log_msg certs.renew_attention
+  ((${#followup[@]} == 0)) || log_msg "${followup[@]}"
 }
 
 check_sftp_security() {
   local effective_settings
   local password_authentication
-  local issue
   local user
   local issue_found=0
 
   effective_settings="$(get_effective_ssh_authentication)" || effective_settings=""
   read -r password_authentication _ <<<"$effective_settings"
   if [[ "$password_authentication" != "yes" && "$password_authentication" != "no" ]]; then
-    printf -v issue -- "${MSG[ssh.check.read_failed]}" "sshd -T"
-    add_issue "$issue" "" ""
+    add_issue ssh.check.read_failed "" "" "sshd -T"
     return
   fi
 
@@ -1377,33 +1394,45 @@ check_sftp_security() {
   done < <(get_sftp_users)
 
   if [[ "$issue_found" -eq 1 ]]; then
-    printf -v issue -- "${MSG[ssh.check.mismatch]}" "$(highlight_path_file "$RISH_SFTP_AUTHORIZED_KEYS_DIR")"
-    add_issue "$issue" "fix_sftp_security" "$password_authentication"
+    add_issue ssh.check.mismatch fix_sftp_security "$password_authentication" "$(highlight_path_file "$RISH_SFTP_AUTHORIZED_KEYS_DIR")"
   fi
 }
 
 print_kernel_default_fix_hint() {
-  local latest_kernel_path="$1"
-
   log
-  log "${YELLOW}Чтобы загрузиться с последним установленным ядром:${WHITE}"
-  log "  ${YELLOW}grubby --set-default ${latest_kernel_path}${WHITE}"
+  log_msg check.kernel.set_default
+  log "  ${YELLOW}grubby --set-default $1${WHITE}"
   log "  ${YELLOW}reboot${WHITE}"
   log
-  log "После перезагрузки проверьте версию ядра:"
+  log_msg check.kernel.verify
   log "  ${YELLOW}uname -r${WHITE}"
 }
 
 print_kernel_saved_entry_fix_hint() {
-  local latest_kernel_id="$1"
-
   log
-  log "${YELLOW}Чтобы GRUB загрузил уже выбранное последнее ядро:${WHITE}"
-  log "  ${YELLOW}grub2-set-default '${latest_kernel_id}'${WHITE}"
+  log_msg check.kernel.set_saved
+  log "  ${YELLOW}grub2-set-default '$1'${WHITE}"
   log "  ${YELLOW}reboot${WHITE}"
   log
-  log "После перезагрузки проверьте версию ядра:"
+  log_msg check.kernel.verify
   log "  ${YELLOW}uname -r${WHITE}"
+}
+
+print_kernel_selected() {
+  log
+  log_msg check.kernel.selected "$GREEN" "$WHITE"
+  log_msg common.reboot_manually
+  log "  ${YELLOW}reboot${WHITE}"
+}
+
+confirm_kernel_change() {
+  log
+  log_msg "$1" "$YELLOW$2$WHITE"
+  log_msg common.command_to_run
+  log "  $YELLOW$3$WHITE"
+  log
+  log_msg common.reboot_manually
+  vertical_menu current 2 0 13 "${MSG[common.yes]}" "${MSG[common.no]}"
 }
 
 ensure_kernel_saved_entry() {
@@ -1412,22 +1441,15 @@ ensure_kernel_saved_entry() {
   local latest_kernel_id
   local saved_entry
   local grub_default
-  local choice
 
   if ! command -v grub2-editenv >/dev/null 2>&1 || ! command -v grub2-set-default >/dev/null 2>&1; then
-    log
-    log "${GREEN}Последнее ядро уже выбрано для следующей загрузки.${WHITE}"
-    log "Осталось перезагрузить сервер вручную:"
-    log "  ${YELLOW}reboot${WHITE}"
+    print_kernel_selected
     return 0
   fi
 
   grub_default="$(awk -F= '{key=$1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)} key == "GRUB_DEFAULT" {value=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); gsub(/^"|"$/, "", value); print value; exit}' /etc/default/grub 2>/dev/null)"
   if [[ "$grub_default" != "saved" ]]; then
-    log
-    log "${GREEN}Последнее ядро уже выбрано для следующей загрузки.${WHITE}"
-    log "Осталось перезагрузить сервер вручную:"
-    log "  ${YELLOW}reboot${WHITE}"
+    print_kernel_selected
     return 0
   fi
 
@@ -1435,44 +1457,31 @@ ensure_kernel_saved_entry() {
   saved_entry="$(grub2-editenv list 2>/dev/null | awk -F= '$1 == "saved_entry" {print $2; exit}')"
 
   if [[ -z "$latest_kernel_id" || "$saved_entry" == "$latest_kernel_id" ]]; then
-    log
-    log "${GREEN}Последнее ядро уже выбрано для следующей загрузки.${WHITE}"
-    log "Осталось перезагрузить сервер вручную:"
-    log "  ${YELLOW}reboot${WHITE}"
+    print_kernel_selected
     return 0
   fi
 
   if [[ "$MODE" != "fix" ]]; then
     log
-    log "${YELLOW}Последнее ядро выбрано через grubby, но GRUB saved_entry указывает не на него.${WHITE}"
+    log_msg check.kernel.saved_mismatch "${YELLOW}grubby$WHITE" "${YELLOW}saved_entry$WHITE"
     print_kernel_saved_entry_fix_hint "$latest_kernel_id"
     return 0
   fi
 
-  if [[ "$ASSUME_YES" -ne 1 ]]; then
-    echo
-    echo -e "Сохранить в GRUB загрузку последнего ядра ${YELLOW}${latest_kernel}${WHITE}?"
-    echo "Будет выполнено:"
-    echo -e "  ${YELLOW}grub2-set-default '${latest_kernel_id}'${WHITE}"
-    echo
-    echo "Перезагрузку нужно будет сделать вручную."
-    vertical_menu "current" 2 0 13 "Да" "Нет"
-    choice=$?
-    if [[ "$choice" -ne 0 ]]; then
-      log "${YELLOW}Сохранение GRUB saved_entry пропущено.${WHITE}"
-      print_kernel_saved_entry_fix_hint "$latest_kernel_id"
-      return 1
-    fi
+  if [[ "$ASSUME_YES" -ne 1 ]] && ! confirm_kernel_change check.kernel.confirm_saved "$latest_kernel" "grub2-set-default '$latest_kernel_id'"; then
+    log_msg check.kernel.skip_saved "${YELLOW}saved_entry$WHITE"
+    print_kernel_saved_entry_fix_hint "$latest_kernel_id"
+    return 1
   fi
 
   if grub2-set-default "$latest_kernel_id"; then
-    log "${GREEN}GRUB saved_entry обновлен на последнее ядро.${WHITE}"
-    log "Теперь перезагрузите сервер вручную:"
-    log "  reboot"
+    log_msg check.kernel.saved "${GREEN}saved_entry$WHITE"
+    log_msg common.reboot_manually
+    log "  ${YELLOW}reboot$WHITE"
     return 0
   fi
 
-  log "${RED}Не удалось обновить GRUB saved_entry.${WHITE}"
+  log_msg check.kernel.save_failed "${RED}saved_entry$WHITE"
   print_kernel_saved_entry_fix_hint "$latest_kernel_id"
   return 1
 }
@@ -1481,12 +1490,11 @@ fix_kernel_default() {
   local latest_kernel="$1"
   local latest_kernel_path="$2"
   local current_default_kernel
-  local choice
 
   if [[ ! -f "$latest_kernel_path" ]]; then
     log
-    log "Файл ядра не найден: ${YELLOW}${latest_kernel_path}${WHITE}"
-    log "Проверьте установленные ядра:"
+    log_msg check.kernel.missing "$YELLOW$latest_kernel_path$WHITE"
+    log_msg check.kernel.inspect
     log "  rpm -q kernel-core"
     log "  ls -1 /boot/vmlinuz-*"
     return 1
@@ -1494,7 +1502,7 @@ fix_kernel_default() {
 
   if ! command -v grubby >/dev/null 2>&1; then
     log
-    log "${YELLOW}grubby не найден${WHITE}, автоматическое исправление невозможно."
+    log_msg check.kernel.no_grubby "${YELLOW}grubby$WHITE"
     print_kernel_default_fix_hint "$latest_kernel_path"
     return 1
   fi
@@ -1510,20 +1518,10 @@ fix_kernel_default() {
     return 0
   fi
 
-  if [[ "$ASSUME_YES" -ne 1 ]]; then
-    echo
-    echo -e "Сделать последнее установленное ядро ${YELLOW}${latest_kernel}${WHITE} загрузочным по умолчанию?"
-    echo "Будет выполнено:"
-    echo -e "  ${YELLOW}grubby --set-default ${latest_kernel_path}${WHITE}"
-    echo
-    echo "Перезагрузку нужно будет сделать вручную."
-    vertical_menu "current" 2 0 13 "Да" "Нет"
-    choice=$?
-    if [[ "$choice" -ne 0 ]]; then
-      log "${YELLOW}Выбор ядра пропущен.${WHITE}"
-      print_kernel_default_fix_hint "$latest_kernel_path"
-      return 1
-    fi
+  if [[ "$ASSUME_YES" -ne 1 ]] && ! confirm_kernel_change check.kernel.confirm_default "$latest_kernel" "grubby --set-default $latest_kernel_path"; then
+    log_msg check.kernel.skip_default
+    print_kernel_default_fix_hint "$latest_kernel_path"
+    return 1
   fi
 
   if grubby --set-default "$latest_kernel_path"; then
@@ -1531,60 +1529,49 @@ fix_kernel_default() {
     return $?
   fi
 
-  log "${RED}Не удалось выбрать ядро для следующей загрузки.${WHITE}"
+  log_msg check.kernel.default_failed
   print_kernel_default_fix_hint "$latest_kernel_path"
   return 1
 }
 
 check_reboot_required() {
-  local reboot_status
-  local current_kernel
-  local latest_kernel
-  local latest_kernel_path
+  local reboot_status current_kernel latest_kernel latest_kernel_path
 
   if command -v rpm >/dev/null 2>&1; then
-    printf 'Проверка загруженного ядра: '
+    printf '%s: ' "${MSG[check.kernel.running]}"
     current_kernel="$(uname -r 2>/dev/null)"
     latest_kernel="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null | sort -V | tail -n 1)"
     latest_kernel_path="/boot/vmlinuz-${latest_kernel}"
 
     if [[ -n "$current_kernel" && -n "$latest_kernel" ]]; then
       if [[ "$current_kernel" == "$latest_kernel" ]]; then
-        printf '%b\n' "${GREEN}ok${WHITE} (используется последнее установленное ${YELLOW}${current_kernel}${WHITE})"
+        log_msg check.kernel.current "$GREEN" "$WHITE" "$YELLOW$current_kernel$WHITE"
       else
-        printf '%b\n' "текущее ${YELLOW}${current_kernel}${WHITE}, последнее установленное ${YELLOW}${latest_kernel}${WHITE}"
+        log_msg check.kernel.versions "$YELLOW$current_kernel$WHITE" "$YELLOW$latest_kernel$WHITE"
         KERNEL_REBOOT_REQUIRED=1
         fix_kernel_default "$latest_kernel" "$latest_kernel_path"
       fi
     else
-      printf '%b\n' "${YELLOW}не удалось определить${WHITE}"
+      log "$YELLOW${MSG[common.undetermined]}$WHITE"
     fi
   fi
 
+  printf '%s: ' "${MSG[check.kernel.reboot_check]}"
   if [[ "$KERNEL_REBOOT_REQUIRED" -eq 1 ]]; then
-    printf 'Проверка необходимости перезагрузки: '
-    printf '%b\n' "${YELLOW}требуется перезагрузка для загрузки последнего ядра${WHITE}"
+    log_msg check.kernel.reboot_latest "$YELLOW" "$WHITE"
     return 0
   fi
 
   if command -v needs-restarting >/dev/null 2>&1; then
-    printf 'Проверка необходимости перезагрузки: '
     needs-restarting -r >/dev/null 2>&1
     reboot_status=$?
-
     case "$reboot_status" in
-      0)
-        printf '%b\n' "${GREEN}ok${WHITE} (перезагрузка не требуется)"
-        ;;
-      1)
-        printf '%b\n' "${YELLOW}требуется перезагрузка${WHITE}"
-        ;;
-      *)
-        printf '%b\n' "${YELLOW}не удалось выполнить needs-restarting -r${WHITE}"
-        ;;
+      0) log_msg check.kernel.no_reboot "$GREEN" "$WHITE" ;;
+      1) log "$YELLOW${MSG[common.reboot_required]}$WHITE" ;;
+      *) log_msg check.kernel.test_failed "${YELLOW}needs-restarting -r$WHITE" ;;
     esac
   else
-    printf '%b\n' "Проверка необходимости перезагрузки: ${YELLOW}needs-restarting не найден${WHITE}"
+    log_msg check.kernel.test_missing "${YELLOW}needs-restarting$WHITE"
   fi
 }
 
@@ -1634,7 +1621,7 @@ print_issues() {
   fi
 
   log
-  log "${YELLOW}Найдены отклонения настроек RISH:${WHITE}"
+  log "$YELLOW${MSG[check.issues]}$WHITE"
   for item in "${ISSUE_MESSAGES[@]}"; do
     log "  - ${item}"
   done
@@ -1645,9 +1632,9 @@ print_final_report() {
   local item
 
   log
-  log "${CYAN}Итог проверки:${WHITE}"
+  log "$CYAN${MSG[check.report]}$WHITE"
   if [[ "${#ERRORS[@]}" -gt 0 ]]; then
-    log "${RED}Проверка настроек RISH завершилась с ошибкой.${WHITE}"
+    log_msg check.failed "$RED" "$WHITE"
     for item in "${ERRORS[@]}"; do
       log "  - ${item}"
     done
@@ -1656,15 +1643,11 @@ print_final_report() {
   fi
 
   if [[ "${#ISSUE_MESSAGES[@]}" -eq 0 ]]; then
-    log "${GREEN}Настройки RISH в порядке.${WHITE}"
+    log_msg check.ok "$GREEN" "$WHITE"
     return
   fi
 
-  log "${YELLOW}Найдены отклонения настроек RISH:${WHITE}"
-  for item in "${ISSUE_MESSAGES[@]}"; do
-    log "  - ${item}"
-  done
-  log
+  print_issues
 }
 
 confirm_fix() {
@@ -1674,8 +1657,8 @@ confirm_fix() {
   [[ "$ASSUME_YES" -eq 1 ]] && return 0
 
   echo
-  echo -e "${YELLOW}Исправить:${WHITE} ${message}?"
-  vertical_menu "current" 2 0 13 "Да" "Нет" "Исправить все" "Выйти"
+  printf '%s\n%s\n' "$message" "$YELLOW${MSG[check.confirm]}$WHITE"
+  vertical_menu current 2 0 13 "${MSG[common.yes]}" "${MSG[common.no]}" "${MSG[common.fix_all]}" "${MSG[common.exit]}"
   choice=$?
   case "$choice" in
     0)
@@ -1694,14 +1677,103 @@ confirm_fix() {
   esac
 }
 
+apply_fix() {
+  local fix_action="$1" fix_arg="$2" path value disabled_file
+
+  case "$fix_action" in
+    fix_var_www_root)
+      install -d -m 751 -o root -g root /var/www || return 1
+      ;;
+    fix_chown)
+      path="${fix_arg%%|*}"
+      value="${fix_arg#*|}"
+      chown "$value" "$path" || return 1
+      ;;
+    fix_chmod)
+      path="${fix_arg%%|*}"
+      value="${fix_arg#*|}"
+      chmod "$value" "$path" || return 1
+      ;;
+    fix_httpd_tmpfiles_override)
+      write_httpd_tmpfiles_override || return 1
+      ;;
+    fix_cron_allow)
+      configure_cron_allow "${MSG[common.symlink_forbidden]}" "${MSG[common.regular_file_required]}" || return 1
+      ;;
+    fix_sftp_security)
+      configure_ssh_password_authentication "$fix_arg" || return 1
+      ;;
+    fix_user_tmp)
+      install -d -m 755 -o "$fix_arg" -g "$fix_arg" "/var/www/${fix_arg}/tmp" || return 1
+      ;;
+    fix_noindex)
+      install -D -m 644 "$NOINDEX_TEMPLATE" /usr/share/httpd/noindex/index.html || return 1
+      ;;
+    fix_template_file)
+      path="${fix_arg%%|*}"
+      value="${fix_arg#*|}"
+      write_template_file "$path" "$value" || return 1
+      ;;
+    fix_remove_file)
+      rm -f "$fix_arg" || return 1
+      ;;
+    fix_ssl_protocols)
+      sed -i '/^[[:space:]]*Protocols[[:space:]]/d' "$fix_arg" || return 1
+      sed -i 's|^[[:space:]]*Listen[[:space:]]\+443[[:space:]]\+https.*$|Listen 443 https\nProtocols h2 http/1.1|' "$fix_arg" || return 1
+      grep -qE '^[[:space:]]*Protocols[[:space:]]+h2[[:space:]]+http/1\.1[[:space:]]*$' "$fix_arg" || return 1
+      ;;
+    fix_disable_file)
+      if [[ -f "$fix_arg" ]]; then
+        disabled_file="${fix_arg}.bak"
+        if [[ "${fix_arg##*/}" == "www.conf" ]]; then
+          disabled_file="${fix_arg}.old"
+        fi
+        mv -f "$fix_arg" "$disabled_file" || return 1
+        log_msg check.disabled "$(highlight_path_file "$fix_arg")" "$(highlight_path_file "$disabled_file")"
+      fi
+      ;;
+    fix_pool_upload_tmp)
+      path="${fix_arg%%|*}"
+      value="${fix_arg#*|}"
+      if [[ -s "$path" ]] && [[ "$(tail -c 1 "$path" | od -An -t u1 | tr -d ' ')" != "10" ]]; then
+        echo >> "$path" || return 1
+      fi
+      echo "php_value[upload_tmp_dir] = /var/www/${value}/tmp" >> "$path" || return 1
+      ;;
+    fix_www_template)
+      path="${fix_arg%%|*}"
+      value="${fix_arg#*|}"
+      write_www_conf "$path" "$value" || return 1
+      ;;
+    fix_hotlist)
+      source "${SCRIPT_DIR}/create_hotlist.sh" || return 1
+      create_hotlist || return 1
+      ;;
+    fix_php_fpm_systemd_conf)
+      write_php_fpm_systemd_conf "$fix_arg" "${MSG[php.install.config.custom]}" \
+        "${MSG[common.backup_file]}" "${MSG[php.install.config.review_backup]}" || return 1
+      if ! systemctl daemon-reload; then
+        rollback_php_fpm_systemd_conf "$fix_arg" || true
+        systemctl daemon-reload || true
+        return 1
+      fi
+      ;;
+    fix_remove_php_fpm_restart_dir)
+      rm -rf "$fix_arg" || return 1
+      systemctl daemon-reload || return 1
+      ;;
+    *)
+      add_error check.unknown_fix "$fix_action"
+      return 1
+      ;;
+  esac
+}
+
 apply_issues() {
   local i
   local fix_action
   local fix_arg
   local message
-  local path
-  local value
-  local disabled_file
   local changed=0
   local confirm_status
 
@@ -1719,22 +1791,22 @@ apply_issues() {
       print_hostname_configuration_warning fix
       confirm_status=$?
       if [[ "$confirm_status" -eq 2 ]]; then
-        log "${YELLOW}Исправление прервано пользователем.${WHITE}"
+        log_msg check.stopped
         return 1
       fi
       if [[ "$confirm_status" -ne 0 ]]; then
-        [[ "${#ERRORS[@]}" -gt 0 ]] || ERRORS+=("Не удалось исправить домены сайтов в /etc/hosts.")
+        [[ "${#ERRORS[@]}" -gt 0 ]] || add_error check.repair_hosts
         return 1
       fi
       fix_arg="$(hostname_hosts_site_names)" || {
-        ERRORS+=("Не удалось проверить домены сайтов в /etc/hosts после исправления.")
+        add_error check.verify_hosts
         return 1
       }
       if [[ -z "$fix_arg" ]]; then
-        log "${GREEN}Исправлено:${WHITE} ${message}"
+        log "$GREEN${MSG[check.fixed]}$WHITE — $message"
         changed=1
       else
-        log "${YELLOW}Пропущено:${WHITE} ${message}"
+        log "$YELLOW${MSG[check.skipped]}$WHITE — $message"
       fi
       continue
     fi
@@ -1743,108 +1815,22 @@ apply_issues() {
     confirm_status=$?
 
     if [[ "$confirm_status" -eq 2 ]]; then
-      log "${YELLOW}Исправление прервано пользователем.${WHITE}"
+      log_msg check.stopped
       return 1
     fi
 
     if [[ "$confirm_status" -eq 0 ]]; then
-      if case "$fix_action" in
-          fix_var_www_root)
-            install -d -m 751 -o root -g root /var/www || return 1
-            ;;
-          fix_chown)
-            path="${fix_arg%%|*}"
-            value="${fix_arg#*|}"
-            chown "$value" "$path" || return 1
-            ;;
-          fix_chmod)
-            path="${fix_arg%%|*}"
-            value="${fix_arg#*|}"
-            chmod "$value" "$path" || return 1
-            ;;
-          fix_httpd_tmpfiles_override)
-            write_httpd_tmpfiles_override || return 1
-            ;;
-          fix_cron_allow)
-            configure_cron_allow || return 1
-            ;;
-          fix_sftp_security)
-            configure_ssh_password_authentication "$fix_arg" || return 1
-            ;;
-          fix_user_tmp)
-            install -d -m 755 -o "$fix_arg" -g "$fix_arg" "/var/www/${fix_arg}/tmp" || return 1
-            ;;
-          fix_noindex)
-            install -D -m 644 "$NOINDEX_TEMPLATE" /usr/share/httpd/noindex/index.html || return 1
-            ;;
-          fix_template_file)
-            path="${fix_arg%%|*}"
-            value="${fix_arg#*|}"
-            write_template_file "$path" "$value" || return 1
-            ;;
-          fix_remove_file)
-            rm -f "$fix_arg" || return 1
-            ;;
-          fix_ssl_protocols)
-            sed -i '/^[[:space:]]*Protocols[[:space:]]/d' "$fix_arg" || return 1
-            sed -i 's|^[[:space:]]*Listen[[:space:]]\+443[[:space:]]\+https.*$|Listen 443 https\nProtocols h2 http/1.1|' "$fix_arg" || return 1
-            grep -qE '^[[:space:]]*Protocols[[:space:]]+h2[[:space:]]+http/1\.1[[:space:]]*$' "$fix_arg" || return 1
-            ;;
-          fix_disable_file)
-            if [[ -f "$fix_arg" ]]; then
-              disabled_file="${fix_arg}.bak"
-              if [[ "${fix_arg##*/}" == "www.conf" ]]; then
-                disabled_file="${fix_arg}.old"
-              fi
-              mv -f "$fix_arg" "$disabled_file" || return 1
-              log "Отключен $(highlight_path_file "$fix_arg") -> $(highlight_path_file "$disabled_file")"
-            fi
-            ;;
-          fix_pool_upload_tmp)
-            path="${fix_arg%%|*}"
-            value="${fix_arg#*|}"
-            if [[ -s "$path" ]] && [[ "$(tail -c 1 "$path" | od -An -t u1 | tr -d ' ')" != "10" ]]; then
-              echo >> "$path" || return 1
-            fi
-            echo "php_value[upload_tmp_dir] = /var/www/${value}/tmp" >> "$path" || return 1
-            ;;
-          fix_www_template)
-            path="${fix_arg%%|*}"
-            value="${fix_arg#*|}"
-            write_www_conf "$path" "$value" || return 1
-            ;;
-          fix_hotlist)
-            source "${SCRIPT_DIR}/create_hotlist.sh" || return 1
-            create_hotlist || return 1
-            ;;
-          fix_php_fpm_systemd_conf)
-            write_php_fpm_systemd_conf "$fix_arg" || return 1
-            if ! systemctl daemon-reload; then
-              rollback_php_fpm_systemd_conf "$fix_arg" || true
-              systemctl daemon-reload || true
-              return 1
-            fi
-            ;;
-          fix_remove_php_fpm_restart_dir)
-            rm -rf "$fix_arg" || return 1
-            systemctl daemon-reload || return 1
-            ;;
-          *)
-            ERRORS+=("Неизвестное исправление: ${fix_action}")
-            return 1
-            ;;
-        esac
-      then
+      if apply_fix "$fix_action" "$fix_arg"; then
         mark_apache_restart_required "$fix_action" "$fix_arg"
         mark_php_fpm_restart_required "$fix_action" "$fix_arg"
-        log "${GREEN}Исправлено:${WHITE} ${message}"
+        log "$GREEN${MSG[check.fixed]}$WHITE — $message"
         changed=1
       else
-        ERRORS+=("Не удалось исправить: ${message}")
+        ((${#ERRORS[@]})) || add_error check.repair_failed "$message"
         return 1
       fi
     else
-      log "${YELLOW}Пропущено:${WHITE} ${message}"
+      log "$YELLOW${MSG[check.skipped]}$WHITE — $message"
     fi
   done
 
@@ -1853,7 +1839,7 @@ apply_issues() {
       message="${ISSUE_MESSAGES[$i]}"
       fix_action="${ISSUE_FIXES[$i]}"
       if [[ -z "$fix_action" ]]; then
-        log "${YELLOW}Нет автоматического исправления:${WHITE} ${message}"
+        log "$YELLOW${MSG[check.manual]}$WHITE — $message"
       fi
     done
   fi
@@ -1881,7 +1867,7 @@ run_fix() {
       hostname_fix_status=$?
       [[ "$hostname_fix_status" -eq 2 ]] && return 1
       if [[ "$hostname_fix_status" -ne 0 ]]; then
-        [[ "${#ERRORS[@]}" -gt 0 ]] || ERRORS+=("Не удалось исправить имя сервера и его запись в /etc/hosts.")
+        [[ "${#ERRORS[@]}" -gt 0 ]] || add_error check.repair_hostname
         print_final_report
         return 2
       fi
@@ -1913,6 +1899,17 @@ run_fix() {
   [[ "${#ISSUE_MESSAGES[@]}" -eq 0 ]] && return 0
   return 1
 }
+
+RISH_LANG=ru
+if [[ -f "${SCRIPT_DIR}/rish_config.sh" ]]; then
+  # Не переносим остальные настройки сервера в окружение проверки.
+  RISH_LANG="$(source "${SCRIPT_DIR}/rish_config.sh" >/dev/null && printf '%s' "$RISH_LANG")" || exit 2
+fi
+source "${SCRIPT_DIR}/scripts/i18n.sh" || exit 2
+RISH_HOME="$SCRIPT_DIR" rish_load_messages ssh || exit 2
+for section in common server_management php_install certs rish_check; do
+  RISH_HOME="$SCRIPT_DIR" rish_load_messages "$section" || exit 2
+done
 
 case "${1:-}" in
   "")
@@ -1946,23 +1943,16 @@ if [[ "$#" -gt 0 ]]; then
   exit 2
 fi
 
-RISH_LANG=ru
-if [[ -f "${SCRIPT_DIR}/rish_config.sh" ]]; then
-  # Не переносим остальные настройки сервера в окружение проверки.
-  RISH_LANG="$(source "${SCRIPT_DIR}/rish_config.sh" >/dev/null && printf '%s' "$RISH_LANG")" || exit 2
-fi
-source "${SCRIPT_DIR}/scripts/i18n.sh" || exit 2
-RISH_HOME="$SCRIPT_DIR" rish_load_messages ssh || exit 2
-
 if [[ "$MODE" == "fix" ]]; then
   run_fix
   status=$?
+  # A configuration or repair error (2) takes precedence over a failed service check (1).
   if run_final_configtests; then
-    restart_required_php_fpm || status=1
-    reload_required_apache || status=1
+    restart_required_php_fpm || ((status != 0)) || status=1
+    reload_required_apache || ((status != 0)) || status=1
   else
-    rollback_pending_php_fpm_systemd_changes || status=1
-    status=1
+    rollback_pending_php_fpm_systemd_changes
+    ((status != 0)) || status=1
   fi
   exit $status
 fi
