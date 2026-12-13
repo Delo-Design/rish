@@ -616,11 +616,42 @@ rish_fw_whitelist_add_peer() (
 )
 
 rish_fw_ip_lookup() {
-  python3 - "$1" "$RISH_FW_GREEN" "$RISH_FW_YELLOW" "$RISH_FW_RESET" "${2:-}" "${3:-}" "${4:-10}" <<'PY'
+  # Background statistics workers only write JSON and do not load UI catalogs.
+  local -a messages=()
+  local curl_missing
+  if [[ -z "${3:-}" ]]; then
+    printf -v curl_missing -- "${MSG[common.command_missing]}" curl
+    messages=(
+      "invalid=${MSG[firewall.lookup.invalid]}"
+      "network=${MSG[firewall.lookup.network]}"
+      "address=${MSG[firewall.lookup.address]}"
+      "special=${MSG[firewall.lookup.special]}"
+      "no_organization=${MSG[firewall.lookup.no_organization]}"
+      "organization=${MSG[firewall.lookup.organization]}"
+      "name=${MSG[firewall.lookup.name]}"
+      "range=${MSG[firewall.lookup.range]}"
+      "country=${MSG[firewall.lookup.country]}"
+      "prefix=${MSG[firewall.lookup.prefix]}"
+      "org_id=${MSG[firewall.lookup.org_id]}"
+      "routing=${MSG[firewall.lookup.routing]}"
+      "org_name=${MSG[firewall.lookup.org_name]}"
+      "info=${MSG[common.info]}"
+      "error=${MSG[common.error]}"
+      "source=${MSG[common.source]}"
+      "no_data=${MSG[common.no_data]}"
+      "request_timeout=${MSG[common.request_timeout]}"
+      "response_too_large=${MSG[common.response_too_large]}"
+      "request_failed=${MSG[common.request_failed]}"
+      "invalid_response=${MSG[common.invalid_response]}"
+      "curl_missing=$curl_missing"
+    )
+  fi
+  python3 - "$1" "$RISH_FW_GREEN" "$RISH_FW_YELLOW" "$RISH_FW_RESET" "${2:-}" "${3:-}" "${4:-10}" "${messages[@]}" <<'PY'
 import ipaddress, json, math, os, re, selectors, shutil, signal, subprocess, sys, time, unicodedata
 from urllib.parse import quote
 
-value, green, yellow, reset, result_path, summary_path, timeout_value = sys.argv[1:]
+value, green, yellow, reset, result_path, summary_path, timeout_value, *messages = sys.argv[1:]
+msg = dict(item.split('=', 1) for item in messages)
 try:
     timeout = float(timeout_value)
     if not math.isfinite(timeout) or timeout <= 0:
@@ -665,21 +696,25 @@ try:
     interface = ipaddress.ip_interface(value.strip())
     address = interface.ip
 except ValueError:
-    print('Неверный IP-адрес или CIDR.', file=sys.stderr)
+    if msg:
+        print(msg['invalid'], file=sys.stderr)
     sys.exit(1)
 result()
-if '/' in value:
-    field('Введённая сеть', str(interface.network))
-field('Адрес поиска', str(address))
+if msg:
+    if '/' in value:
+        field(msg['network'], str(interface.network))
+    field(msg['address'], str(address))
 if (not address.is_global or address.is_multicast or address.is_reserved or
         getattr(address, 'is_site_local', False) or getattr(address, 'ipv4_mapped', None) is not None or
         getattr(address, 'sixtofour', None) is not None):
     summary['status'] = 'special'
     save_summary()
-    field('Сведения', 'локальный или специальный адрес; внешний запрос не выполняется', False)
+    if msg:
+        field(msg['info'], msg['special'], False)
     sys.exit(0)
 if shutil.which('curl') is None:
-    print('Ошибка: Для сведений об IP требуется curl.', file=sys.stderr)
+    if msg:
+        print(msg['error'] + ': ' + msg['curl_missing'], file=sys.stderr)
     sys.exit(1)
 
 # Initial requests and optional RIPE organization resolution share one budget.
@@ -692,10 +727,10 @@ def fetch(urls):
         requests[endpoint] = state
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            state['error'] = 'истекло время ожидания'
+            state['error'] = 'request_timeout'
             continue
         if received >= limit:
-            state['error'] = 'ответ превышает допустимый размер'
+            state['error'] = 'response_too_large'
             continue
         try:
             process = subprocess.Popen(
@@ -706,7 +741,7 @@ def fetch(urls):
             state['process'] = process
             selector.register(process.stdout, selectors.EVENT_READ, endpoint)
         except OSError:
-            state['error'] = 'не удалось выполнить запрос'
+            state['error'] = 'request_failed'
     try:
         while selector.get_map():
             remaining = deadline - time.monotonic()
@@ -718,7 +753,7 @@ def fetch(urls):
                 if chunk:
                     received += len(chunk)
                     if received > limit:
-                        state['error'] = 'ответ превышает допустимый размер'
+                        state['error'] = 'response_too_large'
                         break
                     state['body'].extend(chunk)
                 else:
@@ -727,17 +762,17 @@ def fetch(urls):
                     try:
                         result = state['process'].wait(timeout=max(0.001, deadline - time.monotonic()))
                     except subprocess.TimeoutExpired:
-                        state['error'] = 'истекло время ожидания'
+                        state['error'] = 'request_timeout'
                     else:
                         if result != 0:
-                            state['error'] = ('истекло время ожидания' if result == 28 else
-                                              'ответ превышает допустимый размер' if result == 63 else 'запрос не выполнен')
+                            state['error'] = ('request_timeout' if result == 28 else
+                                              'response_too_large' if result == 63 else 'request_failed')
             if received > limit:
                 break
     finally:
         for key in list(selector.get_map().values()):
             state = requests[key.data]
-            state['error'] = state['error'] or ('ответ превышает допустимый размер' if received > limit else 'истекло время ожидания')
+            state['error'] = state['error'] or ('response_too_large' if received > limit else 'request_timeout')
             selector.unregister(key.fileobj)
             key.fileobj.close()
         selector.close()
@@ -760,7 +795,7 @@ for endpoint, state in requests.items():
                 raise ValueError()
             data[endpoint] = response['data']
         except (ValueError, UnicodeError):
-            state['error'] = 'получен некорректный ответ'
+            state['error'] = 'invalid_response'
 
 # Only registry records supply organization and registration country. IRR
 # descriptions/origins describe routing objects and are not used for these fields.
@@ -805,9 +840,9 @@ if not organization and re.fullmatch(r'ORG-[A-Za-z0-9]+-RIPE', organization_id):
                         rdap_name = True
                         break
             if not organization:
-                state['error'] = 'имя организации не получено'
+                state['error'] = 'no_organization'
         except (ValueError, UnicodeError, AttributeError):
-            state['error'] = 'получен некорректный ответ'
+            state['error'] = 'invalid_response'
 name = first(('netname',))
 ip_range = first(('inetnum', 'inet6num', 'netrange', 'cidr'))
 country = next(iter(network_countries), '') or first(('country',))
@@ -835,18 +870,20 @@ summary.update(organization=clean(organization), name=clean(name), country=clean
                status=('partial' if any(state['error'] for state in requests.values()) else 'ok')
                if available else 'unavailable')
 save_summary()
+if not msg:
+    sys.exit(0 if available else 1)
 print()
-for label, content in (('Организация', organization), ('Название сети', name),
-                       ('Диапазон (WHOIS)', ip_range), ('Страна регистрации', country),
-                       ('ASN', ', '.join(asns)), ('Анонсируемая сеть', prefix)):
-    field(label, content or 'нет данных', bool(content))
+for label, content in ((msg['organization'], organization), (msg['name'], name),
+                       (msg['range'], ip_range), (msg['country'], country),
+                       ('ASN', ', '.join(asns)), (msg['prefix'], prefix)):
+    field(label, content or msg['no_data'], bool(content))
 if organization_id and not organization:
-    field('Идентификатор организации', organization_id)
-field('Источник', 'RIPEstat / RIPE Database' if rdap_name else 'RIPEstat (RIPE NCC)')
+    field(msg['org_id'], organization_id)
+field(msg['source'], 'RIPEstat / RIPE Database' if rdap_name else 'RIPEstat (RIPE NCC)')
 for endpoint, state in requests.items():
     if state['error']:
-        label = {'whois': 'WHOIS', 'network-info': 'Данные маршрутизации', 'rdap': 'Имя организации (RIPE Database)'}[endpoint]
-        field(label, state['error'], False)
+        label = {'whois': 'WHOIS', 'network-info': msg['routing'], 'rdap': msg['org_name']}[endpoint]
+        field(label, msg[state['error']], False)
 sys.exit(0 if available else 1)
 PY
 }
@@ -2976,7 +3013,7 @@ rish_fw_ssh_port() {
   local server_port extra
   read -r _ _ _ server_port extra <<<"${SSH_CONNECTION:-}"
   [[ "$server_port" =~ ^[0-9]+$ && -z "$extra" ]] && ((server_port >= 1 && server_port <= 65535)) || {
-    rish_fw_error "Реальный порт текущего SSH-соединения неизвестен. Закрытие портов/служб запрещено."; return 1;
+    rish_fw_error "${MSG[firewall.endpoint.ssh_unknown]}"; return 1;
   }
   printf '%s\n' "$server_port"
 }
@@ -2984,7 +3021,7 @@ rish_fw_ssh_port() {
 rish_fw_port_parts() {
   local spec="$1" start end protocol
   if [[ ! "$spec" =~ ^0*([0-9]{1,5})(-0*([0-9]{1,5}))?/(tcp|udp|sctp|dccp)$ ]]; then
-    rish_fw_error "Формат порта: 443/tcp или 8000-8010/tcp."
+    rish_fw_error "${MSG[firewall.endpoint.format]}"
     return 1
   fi
   start=$((10#${BASH_REMATCH[1]}))
@@ -2992,7 +3029,7 @@ rish_fw_port_parts() {
   end=$((10#$end))
   protocol="${BASH_REMATCH[4]}"
   if ((start < 1 || end > 65535 || end < start)); then
-    rish_fw_error "Укажите порт от 1 до 65535 или диапазон от меньшего порта к большему."
+    rish_fw_error "${MSG[firewall.endpoint.range]}"
     return 1
   fi
   printf '%s %s %s\n' "$start" "$end" "$protocol"
@@ -3004,18 +3041,20 @@ rish_fw_port_guard() {
   read -r start end protocol <<<"$parts"
   ssh_port=$(rish_fw_ssh_port) || return 1
   if [[ "$protocol" == tcp ]] && ((ssh_port >= start && ssh_port <= end)); then
-    rish_fw_error "Нельзя закрыть порт текущего SSH-соединения ${ssh_port}/tcp."; return 1
+    rish_fw_error "${MSG[firewall.endpoint.ssh_port]}" "$ssh_port"; return 1
   fi
 }
 
 rish_fw_service_guard() {
   local service="$1" info item includes broad mode
-  [[ "$service" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+  [[ "$service" =~ ^[A-Za-z0-9_.-]+$ ]] || { rish_fw_error "${MSG[firewall.endpoint.service_invalid]}"; return 1; }
   rish_fw_ssh_port >/dev/null || return 1
   for mode in runtime permanent; do
     local -a flag=()
     [[ "$mode" != permanent ]] || flag=(--permanent)
-    info=$(rish_fw_cmd "${flag[@]}" --info-service="$service") || return 1
+    info=$(rish_fw_cmd "${flag[@]}" --info-service="$service") || {
+      rish_fw_error "${MSG[firewall.endpoint.service_read_failed]}" "$service"; return 1;
+    }
     while IFS= read -r item; do
       [[ -n "$item" ]] || continue
       rish_fw_port_guard "$item" || return 1
@@ -3023,26 +3062,28 @@ rish_fw_service_guard() {
     includes=$(sed -n 's/^[[:space:]]*includes:[[:space:]]*//p' <<<"$info")
     broad=$(sed -n -e 's/^[[:space:]]*protocols:[[:space:]]*//p' -e 's/^[[:space:]]*source-ports:[[:space:]]*//p' <<<"$info" | tr -d '[:space:]')
     if [[ -n "$includes" || -n "$broad" ]]; then
-      rish_fw_error "Служба содержит includes, protocols или source-ports. Её удаление недоступно без отдельной проверки SSH-доступа."; return 1
+      rish_fw_error "${MSG[firewall.endpoint.service_complex]}"; return 1
     fi
   done
-  [[ "$service" != ssh ]] || { rish_fw_error "Удаление службы ssh запрещено."; return 1; }
+  [[ "$service" != ssh ]] || { rish_fw_error "${MSG[firewall.endpoint.service_ssh]}"; return 1; }
 }
 
 # Work with effective coverage: native add/remove coalesce and split ranges.
 rish_fw_port_intervals() {
-  python3 - "$1" "$2" "${3:-}" <<'PY'
+  python3 - "$1" "$2" "${3:-}" "${MSG[firewall.endpoint.invalid_entry]}" "${MSG[firewall.endpoint.out_of_range]}" \
+    "${MSG[firewall.endpoint.invalid_operation]}" "${MSG[firewall.endpoint.intervals_failed]}" <<'PY'
 import re, sys
+mode, before_text, current_text, invalid_entry, out_of_range, invalid_operation, failed = sys.argv[1:]
 
 def intervals(text):
     result = {}
     for token in text.split():
         match = re.match(r'^([0-9]{1,5})(?:-([0-9]{1,5}))?/(tcp|udp|sctp|dccp)$', token)
         if not match:
-            raise ValueError('неверная запись порта')
+            raise ValueError(invalid_entry)
         start, end = int(match.group(1)), int(match.group(2) or match.group(1))
         if not 1 <= start <= end <= 65535:
-            raise ValueError('порт вне допустимого диапазона')
+            raise ValueError(out_of_range)
         result.setdefault(match.group(3), []).append((start, end))
     for protocol, ranges in result.items():
         merged = []
@@ -3077,7 +3118,6 @@ def spec(protocol, start, end):
     return port + '/' + protocol
 
 try:
-    mode, before_text, current_text = sys.argv[1:]
     before = intervals(before_text)
     if mode == 'normalize':
         for protocol in sorted(before):
@@ -3092,9 +3132,9 @@ try:
                 for start, end in subtract(left.get(protocol, []), right.get(protocol, [])):
                     print(action + '\t' + spec(protocol, start, end))
     else:
-        raise ValueError('неверная операция со списком портов')
+        raise ValueError(invalid_operation)
 except ValueError as error:
-    print('Не удалось обработать список портов firewalld: %s.' % error, file=sys.stderr)
+    print(failed % error, file=sys.stderr)
     sys.exit(1)
 PY
 }
@@ -3119,6 +3159,7 @@ rish_fw_restore_ports() {
 
 rish_fw_endpoint_change() (
   local kind="$1" value="$2" action="$3" mode present runtime_present permanent_present inverse result ports_snapshot ports_expected runtime_snapshot runtime_expected runtime_after
+  local services message
   [[ "$kind" == port || "$kind" == service ]] && [[ "$action" == add || "$action" == remove ]] || return 2
   rish_fw_active || return 1
   if [[ "$kind" == port ]]; then
@@ -3128,8 +3169,9 @@ rish_fw_endpoint_change() (
       rish_fw_port_guard "$value" || return 1
     fi
   else
-    [[ "$value" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
-    rish_fw_cmd --get-services | tr ' ' '\n' | grep -Fxq -- "$value" || return 1
+    [[ "$value" =~ ^[A-Za-z0-9_.-]+$ ]] || { rish_fw_error "${MSG[firewall.endpoint.service_invalid]}"; return 1; }
+    services=$(rish_fw_cmd --get-services) || { rish_fw_error "${MSG[firewall.endpoint.services_failed]}"; return 1; }
+    tr ' ' '\n' <<<"$services" | grep -Fxq -- "$value" || { rish_fw_error "${MSG[firewall.endpoint.service_missing]}" "$value"; return 1; }
     [[ "$action" != remove ]] || rish_fw_service_guard "$value" || return 1
   fi
   rish_fw_lock || return 1
@@ -3138,51 +3180,63 @@ rish_fw_endpoint_change() (
     [[ "$mode" == permanent ]] && flag=(--permanent)
     rish_fw_cmd "${flag[@]}" --zone="$RISH_FW_ZONE" "--query-${kind}=${value}" >/dev/null 2>&1
     present=$?
-    [[ "$present" == 0 || "$present" == 1 ]] || return 1
+    [[ "$present" == 0 || "$present" == 1 ]] || {
+      rish_fw_error "${MSG[firewall.endpoint.query_failed]}" "$value" "$RISH_FW_ZONE"; return 1;
+    }
     if [[ "$mode" == permanent ]]; then permanent_present=$present; else runtime_present=$present; fi
   done
   [[ "$permanent_present" == "$runtime_present" ]] || {
-    rish_fw_error "Действующие и сохранённые разрешения порта/службы различаются. Сначала требуется сверка."; return 1;
+    rish_fw_error "${MSG[firewall.endpoint.mismatch]}"; return 1;
   }
-  [[ "$action" != add || "$runtime_present" != 0 ]] || { printf '%sУже открыто%s; настройка сохранена.\n' "$RISH_FW_GREEN" "$RISH_FW_RESET"; return 0; }
-  [[ "$action" != remove || "$runtime_present" != 1 ]] || { printf '%sУже закрыто%s; настройка сохранена.\n' "$RISH_FW_GREEN" "$RISH_FW_RESET"; return 0; }
+  [[ "$action" != add || "$runtime_present" != 0 ]] || { printf '%s\n' "${MSG[firewall.endpoint.already_open]}"; return 0; }
+  [[ "$action" != remove || "$runtime_present" != 1 ]] || { printf '%s\n' "${MSG[firewall.endpoint.already_closed]}"; return 0; }
   if [[ "$kind" == port ]]; then
-    ports_snapshot=$(rish_fw_cmd --permanent --zone="$RISH_FW_ZONE" --list-ports) || return 1
+    ports_snapshot=$(rish_fw_cmd --permanent --zone="$RISH_FW_ZONE" --list-ports) || {
+      rish_fw_error "${MSG[firewall.endpoint.ports_failed]}" "$RISH_FW_ZONE"; return 1;
+    }
     ports_expected=$(rish_fw_port_intervals normalize "$ports_snapshot") || return 1
-    runtime_snapshot=$(rish_fw_cmd --zone="$RISH_FW_ZONE" --list-ports) || return 1
+    runtime_snapshot=$(rish_fw_cmd --zone="$RISH_FW_ZONE" --list-ports) || {
+      rish_fw_error "${MSG[firewall.endpoint.ports_failed]}" "$RISH_FW_ZONE"; return 1;
+    }
     runtime_expected=$(rish_fw_port_intervals normalize "$runtime_snapshot") || return 1
     if [[ "$runtime_expected" != "$ports_expected" ]]; then
-      rish_fw_error "Действующие и сохранённые разрешения портов различаются. Сначала требуется сверка."
+      rish_fw_error "${MSG[firewall.endpoint.ports_mismatch]}"
       return 1
     fi
   fi
   inverse=remove; [[ "$action" == remove ]] && inverse=add
   result=$(rish_fw_cmd --permanent --zone="$RISH_FW_ZONE" "--${action}-${kind}=${value}" 2>&1)
-  if [[ $? != 0 || "$result" == *ALREADY_ENABLED* || "$result" == *NOT_ENABLED* ]]; then printf '%s\n' "$result" >&2; return 1; fi
+  if [[ $? != 0 || "$result" == *ALREADY_ENABLED* || "$result" == *NOT_ENABLED* ]]; then
+    [[ -z "$result" ]] || printf '%s\n' "$result" >&2
+    rish_fw_error "${MSG[firewall.endpoint.save_failed]}" "$value" "$RISH_FW_ZONE"
+    return 1
+  fi
   result=$(rish_fw_cmd --zone="$RISH_FW_ZONE" "--${action}-${kind}=${value}" 2>&1)
   if [[ $? != 0 || "$result" == *ALREADY_ENABLED* || "$result" == *NOT_ENABLED* ]]; then
-    printf '%s\n' "$result" >&2
+    [[ -z "$result" ]] || printf '%s\n' "$result" >&2
     if [[ "$kind" == port ]]; then
       if rish_fw_restore_ports "$ports_snapshot"; then
-        printf 'Прежние сохранённые разрешения портов %sвосстановлены%s и проверены.\n' "$RISH_FW_GREEN" "$RISH_FW_RESET"
+        printf '%s\n' "${MSG[firewall.endpoint.restored]}"
       else
-        rish_fw_error "Прежние сохранённые разрешения портов восстановлены не полностью. Проверьте зону ${RISH_FW_ZONE}."
+        rish_fw_error "${MSG[firewall.endpoint.restore_failed]}" "$RISH_FW_ZONE"
       fi
       if ! runtime_after=$(rish_fw_cmd --zone="$RISH_FW_ZONE" --list-ports) ||
           ! runtime_after=$(rish_fw_port_intervals normalize "$runtime_after") ||
           [[ "$runtime_after" != "$runtime_expected" ]]; then
-        rish_fw_error "Не удалось подтвердить прежнее состояние действующих разрешений портов. Проверьте зону ${RISH_FW_ZONE}."
+        rish_fw_error "${MSG[firewall.endpoint.runtime_unconfirmed]}" "$RISH_FW_ZONE"
       fi
     else
-      rish_fw_quiet --permanent --zone="$RISH_FW_ZONE" "--${inverse}-${kind}=${value}" || rish_fw_error "Сохранённые настройки не восстановлены."
+      rish_fw_quiet --permanent --zone="$RISH_FW_ZONE" "--${inverse}-${kind}=${value}" || rish_fw_error "${MSG[firewall.endpoint.service_restore_failed]}"
     fi
-    rish_fw_error "Операция не завершена."; return 1
+    rish_fw_error "${MSG[firewall.endpoint.incomplete]}"; return 1
   fi
-  local action_label="открыт доступ к" kind_label="порту/диапазону"
-  [[ "$action" != remove ]] || action_label="закрыт доступ к"
-  [[ "$kind" != service ]] || kind_label="службе"
-  printf 'В зоне %s%s%s %s%s%s %s %s%s%s. Настройка сохранена.\n' \
-    "$RISH_FW_GREEN" "$RISH_FW_ZONE" "$RISH_FW_RESET" "$RISH_FW_GREEN" "$action_label" "$RISH_FW_RESET" "$kind_label" "$RISH_FW_GREEN" "$value" "$RISH_FW_RESET"
+  case "$kind:$action" in
+    port:add) message="${MSG[firewall.endpoint.port_open]}" ;;
+    port:remove) message="${MSG[firewall.endpoint.port_closed]}" ;;
+    service:add) message="${MSG[firewall.endpoint.service_open]}" ;;
+    service:remove) message="${MSG[firewall.endpoint.service_closed]}" ;;
+  esac
+  printf -- "$message\n" "$RISH_FW_GREEN$RISH_FW_ZONE$RISH_FW_RESET" "$RISH_FW_GREEN$value$RISH_FW_RESET"
 )
 
 rish_fw_port_change() { rish_fw_endpoint_change port "$1" "$2"; }
@@ -5028,12 +5082,26 @@ rish_fw_ip_lookup_menu() {
 }
 
 rish_fw_rich_port_data() {
-  python3 - "$1" "${4:-}" 3<<<"$2" 4<<<"$3" <<'PY'
+  local -a messages=(
+    "from=${MSG[firewall.rich.from]}" "except=${MSG[firewall.rich.except]}"
+    "any=${MSG[firewall.rich.any]}" "any_family=${MSG[firewall.rich.any_family]}"
+    "destination=${MSG[firewall.rich.destination]}" "except_destination=${MSG[firewall.rich.except_destination]}"
+    "limit=${MSG[firewall.rich.limit]}" "ambiguous_action=${MSG[firewall.rich.ambiguous_action]}"
+    "unknown_accept=${MSG[firewall.rich.unknown_accept]}" "unknown_source=${MSG[firewall.rich.unknown_source]}"
+    "missing_field=${MSG[firewall.rich.missing_field]}" "invalid_saved=${MSG[firewall.rich.invalid_saved]}"
+    "ambiguous_prefix=${MSG[firewall.rich.ambiguous_prefix]}" "parse_xml=${MSG[firewall.rich.parse_xml]}"
+    "invalid_xml=${MSG[firewall.rich.invalid_xml]}" "prefix_changed=${MSG[firewall.rich.prefix_changed]}"
+    "prefix_mismatch=${MSG[firewall.rich.prefix_mismatch]}" "invalid_rule=${MSG[firewall.rich.invalid_rule]}"
+    "parse_failed=${MSG[firewall.rich.parse_failed]}"
+  )
+  python3 - "$1" "${4:-}" "${messages[@]}" 3<<<"$2" 4<<<"$3" <<'PY'
 import ipaddress
 import re
 import shlex
 import sys
 from itertools import islice
+
+msg = dict(item.split('=', 1) for item in sys.argv[3:])
 
 def port_range(value):
     if re.fullmatch(r'[0-9]+(?:-[0-9]+)?', value):
@@ -5098,7 +5166,7 @@ def port_rule(rule):
     actions = [index for index, token in enumerate(tokens)
                if token in ('accept', 'drop', 'reject', 'mark')]
     if len(actions) > 1:
-        raise ValueError('неоднозначное действие')
+        raise ValueError(msg['ambiguous_action'])
     if not actions or tokens[actions[0]] != 'accept':
         return None
     action_options = tokens[actions[0] + 1:]
@@ -5106,7 +5174,7 @@ def port_rule(rule):
                            or action_options[0] != 'limit'
                            or not action_options[1].startswith('value=')
                            or len(action_options) == 3 and not action_options[2].startswith('burst=')):
-        raise ValueError('неизвестные параметры accept')
+        raise ValueError(msg['unknown_accept'])
     writable, lookup_source = 'no', '-'
     # In canonical output, source comes directly after the rule attributes.
     # A lossy log prefix can otherwise be mistaken for a source clause.
@@ -5127,21 +5195,21 @@ def port_rule(rule):
         elif kind == 'ipset':
             source = 'ipset ' + source
         else:
-            raise ValueError('неизвестный источник')
-        label = endpoint + (' — кроме ' if inverted else ' — с ') + source
+            raise ValueError(msg['unknown_source'])
+        label = msg['except' if inverted else 'from'] % (endpoint, source)
     else:
         family = next((token.partition('=')[2].upper()
                        for token in tokens if token.startswith('family=')), '')
-        label = endpoint + ' — любой ' + (family + ' ' if family else '') + 'источник зоны'
+        label = msg['any_family'] % (endpoint, family) if family else msg['any'] % endpoint
     if 'destination' in tokens:
         destination_index = tokens.index('destination') + 1
         inverted = tokens[destination_index] == 'NOT'
         kind, _, destination = tokens[destination_index + inverted].partition('=')
         if kind == 'ipset':
             destination = 'ipset ' + destination
-        label += (' · кроме назначения ' if inverted else ' · к ') + destination
+        label += ' · ' + msg['except_destination' if inverted else 'destination'] % destination
     if action_options:
-        label += ' · лимит ' + action_options[1].partition('=')[2]
+        label += ' · ' + msg['limit'] % action_options[1].partition('=')[2]
     return endpoint, writable, label, lookup_source
 
 def rules(fd, zone_summary=False):
@@ -5151,7 +5219,7 @@ def rules(fd, zone_summary=False):
                 if line.strip() == 'rich rules:':
                     break
             else:
-                raise ValueError('отсутствует поле rich rules')
+                raise ValueError(msg['missing_field'])
         for line in handle:
             rule = line.strip()
             if rule:
@@ -5197,14 +5265,14 @@ def check_saved_rules(zone_file):
     for rule in rules(4):
         tokens = shlex.split(rule)
         if tokens[:1] != ['rule']:
-            raise ValueError('неожиданный формат сохранённого правила')
+            raise ValueError(msg['invalid_saved'])
         if not log_prefix_is_lossless(rule, tokens):
             needs_xml = True
         values = [token.partition('=')[2] for token in tokens if token.startswith('prefix=')]
         if values:
             log_types = [token for token in tokens if token in ('log', 'nflog')]
             if len(values) != 1 or len(log_types) != 1:
-                raise ValueError('неоднозначный префикс журнала')
+                raise ValueError(msg['ambiguous_prefix'])
             prefixes.append((log_types[0], values[0]))
     if not needs_xml:
         return
@@ -5217,9 +5285,9 @@ def check_saved_rules(zone_file):
     try:
         zone = ElementTree.parse(zone_file).getroot()
     except ElementTree.ParseError as error:
-        raise ValueError('не удалось разобрать XML зоны') from error
+        raise ValueError(msg['parse_xml']) from error
     if zone.tag != 'zone':
-        raise ValueError('ожидался XML зоны firewalld')
+        raise ValueError(msg['invalid_xml'])
     verified = []
     for log_type in ('log', 'nflog'):
         for element in zone.findall('./rule/' + log_type):
@@ -5228,17 +5296,17 @@ def check_saved_rules(zone_file):
                 continue
             if (re.search(r'["=\x00-\x1f\x7f-\x9f]', prefix)
                     or shlex.split('prefix="%s"' % prefix) != ['prefix=' + prefix]):
-                raise ValueError('префикс журнала не сохраняется при повторном разборе')
+                raise ValueError(msg['prefix_changed'])
             verified.append((log_type, prefix))
     if sorted(prefixes) != sorted(verified):
-        raise ValueError('префиксы журнала в firewalld и XML зоны различаются')
+        raise ValueError(msg['prefix_mismatch'])
 
 try:
     if sys.argv[1] == 'match':
         requested = sys.argv[2]
         key = simple_key(shlex.split(requested))
         if key is None:
-            raise ValueError('некорректное правило для порта')
+            raise ValueError(msg['invalid_rule'])
         runtime = matching_rule(3, requested, key)
         saved = matching_rule(4, requested, key)
         state = int(runtime is not None) + 2 * int(saved is not None)
@@ -5252,7 +5320,7 @@ try:
     else:
         show_rows(sys.argv[2])
 except (ValueError, IndexError, OSError) as error:
-    print('Не удалось разобрать rich rules: %s.' % error, file=sys.stderr)
+    print(msg['parse_failed'] % error, file=sys.stderr)
     sys.exit(1)
 PY
 }
@@ -5267,7 +5335,7 @@ rish_fw_rich_port_check_saved() {
       rish_fw_rich_port_data check-saved "" "$saved" "$zone_file"; then
     return 0
   fi
-  rish_fw_error "Запись отменена. Не удалось подтвердить сохранность постоянных rich rules зоны $RISH_FW_ZONE."
+  rish_fw_error "${MSG[firewall.rich.save_check_failed]}" "$RISH_FW_ZONE"
   return 1
 }
 
@@ -5286,7 +5354,7 @@ rish_fw_rich_port_add() (
   if ! runtime=$(rish_fw_cmd --zone="$RISH_FW_ZONE" --list-rich-rules) ||
       ! saved=$(rish_fw_cmd --permanent --zone="$RISH_FW_ZONE" --list-rich-rules) ||
       ! match=$(rish_fw_rich_port_data match "$runtime" "$saved" "$rule"); then
-    rish_fw_error "Не удалось прочитать состояние правила."
+    rish_fw_error "${MSG[firewall.rich.state_failed]}"
     return 1
   fi
   IFS=$'\t' read -r state rule <<<"$match"
@@ -5298,11 +5366,11 @@ rish_fw_rich_port_add() (
     fi
     [[ -z "$output" || "$output" == success ]] || printf '%s\n' "$output" >&2
     state=$(rish_fw_rich_port_state "$rule") || {
-      rish_fw_error "Не удалось проверить сохранение правила."
+      rish_fw_error "${MSG[firewall.rich.verify_save_failed]}"
       return 1
     }
     if (((state & 2) == 0)); then
-      rish_fw_error "Правило не сохранено."
+      rish_fw_error "${MSG[firewall.rich.not_saved]}"
       return 1
     fi
   fi
@@ -5312,15 +5380,15 @@ rish_fw_rich_port_add() (
     fi
     [[ -z "$output" || "$output" == success ]] || printf '%s\n' "$output" >&2
     state=$(rish_fw_rich_port_state "$rule") || {
-      rish_fw_error "Не удалось проверить применение правила."
+      rish_fw_error "${MSG[firewall.rich.verify_apply_failed]}"
       return 1
     }
   fi
   if [[ "$state" == 3 ]]; then
     if ((reused_runtime)); then
-      printf 'Разрешение есть в сохранённой конфигурации. Если у действующей копии есть таймер, она отключится по его истечении до загрузки сохранённой конфигурации.\n' >&2
+      printf '%s\n' "${MSG[firewall.rich.reused]}" >&2
     else
-      printf 'Правило активно и сохранено.\n' >&2
+      printf '%s\n' "${MSG[firewall.rich.saved]}" >&2
     fi
     printf '%s\n' "$rule"
     return 0
@@ -5328,21 +5396,22 @@ rish_fw_rich_port_add() (
   if [[ "$state" == 2 && "$added_saved" == 1 ]]; then
     rish_fw_quiet --permanent --zone="$RISH_FW_ZONE" --remove-rich-rule="$rule" || true
     if [[ "$(rish_fw_rich_port_state "$rule")" == 0 ]]; then
-      rish_fw_error "Не удалось применить правило. Новая сохранённая копия удалена."
+      rish_fw_error "${MSG[firewall.rich.add_rollback]}"
       return 1
     fi
   fi
-  rish_fw_error "Правило не подтверждено в обеих конфигурациях. Проверьте обновлённый список."
+  rish_fw_error "${MSG[firewall.rich.unconfirmed]}"
   return 1
 )
 
 rish_fw_rich_port_add_menu() {
-  local selection_var="$1" spec parts start end protocol port address network new_rule
-  read -r -p "Порт/диапазон и протокол, например 3306/tcp: " spec || return 0
-  if [[ -z "$spec" ]]; then return 0; fi
+  local selection_var="$1" spec parts start end protocol port address network new_rule prompt result=0
+  printf -v prompt -- "${MSG[firewall.ports.prompt]}" "3306/tcp"
+  read -r -p "$prompt" spec || return 0
+  [[ -n "$spec" && "$spec" != $'\e' ]] || return 0
   parts=$(rish_fw_port_parts "$spec") || { rish_fw_pause; return 1; }
-  read -r -p "IP или подсеть источника: " address || return 0
-  if [[ -z "$address" ]]; then return 0; fi
+  read -r -p "${MSG[firewall.rich.source]}: " address || return 0
+  [[ -n "$address" && "$address" != $'\e' ]] || return 0
   network=$(rish_fw_network "$address" source) || { rish_fw_pause; return 1; }
   read -r start end protocol <<<"$parts"
   port="$start"
@@ -5350,46 +5419,49 @@ rish_fw_rich_port_add_menu() {
   printf -v new_rule 'rule family="ipv%s" source address="%s" port port="%s" protocol="%s" accept' \
     "$(rish_fw_family "$network")" "$network" "$port" "$protocol"
   printf '\n'
-  rish_fw_field "Зона" "$RISH_FW_ZONE"
-  rish_fw_field "Порт/диапазон" "$port/$protocol"
-  rish_fw_field "IP или подсеть источника" "$network"
-  printf 'Правило применится сразу и сохранится после перезагрузки.\n'
-  rish_fw_confirm "Разрешить доступ с указанного IP или подсети?" || return 0
+  rish_fw_field "${MSG[firewall.zone]}" "$RISH_FW_ZONE"
+  rish_fw_field "${MSG[firewall.ports.range]}" "$port/$protocol"
+  rish_fw_field "${MSG[firewall.rich.source]}" "$network"
+  printf '%s\n' "${MSG[firewall.ports.persistent]}"
+  rish_fw_confirm "${MSG[firewall.rich.confirm]}" || return 0
   if new_rule=$(rish_fw_rich_port_add "$new_rule"); then
     printf -v "$selection_var" '%s' "$new_rule"
+  else
+    result=$?
   fi
   rish_fw_pause
+  return "$result"
 }
 
 rish_fw_rich_port_remove() (
   local rule="$1" port="$2" expected="$3" state saved remaining
   if ! rish_fw_rich_port_data check-remove "" "" "$rule"; then
-    rish_fw_error "Для этого правила доступен только просмотр."
+    rish_fw_error "${MSG[firewall.rich.readonly]}"
     return 1
   fi
   rish_fw_active && rish_fw_port_guard "$port" && rish_fw_lock || return 1
   state=$(rish_fw_rich_port_state "$rule") || {
-    rish_fw_error "Не удалось проверить состояние выбранного правила."
+    rish_fw_error "${MSG[firewall.rich.verify_state_failed]}"
     return 1
   }
   if [[ "$state" != "$expected" || "$state" == 0 ]]; then
-    rish_fw_error "Состояние правила изменилось. Выберите его снова в обновлённом списке."
+    rish_fw_error "${MSG[firewall.rich.changed]}"
     return 1
   fi
   # Remove the saved copy first so rollback never needs to recreate a timed rule.
   if ((state & 2)); then
     saved=$(rish_fw_cmd --permanent --zone="$RISH_FW_ZONE" --list-rich-rules) || {
-      rish_fw_error "Не удалось прочитать постоянные rich rules зоны $RISH_FW_ZONE."
+      rish_fw_error "${MSG[firewall.rich.saved_read_failed]}" "$RISH_FW_ZONE"
       return 1
     }
     rish_fw_rich_port_check_saved "$saved" || return 1
     rish_fw_quiet --permanent --zone="$RISH_FW_ZONE" --remove-rich-rule="$rule" || true
     saved=$(rish_fw_cmd --permanent --zone="$RISH_FW_ZONE" --list-rich-rules) || {
-      rish_fw_error "Не удалось проверить сохранённое правило после удаления."
+      rish_fw_error "${MSG[firewall.rich.verify_saved_removal_failed]}"
       return 1
     }
     if grep -Fxq -- "$rule" <<<"$saved"; then
-      rish_fw_error "Сохранённое правило не удалено."
+      rish_fw_error "${MSG[firewall.rich.not_removed]}"
       return 1
     fi
   fi
@@ -5397,31 +5469,35 @@ rish_fw_rich_port_remove() (
     rish_fw_quiet --zone="$RISH_FW_ZONE" --remove-rich-rule="$rule" || true
   fi
   remaining=$(rish_fw_rich_port_state "$rule") || {
-    rish_fw_error "Не удалось проверить результат удаления правила."
+    rish_fw_error "${MSG[firewall.rich.verify_removal_failed]}"
     return 1
   }
   if [[ "$remaining" == 0 ]]; then
-    printf 'Правило для %s%s%s удалено.\n' "$RISH_FW_GREEN" "$port" "$RISH_FW_RESET"
+    printf -- "${MSG[firewall.rich.removed]}\n" "$RISH_FW_GREEN$port$RISH_FW_RESET"
     return 0
   fi
   if [[ "$state" == 3 && "$remaining" == 1 ]]; then
     if rish_fw_quiet --permanent --zone="$RISH_FW_ZONE" --add-rich-rule="$rule" &&
         [[ "$(rish_fw_rich_port_state "$rule")" == 3 ]]; then
-      rish_fw_error "Активное правило не удалено. Сохранённое правило восстановлено."
+      rish_fw_error "${MSG[firewall.rich.remove_rollback]}"
       return 1
     fi
-    rish_fw_error "Не удалось подтвердить восстановление сохранённого правила."
+    rish_fw_error "${MSG[firewall.rich.restore_failed]}"
   fi
-  rish_fw_error "Правило осталось в конфигурации. Проверьте обновлённый список."
+  rish_fw_error "${MSG[firewall.rich.still_present]}"
   return 1
 )
 
 rish_fw_listening_ports_menu() (
   rish_fw_zone_fields "$1"
-  printf 'Слушающие порты\n\n'
+  printf '%s\n\n' "${MSG[firewall.ports.listening]}"
   if ! command -v ss >/dev/null; then
-    rish_fw_error "Команда ss недоступна. Она входит в пакет iproute."
-  elif ! PYTHONIOENCODING=utf-8 python3 - "$RISH_FW_ZONE_INTERFACES" "$RISH_FW_GREEN" "$RISH_FW_RESET" <<'PY'
+    rish_fw_error "${MSG[firewall.ports.ss_missing]}" ss iproute
+  elif ! PYTHONIOENCODING=utf-8 python3 - "$RISH_FW_ZONE_INTERFACES" "$RISH_FW_GREEN" "$RISH_FW_RESET" \
+    "${MSG[common.interface]}" "${MSG[common.interfaces]}" "${MSG[common.port]}" "${MSG[common.service]}" \
+    "${MSG[firewall.ports.listening_on]}" "${MSG[firewall.ports.listening_empty]}" \
+    "${MSG[firewall.ports.all_addresses]}" "${MSG[firewall.ports.all_ipv4]}" \
+    "${MSG[firewall.ports.all_ipv6]}" "${MSG[firewall.ports.all_dual]}" <<'PY'
 import ipaddress
 import json
 import os
@@ -5430,12 +5506,13 @@ import subprocess
 import sys
 from collections import defaultdict
 
-zone_interfaces, green, reset = sys.argv[1:]
+(zone_interfaces, green, reset, one_interface, many_interfaces, port_heading, service_heading,
+ listening_on, empty, all_addresses, all_ipv4, all_ipv6, all_dual) = sys.argv[1:]
 environment = dict(os.environ, LC_ALL='C')
 environment.pop('COLUMNS', None)
 services = {'sshd': 'SSH', 'httpd': 'Apache', 'mariadbd': 'MariaDB'}
 process_pattern = re.compile(r'\("([^"]+)",pid=\d+,fd=\d+\)')
-wildcards = {'*': 'Все адреса', '0.0.0.0': 'Все IPv4-адреса', '::': 'Все IPv6-адреса'}
+wildcards = {'*': all_addresses, '0.0.0.0': all_ipv4, '::': all_ipv6}
 
 
 def output(*command):
@@ -5462,7 +5539,7 @@ def address_label(host, device, bindings):
     if host != '*' and ('*', device) in bindings:
         return ''
     if ('0.0.0.0', device) in bindings and ('::', device) in bindings and host != '*':
-        return 'Все IPv4 и IPv6' + suffix if host == '0.0.0.0' else ''
+        return all_dual + suffix if host == '0.0.0.0' else ''
     return wildcards[host] + suffix
 
 
@@ -5509,15 +5586,15 @@ except (OSError, KeyError, ValueError, subprocess.SubprocessError):
     sys.exit(1)
 
 if interfaces:
-    heading = 'Интерфейс' if len(interfaces) == 1 else 'Интерфейсы'
+    heading = one_interface if len(interfaces) == 1 else many_interfaces
     print(f"{heading}: {green}{', '.join(sorted(interfaces))}{reset}\n")
 if not rows:
-    print('Слушающих портов на сетевых интерфейсах нет.')
+    print(empty)
     sys.exit(0)
 
-port_width = 9
-service_width = max(len('Служба'), max(len(key[2]) for key in rows))
-print(f"{'Порт':<{port_width}} │ {'Служба':<{service_width}} │ Где слушает")
+port_width = max(9, len(port_heading))
+service_width = max(len(service_heading), max(len(key[2]) for key in rows))
+print(f"{port_heading:<{port_width}} │ {service_heading:<{service_width}} │ {listening_on}")
 for (port, protocol, service), bindings in sorted(rows.items()):
     label = f'{port}/{protocol}'
     addresses = []
@@ -5531,45 +5608,57 @@ for (port, protocol, service), bindings in sorted(rows.items()):
         print(f"{'':<{port_width}} │ {'':<{service_width}} │ {address}")
 PY
   then
-    rish_fw_error "Не удалось получить список слушающих портов."
+    rish_fw_error "${MSG[firewall.ports.listening_failed]}"
   fi
   printf '\n'
-  vertical_menu current 2 0 25 "Назад" || true
+  vertical_menu current 2 0 25 "${MSG[common.back]}" || true
 )
 
 rish_fw_ports_menu() {
-  local choice=0 value kind action mode label values info_rc action_label kind_label result
+  local choice=0 value kind action mode values info_rc action_label kind_label prompt result=0
+  local services_label ports_label item
   local runtime saved rows skipped rule_total row rule port state writable rule_label lookup_source i last first columns lines
   local page=0 page_size=12 rich_ok selected_rule="" default menu_mode menu_width menu_height row_width context_choice
   local -a items actions rule_rows
-  local -a scopes=("" "активное" "постоянное" "активное и постоянное")
-  local -a context_items=("Сведения" "Удалить" "Назад")
-  local context_columns=$((19 + ${#context_items[0]}))
+  local -a scopes=("" "${MSG[firewall.ports.runtime]}" "${MSG[firewall.ports.permanent]}" "${MSG[firewall.ports.both]}")
+  local -a context_items=("${MSG[common.info]}" "${MSG[common.delete]}" "${MSG[common.back]}")
+  local context_columns=0
+  for item in "${context_items[@]}"; do
+    if ((19 + ${#item} > context_columns)); then context_columns=$((19 + ${#item})); fi
+  done
   while true; do
     printf '\n'
-    rish_fw_field "Зона" "$RISH_FW_ZONE"
+    rish_fw_field "${MSG[firewall.zone]}" "$RISH_FW_ZONE"
     rich_ok=1
     for mode in runtime permanent; do
       local -a flag=()
-      label="активные"; [[ "$mode" != permanent ]] || { flag=(--permanent); label="постоянные"; }
+      if [[ "$mode" == runtime ]]; then
+        services_label="${MSG[firewall.ports.services_runtime]}"
+        ports_label="${MSG[firewall.ports.ports_runtime]}"
+      else
+        flag=(--permanent)
+        services_label="${MSG[firewall.ports.services_permanent]}"
+        ports_label="${MSG[firewall.ports.ports_permanent]}"
+      fi
       values=$(rish_fw_cmd "${flag[@]}" --zone="$RISH_FW_ZONE" --list-all); info_rc=$?
       if [[ "$mode" == runtime ]]; then runtime="$values"; else saved="$values"; fi
       [[ "$info_rc" == 0 ]] || rich_ok=0
       rish_fw_zone_fields "$values"
       if [[ "$info_rc" == 0 && "$RISH_FW_ZONE_FIELDS" == *' services '* ]]; then
-        rish_fw_field "Службы — ${label}" "${RISH_FW_ZONE_SERVICES:-нет}"
+        rish_fw_field "$services_label" "${RISH_FW_ZONE_SERVICES:-${MSG[common.none]}}"
       else
-        rish_fw_field "Службы — ${label}" "не удалось прочитать" "$RISH_FW_YELLOW"
+        rish_fw_field "$services_label" "${MSG[common.read_failed]}" "$RISH_FW_YELLOW"
       fi
       if [[ "$info_rc" == 0 && "$RISH_FW_ZONE_FIELDS" == *' ports '* ]]; then
-        rish_fw_field "Порты — ${label}" "${RISH_FW_ZONE_PORTS:-нет}"
+        rish_fw_field "$ports_label" "${RISH_FW_ZONE_PORTS:-${MSG[common.none]}}"
       else
-        rish_fw_field "Порты — ${label}" "не удалось прочитать" "$RISH_FW_YELLOW"
+        rish_fw_field "$ports_label" "${MSG[common.read_failed]}" "$RISH_FW_YELLOW"
       fi
     done
 
-    items=("Открыть порт/диапазон" "Закрыть порт/диапазон" "Открыть службу" "Закрыть службу"
-           "Открыть порт для IP или подсети" "Слушающие порты")
+    items=("${MSG[firewall.ports.open_port]}" "${MSG[firewall.ports.close_port]}"
+           "${MSG[firewall.ports.open_service]}" "${MSG[firewall.ports.close_service]}"
+           "${MSG[firewall.ports.open_source]}" "${MSG[firewall.ports.listening]}")
     actions=(add-port remove-port add-service remove-service add-rich-port listening-ports)
     menu_mode=current; menu_width=38; menu_height=0; default=""
     rule_rows=()
@@ -5578,16 +5667,17 @@ rish_fw_ports_menu() {
       if [[ "$rows" == *$'\n'* ]]; then
         mapfile -t rule_rows <<<"${rows#*$'\n'}"
       elif [[ "$skipped" == 0 ]]; then
-        rish_fw_field "Rich rules с port … accept" "нет"
+        rish_fw_field "${MSG[firewall.ports.rich_rules]}" "${MSG[common.none]}"
       fi
       if ((rule_total > ${#rule_rows[@]})); then
-        printf 'Показано %s%s из %s%s rich rules.\n' "$RISH_FW_YELLOW" "${#rule_rows[@]}" "$rule_total" "$RISH_FW_RESET"
+        printf "${MSG[firewall.ports.shown]}\n" \
+          "${RISH_FW_YELLOW}${#rule_rows[@]}${RISH_FW_RESET}" "${RISH_FW_YELLOW}$rule_total${RISH_FW_RESET}"
       fi
       if [[ "$skipped" != 0 ]]; then
-        rish_fw_field "Rich rules, которые не удалось разобрать" "$skipped" "$RISH_FW_YELLOW"
+        rish_fw_field "${MSG[firewall.ports.skipped]}" "$skipped" "$RISH_FW_YELLOW"
       fi
     else
-      rish_fw_field "Rich rules с port … accept" "не удалось прочитать" "$RISH_FW_YELLOW"
+      rish_fw_field "${MSG[firewall.ports.rich_rules]}" "${MSG[common.read_failed]}" "$RISH_FW_YELLOW"
     fi
     if ((${#rule_rows[@]} > 0)); then
       if [[ -n "$selected_rule" ]]; then
@@ -5607,7 +5697,7 @@ rish_fw_ports_menu() {
       # Reserve room for the connector and context menu when both menus fit.
       if ((columns >= menu_width + context_columns)); then row_width=$((columns - context_columns)); fi
       ((menu_width <= row_width)) || menu_width=$row_width
-      printf 'Enter или щелчок — действия над правилом.\n'
+      printf '%s\n' "${MSG[common.actions_hint]}"
       menu_mode=current_noclear
       if [[ -t 0 ]]; then
         lines=$(tput lines 2>/dev/null) || lines=24
@@ -5621,11 +5711,11 @@ rish_fw_ports_menu() {
         [[ "$rule" != "$selected_rule" ]] || default=${#items[@]}
         items+=("$row"); actions+=("rule:$i")
       done
-      if ((page > 0)); then items+=("Предыдущая страница"); actions+=(prev); fi
-      if ((last < ${#rule_rows[@]})); then items+=("Следующая страница"); actions+=(next); fi
+      if ((page > 0)); then items+=("${MSG[common.previous_page]}"); actions+=(prev); fi
+      if ((last < ${#rule_rows[@]})); then items+=("${MSG[common.next_page]}"); actions+=(next); fi
     fi
     default=${default:-${#items[@]}}
-    items+=("Назад")
+    items+=("${MSG[common.back]}")
     choice=0
     vertical_menu "$menu_mode" 2 "$menu_height" "$menu_width" "default=$default" "${items[@]}" || choice=$?
     case "${actions[$choice]:-back}" in
@@ -5658,16 +5748,16 @@ rish_fw_ports_menu() {
         fi
         if ((context_choice == 0)) || [[ "$writable" == yes && "$context_choice" == 1 ]]; then
           clear
-          rish_fw_field "Зона" "$RISH_FW_ZONE"
-          rish_fw_field "Правило" "$rule"
-          rish_fw_field "Состояние" "${scopes[$state]}"
+          rish_fw_field "${MSG[firewall.zone]}" "$RISH_FW_ZONE"
+          rish_fw_field "${MSG[common.rule]}" "$rule"
+          rish_fw_field "${MSG[common.status]}" "${scopes[$state]}"
           if ((context_choice == 0)); then
             if [[ "$lookup_source" != - ]]; then
               printf '\n'
               rish_fw_ip_lookup "$lookup_source" || true
             fi
             rish_fw_pause
-          elif rish_fw_confirm "Удалить выбранное rich rule?"; then
+          elif rish_fw_confirm "${MSG[firewall.ports.delete_confirm]}"; then
             rish_fw_rich_port_remove "$rule" "$port" "$state" || true
             rish_fw_pause
           fi
@@ -5682,17 +5772,24 @@ rish_fw_ports_menu() {
     clear
     rish_fw_header
   fi
-  if [[ "$kind" == port ]]; then read -r -p "Порт/диапазон и протокол, например 443/tcp: " value; else read -r -p "Имя службы firewalld: " value; fi
-  action_label="открыть доступ"; [[ "$action" != remove ]] || action_label="закрыть доступ"
-  kind_label="Порт/диапазон"; [[ "$kind" != service ]] || kind_label="Служба"
+  if [[ "$kind" == port ]]; then
+    printf -v prompt -- "${MSG[firewall.ports.prompt]}" '443/tcp'
+    kind_label="${MSG[firewall.ports.range]}"
+  else
+    prompt="${MSG[firewall.ports.service_prompt]}"
+    kind_label="${MSG[common.service]}"
+  fi
+  read -r -p "$prompt" value || return 0
+  [[ -n "$value" && "$value" != $'\e' ]] || return 0
+  action_label="${MSG[firewall.ports.allow]}"
+  [[ "$action" != remove ]] || action_label="${MSG[firewall.ports.deny]}"
   printf '\n'
-  rish_fw_field "Зона" "$RISH_FW_ZONE"
+  rish_fw_field "${MSG[firewall.zone]}" "$RISH_FW_ZONE"
   rish_fw_field "$kind_label" "$value"
-  rish_fw_field "Действие" "$action_label" "$RISH_FW_YELLOW"
-  printf 'Изменение применится сразу и сохранится после перезагрузки.\n'
-  rish_fw_confirm "Применить изменение?" || return 0
-  rish_fw_endpoint_change "$kind" "$value" "$action"
-  result=$?
+  rish_fw_field "${MSG[common.action]}" "$action_label" "$RISH_FW_YELLOW"
+  printf '%s\n' "${MSG[firewall.ports.persistent]}"
+  rish_fw_confirm "${MSG[firewall.ports.confirm]}" || return 0
+  rish_fw_endpoint_change "$kind" "$value" "$action" || result=$?
   rish_fw_pause
   return "$result"
 }
