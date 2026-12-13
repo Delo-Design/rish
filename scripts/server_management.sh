@@ -59,27 +59,96 @@ rish_server_management_open_module() {
   rish_server_management_refresh
 }
 
+rish_server_load_messages() {
+  rish_load_messages common || return 1
+  rish_load_messages steps || return 1
+  rish_load_messages server_management || return 1
+  # Отсутствие каталога PHP-FPM не должно блокировать остальные разделы.
+  rish_load_messages php_fpm || :
+}
+
+rish_server_translate_hotlist() (
+  local previous="$1" hotlist="$HOME/.config/mc/hotlist" dir
+  [[ -f "$hotlist" ]] || return 0
+  source "$RISH_HOME/create_hotlist.sh" || return 1
+  dir=$(mktemp -d "${hotlist%/*}/.rish-lang.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$dir"' EXIT
+
+  # Обе копии строит один генератор. Меняем только точные совпадения со старыми
+  # подписями, сохраняя добавленные и переименованные вручную закладки.
+  RISH_LANG="$previous" create_hotlist "$dir/old" || return 1
+  create_hotlist "$dir/new" || return 1
+  cp -p "$hotlist" "$dir/result" || return 1
+  awk '
+    FILENAME == ARGV[1] { old[FNR] = $0; next }
+    FILENAME == ARGV[2] { if (old[FNR] != $0) labels[old[FNR]] = $0; next }
+    { print ($0 in labels) ? labels[$0] : $0 }
+  ' "$dir/old" "$dir/new" "$hotlist" >"$dir/result" && mv -f "$dir/result" "$hotlist"
+)
+
+rish_server_save_language() (
+  local config="$RISH_HOME/rish_config.sh" backup
+  backup=$(mktemp "$config.XXXXXXXX") || return 1
+  trap 'rm -f -- "$backup"' EXIT
+  cp -p "$config" "$backup" || return 1
+  if ! awk -v lang="$1" '
+    /^RISH_LANG=/ { $0 = "RISH_LANG=" lang; found = 1 }
+    { print }
+    END { if (!found) print "RISH_LANG=" lang }
+  ' "$backup" >"$config"; then
+    mv -f "$backup" "$config"
+    printf -- "${MSG[common.write_failed]}\n" "$config" >&2
+    return 1
+  fi
+  # При ошибке F2 возвращаем исходный конфиг, даже если в нём ещё не было RISH_LANG.
+  if ! bash "$RISH_HOME/scripts/mc_menu.sh"; then
+    mv -f "$backup" "$config"
+    return 1
+  fi
+)
+
+rish_server_select_language() {
+  local previous="${RISH_LANG:-ru}" selected=0 language
+  [[ "$previous" == en ]] && selected=1
+  printf '%s\n\n' "${MSG[server.menu.language]}"
+  vertical_menu current 2 0 20 "default=$selected" "${MSG[server.language.ru]}" "${MSG[server.language.en]}"
+  case $? in
+    0) language=ru ;;
+    1) language=en ;;
+    *) return 0 ;;
+  esac
+  [[ "$language" != "$previous" ]] || return 0
+  rish_server_save_language "$language" || return 1
+  RISH_LANG=$language
+  rish_server_load_messages || return 1
+  if ! rish_server_translate_hotlist "$previous"; then
+    printf -- "${MSG[common.update_failed]}\n" "$HOME/.config/mc/hotlist" >&2
+    return 1
+  fi
+}
+
 ServerManagementMenu() {
   local context_directory="$1"
   local choice=0
   local dns_domains dns_bak_domains dns_choice keep_current keep_backup
-  local -a options=(
-    "${MSG[server.menu.apache]}"
-    "${MSG[server.menu.tcp]}"
-    "${MSG[php.fpm.title]:-PHP-FPM}"
-    "${MSG[server.menu.mariadb]}"
-    "${MSG[server.menu.tls]}"
-    "${MSG[server.menu.cron]}"
-    "${MSG[server.menu.php_install]}"
-    "${MSG[server.menu.php_remove]}"
-    "${MSG[server.menu.composer]}"
-    "${MSG[server.menu.ssh]}"
-    "${MSG[server.menu.dns]}"
-    "${MSG[server.menu.external_dns]}"
-    "${MSG[common.exit]}")
+  local -a options
 
   while true; do
-
+    options=(
+      "${MSG[server.menu.apache]}"
+      "${MSG[server.menu.tcp]}"
+      "${MSG[php.fpm.title]:-PHP-FPM}"
+      "${MSG[server.menu.mariadb]}"
+      "${MSG[server.menu.tls]}"
+      "${MSG[server.menu.cron]}"
+      "${MSG[server.menu.php_install]}"
+      "${MSG[server.menu.php_remove]}"
+      "${MSG[server.menu.composer]}"
+      "${MSG[server.menu.ssh]}"
+      "${MSG[server.menu.dns]}"
+      "${MSG[server.menu.external_dns]}"
+      "${MSG[server.menu.language]}"
+      "${MSG[common.exit]}")
     vertical_menu "center" "center" 0 30 "default=$choice" "${options[@]}"
     choice=$?
 
@@ -295,6 +364,12 @@ ServerManagementMenu() {
     11)
       rish_server_management_open_module external_dns.sh pause-on-error menu || return 1
       ;;
+    12)
+      RemoveRim
+      clear
+      rish_server_select_language || vertical_menu current 2 0 5 "${MSG[common.press_enter]}"
+      rish_server_management_refresh || return 1
+      ;;
     *)
       RemoveRim
       clear
@@ -372,11 +447,7 @@ rish_server_management_main() {
   fi
   LocalServer="${LocalServer:-false}"
 
-  rish_load_messages common || return 1
-  rish_load_messages steps || return 1
-  rish_load_messages server_management || return 1
-  # Отсутствие каталога PHP-FPM не должно блокировать остальные разделы.
-  rish_load_messages php_fpm || :
+  rish_server_load_messages || return 1
   source "${RISH_HOME}/windows.sh" || return 1
   source "${RISH_HOME}/scripts/server_common.sh" || return 1
   source "${RISH_HOME}/php_helpers.sh" || return 1
