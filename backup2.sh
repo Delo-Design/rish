@@ -4442,7 +4442,7 @@ offer_new_site_backup() {
         list_menu+=("$(new_site_backup_list_label "$list_file" "$label_width")")
     done
     if ((${#list_menu[@]} == 0)); then
-        list_menu+=("${MSG[backup.site.add]}")
+        list_menu+=("${MSG[backup.site.setup_help]}")
     fi
 
     choose_backup_menu_item list_choice --done "${list_menu[@]}" || return 0
