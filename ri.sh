@@ -140,12 +140,15 @@ fi
 add_var_if_not_exists() {
     local var_name="$1"
     local var_value="$2"
-    if ! grep -P "^\s*${var_name}\s*=" "$config_file" > /dev/null 2>&1; then
-        if [[ -s "$config_file" && -n "$(tail -c 1 "$config_file")" ]]; then
-            var_value="\n${var_value}"
-        fi
-        echo -e "$var_value" >> "$config_file"
+    if grep -P "^\s*${var_name}\s*=" "$config_file" > /dev/null 2>&1; then
+        return 0
+    elif [[ $? != 1 ]]; then
+        return 1
     fi
+    if [[ -s "$config_file" && -n "$(tail -c 1 "$config_file")" ]]; then
+        var_value="\n${var_value}"
+    fi
+    echo -e "$var_value" >> "$config_file"
 }
 
 add_var_if_not_exists "RISH_LANG" "RISH_LANG=ru"
@@ -165,6 +168,13 @@ source scripts/steps.sh || exit 1
 if ! initialize_completed_steps true; then
   exit 1
 fi
+
+# Как при первом запуске backup2.sh, даже если RISH обновят раньше.
+if ! add_var_if_not_exists "keepmonthly" "#сколько предыдущих месяцев хранить по одной резервной копии\nkeepmonthly=6"; then
+  printf -- "${MSG[common.config_add_failed]}\n" keepmonthly "$config_file" >&2
+  exit 1
+fi
+
 source windows.sh
 source scripts/server_common.sh
 source php_multi_install.sh

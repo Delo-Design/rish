@@ -3,6 +3,10 @@
 RISH_CRON_ALLOW_FILE="/etc/cron.allow"
 RISH_CRON_ALLOW_BACKUP="${RISH_CRON_ALLOW_FILE}.rish-backup"
 
+legacy_backup_cron_is_active() {
+  crontab -l 2>/dev/null | grep -E '^[^#]*[[:space:]]/root/rish/backup\.sh([[:space:]]|$)' >/dev/null
+}
+
 cron_allow_is_secure() {
   [[ -f "$RISH_CRON_ALLOW_FILE" && ! -L "$RISH_CRON_ALLOW_FILE" ]] || return 1
   [[ "$(stat -c '%U:%G' "$RISH_CRON_ALLOW_FILE" 2>/dev/null)" == "root:root" ]] || return 1

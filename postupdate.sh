@@ -913,55 +913,48 @@ if [[ $ERROR_FOUND -eq 1 ]]; then
 
 fi
 
+RISH_HOME=/root/rish rish_load_messages postupdate || exit 1
+
 # Уведомление о хранении месячных резервных копий
 backup_retention_config="/root/rish/rish_config.sh"
-if ! grep -Eq '^[[:space:]]*keepmonthly[[:space:]]*=' "$backup_retention_config"; then
+if grep -Eq '^[[:space:]]*keepmonthly[[:space:]]*=' "$backup_retention_config"; then
+  : # Сохраняем выбранный срок, в том числе keepmonthly=0.
+elif [[ $? != 1 ]]; then
+  printf -- "${MSG[common.config_read_failed]}\n" "$backup_retention_config" >&2
+  exit 1
+else
   if ! printf '\n#сколько предыдущих месяцев хранить по одной резервной копии\nkeepmonthly=1\n' >> "$backup_retention_config"; then
-    echo -e "${RED}Ошибка:${WHITE} не удалось добавить keepmonthly в ${backup_retention_config}."
+    printf -- "${MSG[common.config_add_failed]}\n" keepmonthly "$backup_retention_config" >&2
     exit 1
   fi
 
+  printf '\n%s\n\n' "${MSG[postupdate.monthly.title]}"
+  printf '%s\n' "${MSG[postupdate.monthly.summary]}"
+  printf -- "${MSG[postupdate.monthly.added]}\n" "$YELLOW$backup_retention_config$WHITE" "${GREEN}keepmonthly=1$WHITE"
+  printf '%s\n' "${MSG[postupdate.monthly.space]}" "${MSG[postupdate.monthly.extend]}"
   echo
-  echo -e "${GREEN}Резервное копирование${WHITE} — месячные копии"
-  echo
-  echo "Теперь RISH может сохранять последний существующий архив каждого"
-  echo "из предыдущих месяцев."
-  echo
-  echo -e "В настройки ${YELLOW}${backup_retention_config}${WHITE} добавлен параметр ${GREEN}keepmonthly=1${WHITE}."
-  echo "Это может увеличить объём, занимаемый резервными копиями."
-  echo
-  echo "Проверьте доступное место и при необходимости измените параметр:"
-  echo "  keepmonthly=0 — не хранить месячные копии"
-  echo "  keepmonthly=N — хранить по одной копии за N предыдущих месяцев"
-  echo
+  printf -- "${MSG[postupdate.monthly.disabled]}\n" 'keepmonthly=0'
+  printf -- "${MSG[postupdate.monthly.count]}\n\n" 'keepmonthly=N'
 fi
 
 # Уведомление о резервном копировании CRON
 STEP=5600
 if ! check_step "$STEP"; then
-  echo
-  echo -e "${GREEN}Резервное копирование${WHITE} — задания CRON"
-  echo
-  echo -e "Добавлено резервное копирование заданий CRON пользователей, включая ${YELLOW}root${WHITE}."
-  echo
-  echo "Чтобы включить его, откройте «Бэкапы (резервное копирование)»"
-  echo "и выполните «Обновить файл-список всех архивируемых объектов»."
-  echo
+  RISH_HOME=/root/rish rish_load_messages mc_menu || exit 1
+  RISH_HOME=/root/rish rish_load_messages backup || exit 1
+  printf '\n%s\n\n' "${MSG[postupdate.cron.title]}"
+  printf -- "${MSG[postupdate.cron.users]}\n\n" "${YELLOW}root$WHITE"
+  printf -- "${MSG[postupdate.cron.open]}\n" "${MSG[mc.backups]}"
+  printf -- "${MSG[postupdate.cron.choose]}\n" "${MSG[backup.menu.update_list]}"
+  printf -- "${MSG[postupdate.cron.create]}\n\n" "${MSG[backup.menu.create_list]}"
   mark_step_completed "$STEP"
 fi
 
 # Предупреждение о переходе на новую систему бэкапов
-cron_jobs="$(crontab -l 2>/dev/null || true)"
-if printf '%s\n' "$cron_jobs" | grep -Eq '^[[:space:]]*[^#].*/root/rish/backup\.sh([[:space:]]|$)'; then
-  echo
-  echo -e "${YELLOW}Вы еще не перешли на новую систему бэкапов.${WHITE}"
-  echo
-  echo "В cron по-прежнему вызов старой системы бэкапов backup.sh."
-  echo "Старая система основана на утилите ydcmd, которая уже "
-  echo "не поддерживается автором и в любой момент может перестать работать."
-  echo
-  echo "Переключитесь на новую систему бэкапов: в CRON замените /root/rish/backup.sh на /root/rish/backup2.sh auto."
-  echo
+if legacy_backup_cron_is_active; then
+  printf '\n%s\n' "${MSG[postupdate.legacy.title]}"
+  printf -- "${MSG[postupdate.legacy.unsupported]}\n" "${YELLOW}ydcmd$WHITE"
+  printf -- "${MSG[postupdate.legacy.replace]}\n\n" "${YELLOW}/root/rish/backup.sh$WHITE" "${GREEN}/root/rish/backup2.sh auto$WHITE"
 fi
 
 # Пост-апдейт проверка: в default-зоне закрыть сервис ispmanager, если он включён.

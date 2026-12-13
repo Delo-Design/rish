@@ -459,10 +459,7 @@ check_cron_allow() {
 }
 
 check_legacy_backup_cron() {
-  local cron_jobs
-
-  cron_jobs="$(crontab -l 2>/dev/null || true)"
-  if printf '%s\n' "$cron_jobs" | grep -Eq '^[[:space:]]*[^#].*/root/rish/backup\.sh([[:space:]]|$)'; then
+  if legacy_backup_cron_is_active; then
     add_issue check.web.cron_legacy "" "" "${YELLOW}root${WHITE}" "$(highlight_path_file /root/rish/backup.sh)" "$(highlight_path_file /root/rish/backup2.sh) auto"
   fi
 }
