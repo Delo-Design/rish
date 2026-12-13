@@ -60,6 +60,12 @@ MSG[installer.type.confirm_local]='Да, установить локальный
 MSG[installer.type.back]='Нет, вернуться к выбору'
 MSG[installer.type.selected]='Выбран тип сервера «%s».'
 
+MSG[installer.apache.certificate]='Создаём самоподписанный SSL-сертификат на %s лет.'
+MSG[installer.apache.heartbeat]='Отключаем модуль Apache %s.'
+MSG[installer.apache.server_name]='Задаём для параметра %s значение %s.'
+MSG[installer.apache.default_host]='Создаём виртуальный хост %s для запросов к неизвестным доменам.'
+MSG[installer.apache.directory_exists]='Каталог %s уже существует.'
+
 MSG[installer.firewall.inactive]='Служба %s не установлена или не запущена.'
 MSG[installer.firewall.runtime_failed]='Не удалось удалить правило %s из действующих настроек зоны %s. Возможно, его там уже нет.'
 MSG[installer.firewall.apply]='Применяем изменения в %s.'
@@ -72,3 +78,12 @@ MSG[installer.cockpit.confirm]='Закрыть сетевой доступ к в
 MSG[installer.cockpit.hint]='Если вы не пользуетесь этой панелью, рекомендуем закрыть доступ.'
 MSG[installer.cockpit.zone_missing]='Зона %s не найдена в firewalld. Настройки доступа к %s не изменены.'
 MSG[installer.cockpit.missing]='В firewalld нет сервиса %s. Пропускаем шаг.'
+
+MSG[installer.timezone.setup]='Настраиваем часовой пояс сервера.'
+MSG[installer.timezone.choose]='Выберите часовой пояс.'
+MSG[installer.timezone.moscow]='Москва (%s)'
+MSG[installer.timezone.astana]='Астана, Казахстан (%s)'
+MSG[installer.timezone.kyiv]='Киев (%s)'
+MSG[installer.timezone.berlin]='Берлин (%s)'
+MSG[installer.timezone.london]='Лондон (%s)'
+MSG[installer.timezone.keep]='Оставить текущий (%s)'

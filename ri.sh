@@ -194,6 +194,7 @@ source scripts/cron_access.sh
 source scripts/user_credentials.sh
 source scripts/create_user.sh
 source scripts/dns_management.sh
+rish_load_messages apache || exit 1
 rish_load_messages package_updates || exit 1
 rish_load_messages install_rclone || exit 1
 rish_load_messages epel || exit 1
@@ -756,7 +757,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   apache_certificate_step_pending=0
   if ! check_step "$apache_certificate_step"; then
     Up
-    echo -e "Генерируем ${GREEN}самоподписанный сертификат${WHITE} SSL на 10 лет"
+    printf -- "${MSG[installer.apache.certificate]}\n" "${GREEN}10${WHITE}"
     Down
     openssl req -new -days 3650 -x509 \
       -subj "/C=RU/ST=Moscow/L=Springfield/O=Dis/CN=www.example.com" \
@@ -771,12 +772,14 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     printf '%s\n' "$apache_configtest_output"
     if ((apache_configtest_status != 0)); then
       RemoveRim
-      echo -e "Конфигурация ${RED}Apache${WHITE} содержит ошибки. Установка остановлена."
+      printf -- "${MSG[packages.apache.invalid]}\n" "$RED" "$WHITE"
+      printf '%s\n' "${MSG[installer.stopped]}"
       exit 1
     fi
     if grep -q 'AH01882' <<< "$apache_configtest_output"; then
       RemoveRim
-      echo -e "${RED}mod_ssl${WHITE} собран для другой версии OpenSSL. Установка остановлена."
+      printf -- "${MSG[packages.apache.ssl]}\n" "${RED}mod_ssl${WHITE}"
+      printf '%s\n' "${MSG[installer.stopped]}"
       exit 1
     fi
 
@@ -869,7 +872,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
 
   STEP=2200
   if ! check_step "$STEP"; then
-    echo -e "Отключаем heartbeat module и перезапускаем ${GREEN}apache${WHITE}"
+    printf -- "${MSG[installer.apache.heartbeat]}\n" "${GREEN}lbmethod_heartbeat_module${WHITE}"
     sed -i "s/LoadModule lbmethod_heartbeat_module/#LoadModule lbmethod_heartbeat_module/" /etc/httpd/conf.modules.d/00-proxy.conf
     sed -i "s/##/#/" /etc/httpd/conf.modules.d/00-proxy.conf
     mark_step_completed "$STEP"
@@ -888,7 +891,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   STEP=2500
   if ! check_step "$STEP"; then
     if systemctl status httpd.service -l --no-pager -n 3 | grep "Could not"; then
-      echo "Устанавливаем имя сервера как localhost"
+      printf -- "${MSG[installer.apache.server_name]}\n" ServerName "${GREEN}localhost${WHITE}"
       sed -i "s|#ServerName .*$|ServerName localhost|" /etc/httpd/conf/httpd.conf
       systemctl restart httpd.service
     fi
@@ -896,6 +899,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   fi
   STEP=2600
   if ! check_step "$STEP"; then
+    printf -- "${MSG[packages.apache.restarting]}\n" "${GREEN}apachectl restart${WHITE}"
     Down
     apachectl restart
     Up
@@ -1007,28 +1011,29 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   STEP=3200
   if ! check_step "$STEP"; then
     Up
-    echo -e "Устанавливаем ${GREEN}время${WHITE}:"
+    printf '%s\n' "${MSG[installer.timezone.setup]}"
     Down
     current_timezone="$(readlink -f /etc/localtime 2>/dev/null)"
     current_timezone="${current_timezone#/usr/share/zoneinfo/}"
     if [[ -z "$current_timezone" || "$current_timezone" == "/etc/localtime" ]]; then
       current_timezone="$(timedatectl show -p Timezone --value 2>/dev/null)"
     fi
-    [[ -n "$current_timezone" ]] || current_timezone="не удалось определить"
 
-    echo -e "Выберите часовой пояс:"
-    vertical_menu "current" 2 0 45 "Москва (Europe/Moscow)" "Астана, Казахстан (Asia/Almaty)" "Киев (Europe/Kyiv)" "Оставить текущий (${current_timezone})"
-    case "$?" in
-      0)
-        ln -sfn /usr/share/zoneinfo/Europe/Moscow /etc/localtime
-        ;;
-      1)
-        ln -sfn /usr/share/zoneinfo/Asia/Almaty /etc/localtime
-        ;;
-      2)
-        ln -sfn /usr/share/zoneinfo/Europe/Kyiv /etc/localtime
-        ;;
-    esac
+    timezone_ids=(Europe/Moscow Asia/Almaty Europe/Kyiv Europe/Berlin Europe/London)
+    printf -v timezone_moscow -- "${MSG[installer.timezone.moscow]}" "${timezone_ids[0]}"
+    printf -v timezone_astana -- "${MSG[installer.timezone.astana]}" "${timezone_ids[1]}"
+    printf -v timezone_kyiv -- "${MSG[installer.timezone.kyiv]}" "${timezone_ids[2]}"
+    printf -v timezone_berlin -- "${MSG[installer.timezone.berlin]}" "${timezone_ids[3]}"
+    printf -v timezone_london -- "${MSG[installer.timezone.london]}" "${timezone_ids[4]}"
+    printf -v timezone_keep -- "${MSG[installer.timezone.keep]}" "${current_timezone:-${MSG[server.info.unknown]}}"
+
+    printf '%s\n' "${MSG[installer.timezone.choose]}"
+    vertical_menu current 2 0 45 "$timezone_moscow" "$timezone_astana" "$timezone_kyiv" \
+      "$timezone_berlin" "$timezone_london" "$timezone_keep"
+    timezone_choice=$?
+    if ((timezone_choice < ${#timezone_ids[@]})); then
+      ln -sfn "/usr/share/zoneinfo/${timezone_ids[$timezone_choice]}" /etc/localtime
+    fi
     Up
     date
     Down
@@ -1072,19 +1077,19 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     cd /var/www/html || exit 1
 
     Up
-    echo -e "Создаем хост для ответа сервера на обращения к ${GREEN}несуществующим сайтам${WHITE} 000-default"
+    printf -- "${MSG[installer.apache.default_host]}\n" "${GREEN}000-default${WHITE}"
     Down
     if [[ ! -d 000-default ]]; then
       mkdir 000-default
     else
-      echo -e "каталог ${GREEN}000-default${WHITE} уже создан"
+      printf -- "${MSG[installer.apache.directory_exists]}\n" "${GREEN}000-default${WHITE}"
     fi
 
     install -m 644 "${RISH_HOME}/templates/000-default.conf" /etc/httpd/conf.d/000-default.conf
     install -m 644 "${RISH_HOME}/templates/000-default-ssl.conf" /etc/httpd/conf.d/000-default-ssl.conf
 
     apachectl restart || {
-      echo "Ошибка при перезапуске Apache. Скрипт остановлен."
+      printf '%s\n' "${MSG[apache.restart.failed]}" "${MSG[installer.stopped]}"
       RemoveRim
       exit 1
     }
