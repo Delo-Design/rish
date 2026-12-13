@@ -36,11 +36,16 @@ if [[ "${RISH_UPDATE_HELPER:-0}" != "1" ]]; then
   exit 1
 fi
 
-# The helper runs from /tmp. Read the language and catalogs from the installed RISH.
+# Read only the update preferences from the installed RISH, even in the /tmp helper.
+config_file="$RISH_HOME/rish_config.sh"
 RISH_LANG=ru
-if [[ -f "${RISH_HOME}/rish_config.sh" ]]; then
-  RISH_LANG="$(source "${RISH_HOME}/rish_config.sh" >/dev/null && printf '%s' "$RISH_LANG")" || RISH_LANG=ru
+RISH_UPDATE_CHANNEL=stable
+if [[ -f "$config_file" ]]; then
+  read -r RISH_LANG RISH_UPDATE_CHANNEL < <(
+    source "$RISH_HOME/rish_config.sh" >/dev/null && printf '%s %s\n' "${RISH_LANG:-ru}" "${RISH_UPDATE_CHANNEL:-stable}"
+  )
 fi
+[[ "$RISH_UPDATE_CHANNEL" == rc ]] || RISH_UPDATE_CHANNEL=stable
 source "${RISH_HOME}/scripts/i18n.sh" || exit 1
 rish_load_messages common || exit 1
 rish_load_messages update || exit 1
@@ -61,7 +66,94 @@ if [[ -t 0 && -t 1 ]]; then
 fi
 
 version_gt() {
+  # For the same base version the final release follows all its RCs.
+  if [[ "${1%%-rc.*}" == "${2%%-rc.*}" ]]; then
+    [[ "$2" == *-rc.* ]] || return 1
+    [[ "$1" == *-rc.* ]] || return 0
+  fi
   test "$(printf '%s\n' "$@" | sort -V | head -n 1)" != "$1"
+}
+
+ReadRelease() {
+  local channel="$1" host version path="" pattern='^[0-9]+\.[0-9]+\.[0-9]+'
+  if [[ "$channel" == rc ]]; then
+    path=rc/
+    pattern+='-rc\.[1-9][0-9]*'
+  fi
+  pattern+='$'
+  for host in rish.su getrish.sovmart.com; do
+    version=$(curl -fsSL --max-time 3 --max-filesize 64 "https://$host/${path}version.txt" 2>/dev/null) || continue
+    version=${version%$'\r'}
+    [[ "$version" =~ $pattern ]] || continue
+    printf '%s %s\n' "$version" "$host"
+    return 0
+  done
+  return 1
+}
+
+DownloadRelease() {
+  local version="$1" host="$2" file="$3" path="" actual
+  local -a options=(-L --connect-timeout 15 --max-time 60 --fail --progress-bar -o "$file")
+  [[ "$version" == *-rc.* ]] && path=rc/
+
+  if [[ "$host" == rish.su ]]; then
+    printf -- "${MSG[update.downloading]}\n" "$host"
+    if curl "${options[@]}" "https://rish.su/${path}rish2.tar.gz"; then
+      printf '%s\n' "${MSG[update.downloaded]}"
+    else
+      printf -- "${MSG[update.try_github]}\n" "$host"
+      host=getrish.sovmart.com
+    fi
+  fi
+  if [[ "$host" == getrish.sovmart.com ]]; then
+    printf -- "${MSG[update.downloading]}\n" GitHub
+    if ! curl "${options[@]}" "https://github.com/Delo-Design/rish/releases/download/v$version/rish2.tar.gz"; then
+      printf '%s\n' "${MSG[update.download_failed]}"
+      return 1
+    fi
+    printf '%s\n' "${MSG[update.github_downloaded]}"
+  fi
+
+  if ! actual=$(tar -xOzf "$file" rish/version 2>/dev/null) || [[ -z "$actual" ]]; then
+    printf '%s\n' "${MSG[update.bad_download]}"
+    return 1
+  fi
+  if [[ "$actual" != "$version" ]]; then
+    printf -- "${MSG[update.mismatch]}\n" "$version" "$actual"
+    return 1
+  fi
+}
+
+SaveChannel() {
+  [[ -f "$config_file" ]] || return 1
+  if grep -q '^RISH_UPDATE_CHANNEL=' "$config_file"; then
+    sed -i "s/^RISH_UPDATE_CHANNEL=.*/RISH_UPDATE_CHANNEL=$1/" "$config_file"
+  else
+    printf '\nRISH_UPDATE_CHANNEL=%s\n' "$1" >> "$config_file"
+  fi
+}
+
+SelectChannel() {
+  local selected=0 channel
+  [[ "$RISH_UPDATE_CHANNEL" == rc ]] && selected=1
+  vertical_menu current 2 0 32 "default=$selected" "${MSG[update.stable_option]}" "${MSG[update.rc_option]}"
+  case $? in
+    0) channel=stable ;;
+    1) channel=rc ;;
+    *) return 1 ;;
+  esac
+  [[ "$channel" != "$RISH_UPDATE_CHANNEL" ]] || return 1
+  if [[ "$channel" == rc ]]; then
+    printf '\n  %s\n  %s\n' "${MSG[update.rc_warning]}" "${MSG[update.rc_confirm]}"
+    vertical_menu current 2 0 10 default=0 "${MSG[common.no]}" "${MSG[common.yes]}"
+    [[ $? == 1 ]] || return 1
+  fi
+  if ! SaveChannel "$channel"; then
+    printf -- "${MSG[common.write_failed]}\n" "$YELLOW$config_file$WHITE"
+    vertical_menu current 2 0 5 nomouse "${MSG[common.return_to_summary]}"
+    return 1
+  fi
+  RISH_UPDATE_CHANNEL="$channel"
 }
 
 PrintVersionLine() {
@@ -123,58 +215,79 @@ PrintSettingsWarning() {
 }
 
 Update() {
-  local archive_file="${1:-}" archive_source="${2:-}"
-  local archive_version folder_version installed_version label package def choice action_status
-  local version_hint="" version_hint_color="$YELLOW"
-  local archive_warning menu_offset=1
+  local archive_file="$1" archive_source="$2" checked_channel="" channel_name
+  local archive_version rc_version rc_source folder_version installed_version
+  local label package def choice action_status version_hint version_hint_color
+  local archive_warning menu_offset
   local settings_status="$rish_check_status" preserve_check_output=0
   local -a menu_items=()
 
   installed_version=$(cat "${RISH_HOME}/version" 2>/dev/null)
   folder_version="${installed_version:-0.0.0}"
-  def=6
-  if [[ -z "$archive_file" ]]; then
-    archive_warning="${MSG[update.download_failed]}"
-  elif archive_version=$(tar -xOzf "$archive_file" rish/version 2>/dev/null) && [[ -n "$archive_version" ]]; then
-    # Only a readable archive version makes action 0 available.
-    menu_offset=0
-    printf -v label -- "${MSG[update.install]}" "$archive_version"
-    if version_gt "${archive_version}" "${folder_version}"; then
-      def=0
-      printf -v version_hint -- "${MSG[update.available]}" "$archive_version"
-    elif [[ "$archive_version" == "$folder_version" ]]; then
-      printf -v label -- "${MSG[update.reinstall]}" "$archive_version"
-      version_hint="${MSG[update.up_to_date]}"
-      version_hint_color="$GREEN"
-    else
-      printf -v version_hint -- "${MSG[update.in_archive]}" "$archive_version"
-    fi
-
-    if [[ "$archive_source" == local ]]; then
-      version_hint=""
-    fi
-    menu_items+=("$label")
-  elif [[ "$archive_source" == local ]]; then
-    archive_warning="${MSG[update.bad_local]}"
-  else
-    archive_warning="${MSG[update.bad_download]}"
-  fi
-
-  menu_items+=("${MSG[update.settings]}")
-  for package in PHP Apache MariaDB; do
-    printf -v label -- "${MSG[update.check_package]}" "$package"
-    menu_items+=("$label")
-  done
-  menu_items+=("${MSG[update.critical]}" "${MSG[common.exit]}")
-  if [[ "$settings_status" -eq 1 ]]; then
-    def=1
-  elif [[ "$settings_status" -ne 0 ]]; then
+  if [[ "$settings_status" -gt 1 ]]; then
     preserve_check_output=1
   fi
 
   while true; do
     # Без терминала меню может принять конец ввода за Enter.
     [[ -t 0 && -t 1 ]] || exit 1
+    if [[ "$checked_channel" != "$RISH_UPDATE_CHANNEL" ]]; then
+      checked_channel="$RISH_UPDATE_CHANNEL"
+      channel_name="${MSG[update.stable]}"
+      [[ "$checked_channel" == rc ]] && channel_name=RC
+      archive_warning=""
+      if [[ "$archive_source" == local ]]; then
+        if ! archive_version=$(tar -xOzf "$archive_file" rish/version 2>/dev/null) || [[ -z "$archive_version" ]]; then
+          archive_version=""
+          archive_warning="${MSG[update.bad_local]}"
+        fi
+      else
+        printf '%s\n' "${MSG[update.check_update]}"
+        read -r archive_version archive_source < <(ReadRelease stable)
+        if [[ "$checked_channel" == rc ]]; then
+          if read -r rc_version rc_source < <(ReadRelease rc); then
+            if [[ -z "$archive_version" ]] || version_gt "$rc_version" "$archive_version"; then
+              archive_version="$rc_version"
+              archive_source="$rc_source"
+            fi
+          else
+            archive_warning="${MSG[update.rc_unavailable]}"
+          fi
+        fi
+        [[ -n "$archive_version" ]] || archive_warning="${MSG[update.version_failed]}"
+      fi
+
+      menu_items=()
+      menu_offset=1
+      def=7
+      version_hint=""
+      version_hint_color="$YELLOW"
+      if [[ -n "$archive_version" ]]; then
+        menu_offset=0
+        printf -v label -- "${MSG[update.install]}" "$archive_version"
+        if version_gt "$archive_version" "$folder_version"; then
+          def=0
+          printf -v version_hint -- "${MSG[update.available]}" "$archive_version"
+        elif [[ "$archive_version" == "$folder_version" ]]; then
+          printf -v label -- "${MSG[update.reinstall]}" "$archive_version"
+          version_hint="${MSG[update.up_to_date]}"
+          version_hint_color="$GREEN"
+        else
+          printf -v version_hint -- "${MSG[update.older]}" "$archive_version"
+        fi
+        [[ "$archive_source" == local ]] && version_hint=""
+        menu_items+=("$label")
+      fi
+
+      menu_items+=("${MSG[update.settings]}")
+      for package in PHP Apache MariaDB; do
+        printf -v label -- "${MSG[update.check_package]}" "$package"
+        menu_items+=("$label")
+      done
+      printf -v label -- "${MSG[update.channel]}" "$channel_name"
+      menu_items+=("${MSG[update.critical]}" "$label" "${MSG[common.exit]}")
+      [[ "$settings_status" -eq 1 ]] && def=1
+    fi
     if [[ "$preserve_check_output" -eq 0 ]]; then
       clear -x
     fi
@@ -183,9 +296,9 @@ Update() {
     PrintVersionLine 'RISH' "$installed_version" "${MSG[common.version_unknown]}" "$version_hint" "$version_hint_color"
     PrintVersionLine "${MSG[common.kernel]}" "$(uname -r 2>/dev/null)" "${MSG[common.undetermined]}"
     PrintInstalledVersions
-    if ((menu_offset)); then
+    if [[ -n "$archive_warning" ]]; then
       printf '\n  %s\n' "$archive_warning"
-    elif [[ "$archive_source" == local ]]; then
+    elif [[ "$archive_source" == local && "$menu_offset" == 0 ]]; then
       printf "\n  ${MSG[update.local_notice]}\n" "$YELLOW$archive_file$WHITE"
       printf '  %s\n' "${MSG[update.local_cleanup]}"
     fi
@@ -198,6 +311,11 @@ Update() {
 
     case "$choice" in
       0)
+        if [[ "$archive_source" != local ]] && ! DownloadRelease "$archive_version" "$archive_source" "$archive_file"; then
+          vertical_menu current 2 0 5 nomouse "${MSG[common.return_to_summary]}"
+          def=7
+          continue
+        fi
         if tar -tzf "$archive_file" > /dev/null 2>&1
         then
           echo "${folder_version}" > "${RISH_HOME}/version_previous"
@@ -243,6 +361,11 @@ Update() {
       5)
         bash "${RISH_HOME}/scripts/package_updates.sh" critical
         ;;
+      6)
+        def=6
+        SelectChannel
+        continue
+        ;;
       *)
         if ((menu_offset == 0)); then
           printf '%s\n' "${MSG[update.skipped]}"
@@ -283,30 +406,11 @@ if [[ "$rish_check_status" -ne 0 ]]; then
   echo
 fi
 
-printf '%s\n' "${MSG[update.check_update]}"
 local_archive=/root/rish2.tar.gz
 if [[ -f "$local_archive" ]]; then
-  echo
-  printf -- "${MSG[update.local_found]}\n" "$YELLOW$local_archive$WHITE"
-  echo
+  printf "\n${MSG[update.local_found]}\n\n" "$YELLOW$local_archive$WHITE"
   Update "$local_archive" local
 else
-  download_archive="${UPDATE_TMP_DIR}/rish2.tar.gz"
-  printf -- "${MSG[update.downloading]}\n" 'rish.su'
-  if curl -L --connect-timeout 15 --max-time 60 --fail --progress-bar -o "$download_archive" https://rish.su/rish2.tar.gz
-  then
-    printf '%s\n' "${MSG[update.downloaded]}"
-    Update "$download_archive"
-  else
-    printf -- "${MSG[update.try_github]}\n" 'rish.su'
-    release_url="$(curl -fsSL --connect-timeout 15 --max-time 30 https://api.github.com/repos/Delo-Design/rish/releases/latest | awk -F \" -v RS="," '/browser_download_url/ {print $(NF-1)}' | head -n 1)"
-    if [[ -n "$release_url" ]] && curl -L --connect-timeout 15 --max-time 60 --fail --progress-bar -o "$download_archive" "$release_url"
-    then
-      printf '%s\n' "${MSG[update.github_downloaded]}"
-      Update "$download_archive"
-    else
-      Update
-    fi
-  fi
+  Update "$UPDATE_TMP_DIR/rish2.tar.gz" online
 fi
 vertical_menu "current" 2 0 5 nomouse "${MSG[common.press_enter]}"
