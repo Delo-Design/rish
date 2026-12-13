@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
 
 source /root/rish/windows.sh
-source /root/rish/scripts/steps.sh
-if [[ -f "$COMPLETED_STEPS_FILE" ]]; then
-  rm -f -- "$LEGACY_COMPLETED_STEPS_FILE"
-fi
-if ! initialize_completed_steps; then
-  exit 1
-fi
 GREEN=$'\033[0;32m'
 RED=$'\033[0;31m'
 WHITE=$'\033[0m'
@@ -16,16 +9,30 @@ version_gt() {
   test "$(printf '%s\n' "$@" | sort -V | head -n 1)" != "$1"
 }
 
+source /root/rish/scripts/i18n.sh || exit 1
 # Проверяем настройку в самом конфиге, даже если RISH_LANG задан в окружении.
 unset RISH_LANG
 if ! source /root/rish/rish_config.sh; then
-  echo "Ошибка загрузки конфигурации RISH." >&2
+  RISH_HOME=/root/rish rish_load_messages common || exit 1
+  printf -- "${MSG[common.config_read_failed]}\n" /root/rish/rish_config.sh >&2
+  exit 1
+fi
+RISH_HOME=/root/rish rish_load_messages common || exit 1
+RISH_HOME=/root/rish rish_load_messages steps || exit 1
+source /root/rish/scripts/steps.sh || exit 1
+if [[ -f "$COMPLETED_STEPS_FILE" ]]; then
+  rm -f -- "$LEGACY_COMPLETED_STEPS_FILE"
+fi
+if ! initialize_completed_steps; then
   exit 1
 fi
 
 if [[ ! -v RISH_LANG ]]; then
   RISH_LANG=ru
-  printf '\nRISH_LANG=%s\n' "$RISH_LANG" >> /root/rish/rish_config.sh || exit 1
+  if ! printf '\nRISH_LANG=%s\n' "$RISH_LANG" >> /root/rish/rish_config.sh; then
+    printf -- "${MSG[common.write_failed]}\n" /root/rish/rish_config.sh >&2
+    exit 1
+  fi
 fi
 
 source /root/rish/php_helpers.sh
@@ -172,8 +179,6 @@ for archive in /root/rish/phpMyAdmin-*-all-languages.tar.gz; do
     rm -f "$archive"
   fi
 done
-
-source /root/rish/scripts/i18n.sh || exit 1
 
 if ! check_step "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"; then
   RISH_HOME=/root/rish rish_load_messages server_management || exit 1

@@ -373,6 +373,7 @@ rish_server_management_main() {
   LocalServer="${LocalServer:-false}"
 
   rish_load_messages common || return 1
+  rish_load_messages steps || return 1
   rish_load_messages server_management || return 1
   # Отсутствие каталога PHP-FPM не должно блокировать остальные разделы.
   rish_load_messages php_fpm || :

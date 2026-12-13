@@ -13,7 +13,7 @@ declare -Ag RISH_IGNORED_LEGACY_RECORDS=(
 )
 
 # Номера шагов постоянны: их нельзя менять или повторно использовать.
-# При изменении текста старое название нужно передать следующим аргументом как псевдоним.
+# Названия нужны для чтения старого журнала. При переименовании оставляем прежнее как псевдоним.
 rish_register_step() {
   local step_id="$1"
   local step_title="$2"
@@ -100,12 +100,12 @@ check_step() {
   local grep_status
 
   if ! rish_step_is_registered "$step_id"; then
-    echo "Неизвестный номер шага RISH: ${step_id}" >&2
+    printf -- "${MSG[steps.unknown_id]}\n" "$step_id" >&2
     exit 1
   fi
 
   if [[ ! -f "$COMPLETED_STEPS_FILE" ]]; then
-    echo "Файл выполненных шагов RISH не найден: ${COMPLETED_STEPS_FILE}" >&2
+    printf -- "${MSG[steps.file_missing]}\n" "$COMPLETED_STEPS_FILE" >&2
     exit 1
   fi
 
@@ -120,7 +120,7 @@ check_step() {
       return 1
       ;;
     *)
-      echo "Не удалось прочитать файл выполненных шагов RISH: ${COMPLETED_STEPS_FILE}" >&2
+      printf -- "${MSG[steps.read_failed]}\n" "$COMPLETED_STEPS_FILE" >&2
       exit 1
       ;;
   esac
@@ -134,23 +134,30 @@ mark_step_completed() {
   fi
 
   if ! printf '%s %s\n' "$step_id" "${RISH_STEP_TITLES[$step_id]}" >>"$COMPLETED_STEPS_FILE"; then
-    echo "Не удалось записать выполненный шаг RISH: ${step_id}" >&2
+    printf -- "${MSG[steps.mark_failed]}\n" "$step_id" >&2
     exit 1
   fi
 }
 
 rish_migrate_completed_steps() {
   local temporary_file="${COMPLETED_STEPS_FILE}.tmp.$$"
-  local legacy_step
+  local legacy_records legacy_step
   local step_id
+  local -A migrated=()
   local -a unknown_records=()
 
-  if ! install -m 600 /dev/null "$temporary_file"; then
-    echo "Не удалось создать временный файл состояния RISH." >&2
+  # Проверяем чтение целиком до создания нового журнала.
+  if ! legacy_records="$(cat -- "$LEGACY_COMPLETED_STEPS_FILE")"; then
+    printf -- "${MSG[common.file_read_failed]}\n" "$LEGACY_COMPLETED_STEPS_FILE" >&2
     return 1
   fi
 
-  while IFS= read -r legacy_step || [[ -n "$legacy_step" ]]; do
+  if ! install -m 600 /dev/null "$temporary_file"; then
+    printf '%s\n' "${MSG[common.temp_file_failed]}" >&2
+    return 1
+  fi
+
+  while IFS= read -r legacy_step; do
     [[ -n "$legacy_step" ]] || continue
 
     step_id="${RISH_LEGACY_STEP_IDS[$legacy_step]-}"
@@ -163,29 +170,27 @@ rish_migrate_completed_steps() {
       continue
     fi
 
-    if ! grep -Eq "^${step_id}[[:space:]]" "$temporary_file"; then
-      printf '%s %s\n' "$step_id" "${RISH_STEP_TITLES[$step_id]}" >>"$temporary_file" || {
-        rm -f -- "$temporary_file"
-        echo "Не удалось записать состояние шагов RISH." >&2
-        return 1
-      }
+    [[ -z "${migrated[$step_id]:-}" ]] || continue
+    if ! printf '%s %s\n' "$step_id" "${RISH_STEP_TITLES[$step_id]}" >>"$temporary_file"; then
+      rm -f -- "$temporary_file"
+      printf -- "${MSG[common.write_failed]}\n" "$temporary_file" >&2
+      return 1
     fi
-  done <"$LEGACY_COMPLETED_STEPS_FILE"
+    migrated[$step_id]=1
+  done <<< "$legacy_records"
 
   if ! mv -f -- "$temporary_file" "$COMPLETED_STEPS_FILE"; then
     rm -f -- "$temporary_file"
-    echo "Не удалось сохранить файл состояния шагов RISH." >&2
+    printf -- "${MSG[steps.save_failed]}\n" "$COMPLETED_STEPS_FILE" >&2
     return 1
   fi
 
-  echo "Список выполненных шагов RISH обновлён."
+  printf '%s\n' "${MSG[steps.migrated]}"
 
   if ((${#unknown_records[@]} > 0)); then
-    echo
-    echo "Обнаружены старые записи, которые не используются текущей версией RISH:"
+    printf '\n%s\n' "${MSG[steps.unused]}"
     printf '  %s\n' "${unknown_records[@]}"
-    echo
-    echo "Это не мешает обновлению RISH. Дополнительные действия не требуются."
+    printf '\n%s\n' "${MSG[steps.no_action]}"
   fi
 }
 
@@ -202,11 +207,13 @@ initialize_completed_steps() {
   fi
 
   if [[ "$allow_create" == "true" ]]; then
-    install -m 600 /dev/null "$COMPLETED_STEPS_FILE"
-    return
+    if ! install -m 600 /dev/null "$COMPLETED_STEPS_FILE"; then
+      printf -- "${MSG[common.file_create_failed]}\n" "$COMPLETED_STEPS_FILE" >&2
+      return 1
+    fi
+    return 0
   fi
 
-  echo "Отсутствует файл выполненных шагов RISH. Установка была выполнена неверно." >&2
-  echo "Обновление невозможно." >&2
+  printf '%s\n' "${MSG[steps.missing]}" >&2
   return 1
 }

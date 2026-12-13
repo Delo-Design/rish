@@ -155,7 +155,13 @@ EARLY_REBOOT_REASONS=()
 
 cd "${RISH_HOME}" || exit
 
-source scripts/steps.sh
+RISH_LANG=ru
+# shellcheck source=/dev/null
+source "$config_file" || exit 1
+source "${RISH_HOME}/scripts/i18n.sh" || exit 1
+rish_load_messages common || exit 1
+rish_load_messages steps || exit 1
+source scripts/steps.sh || exit 1
 if ! initialize_completed_steps true; then
   exit 1
 fi
@@ -177,11 +183,6 @@ source scripts/epel.sh
 if ! rish_initialize_split_screen; then
   exit 1
 fi
-
-RISH_LANG=ru
-# shellcheck source=/dev/null
-source "$config_file" || exit 1
-source "${RISH_HOME}/scripts/i18n.sh" || exit 1
 
 if ! check_step "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"; then
   rish_load_messages server_management || exit 1
