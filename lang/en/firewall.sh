@@ -492,6 +492,10 @@ MSG[firewall.rich.remove_rollback]='The active rule was not removed. The permane
 MSG[firewall.rich.restore_failed]='Could not verify that the permanent rule was restored.'
 MSG[firewall.rich.still_present]='The rule is still in the configuration. Check the updated list.'
 
+MSG[firewall.lookup.prompt]='IP address or subnet (Enter to go back): '
+MSG[firewall.lookup.block_address]='Block IP address %s'
+MSG[firewall.lookup.block_network]='Block subnet %s'
+MSG[firewall.lookup.save_failed]='Could not save IP information: %s'
 MSG[firewall.lookup.invalid]='Invalid IP address or CIDR range.'
 MSG[firewall.lookup.network]='Entered network'
 MSG[firewall.lookup.address]='Lookup address'

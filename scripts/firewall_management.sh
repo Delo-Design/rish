@@ -889,10 +889,11 @@ PY
 }
 
 rish_fw_ip_lookups() {
-  python3 - "$1" "$2" "$3" "${BASH_SOURCE[0]}" "${RISH_FIREWALL_TEST_MODE:-0}" "${RISH_FIREWALL_LOOKUP_BUDGET:-15}" <<'PY'
+  python3 - "$1" "$2" "$3" "${BASH_SOURCE[0]}" "${RISH_FIREWALL_TEST_MODE:-0}" \
+    "${RISH_FIREWALL_LOOKUP_BUDGET:-15}" "${MSG[firewall.lookup.save_failed]}" <<'PY'
 import ipaddress, json, math, os, signal, subprocess, sys, tempfile, time, unicodedata
 
-stats_path, output_path, cache_path, script_path, test_mode, budget_value = sys.argv[1:]
+stats_path, output_path, cache_path, script_path, test_mode, budget_value, save_failed = sys.argv[1:]
 budget = 15
 if test_mode == '1':
     try:
@@ -1020,7 +1021,7 @@ try:
         with open(cache_path, 'w', encoding='utf-8') as handle:
             json.dump(cache, handle, ensure_ascii=False)
 except OSError as error:
-    print('Не удалось сохранить сведения об IP: %s' % error, file=sys.stderr)
+    print(save_failed % error, file=sys.stderr)
     sys.exit(1)
 sys.exit(exit_status)
 PY
@@ -5049,20 +5050,23 @@ rish_fw_blocks_table() (
 
 
 rish_fw_ip_lookup_actions() (
-  local metadata address="" prefix="" choice=0 result=0
-  local -a labels=("Назад") targets=("")
-  metadata=$(mktemp) || return 1
+  local metadata address="" prefix="" label choice=0 result=0
+  local -a labels=("${MSG[common.back]}") targets=("")
+  metadata=$(mktemp) || { rish_fw_error "${MSG[common.temp_file_failed]}"; rish_fw_pause; return 1; }
   trap 'rm -f -- "$metadata"' EXIT
-  rish_fw_ip_lookup "$1" "$metadata"
+  # A valid address is still available if the registry query fails.
+  rish_fw_ip_lookup "$1" "$metadata" || true
   {
     IFS= read -r address
     IFS= read -r prefix
   } <"$metadata"
   if [[ -n "$address" ]]; then
-    labels+=("Заблокировать $address"); targets+=("$address")
+    printf -v label -- "${MSG[firewall.lookup.block_address]}" "$address"
+    labels+=("$label"); targets+=("$address")
   fi
   if [[ -n "$prefix" ]]; then
-    labels+=("Заблокировать $prefix"); targets+=("$prefix")
+    printf -v label -- "${MSG[firewall.lookup.block_network]}" "$prefix"
+    labels+=("$label"); targets+=("$prefix")
   fi
   printf '\n'
   vertical_menu current 2 0 38 default=0 "${labels[@]}" || choice=$?
@@ -5075,8 +5079,8 @@ rish_fw_ip_lookup_actions() (
 
 rish_fw_ip_lookup_menu() {
   local address
-  read -r -p "IP-адрес или подсеть (Enter — назад): " address || return 0
-  [[ -n "${address//[[:space:]]/}" ]] || return 0
+  read -r -p "${MSG[firewall.lookup.prompt]}" address || return 0
+  [[ -n "${address//[[:space:]]/}" && "$address" != $'\e' ]] || return 0
   printf '\n'
   rish_fw_ip_lookup_actions "$address"
 }

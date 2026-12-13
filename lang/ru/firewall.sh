@@ -492,6 +492,10 @@ MSG[firewall.rich.remove_rollback]='Активное правило не уда�
 MSG[firewall.rich.restore_failed]='Не удалось подтвердить восстановление сохранённого правила.'
 MSG[firewall.rich.still_present]='Правило осталось в конфигурации. Проверьте обновлённый список.'
 
+MSG[firewall.lookup.prompt]='IP-адрес или подсеть (Enter — назад): '
+MSG[firewall.lookup.block_address]='Заблокировать IP %s'
+MSG[firewall.lookup.block_network]='Заблокировать подсеть %s'
+MSG[firewall.lookup.save_failed]='Не удалось сохранить сведения об IP: %s'
 MSG[firewall.lookup.invalid]='Неверный IP-адрес или CIDR.'
 MSG[firewall.lookup.network]='Введённая сеть'
 MSG[firewall.lookup.address]='Адрес поиска'
