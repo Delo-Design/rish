@@ -2,13 +2,29 @@
 
 RISH_HOME="${RISH_HOME:-/root/rish}"
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-WHITE='\033[0m'
-YELLOW='\033[0;33m'
+GREEN=$'\033[0;32m'
+RED=$'\033[0;31m'
+WHITE=$'\033[0m'
+YELLOW=$'\033[0;33m'
 
-source "${RISH_HOME}/windows.sh"
-source "${RISH_HOME}/php_helpers.sh"
+RISH_LANG=ru
+if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
+  RISH_LANG="$(source "$RISH_HOME/rish_config.sh" >/dev/null && printf '%s' "$RISH_LANG")" || exit 1
+fi
+source "$RISH_HOME/scripts/i18n.sh" || exit 1
+for section in common update apache package_updates; do
+  rish_load_messages "$section" || exit 1
+done
+source "$RISH_HOME/windows.sh" || exit 1
+source "$RISH_HOME/php_helpers.sh" || exit 1
+
+PrintMessage() {
+  printf -- "${MSG[$1]}\n" "${@:2}"
+}
+
+printf -v PHP_TITLE -- "${MSG[update.check_package]}" PHP
+printf -v APACHE_TITLE -- "${MSG[update.check_package]}" Apache
+printf -v MARIADB_TITLE -- "${MSG[update.check_package]}" MariaDB
 
 PACKAGE_UPDATES_INSTALLED=0
 PACKAGE_UPDATES=()
@@ -42,7 +58,7 @@ PrintPackageUpdates() {
       version_main="${package_version%%.el*}"
       version_suffix="${package_version#"$version_main"}"
     fi
-    printf '  %s %b%s%b%s %s\n' "$package_name" "$GREEN" "$version_main" "$WHITE" "$version_suffix" "$package_repo"
+    printf '  %s %s%s %s\n' "$package_name" "$GREEN$version_main$WHITE" "$version_suffix" "$package_repo"
   done
 }
 
@@ -55,51 +71,54 @@ CheckApacheConfig() {
   printf '%s\n' "$configtest_output"
 
   if grep -q 'AH01882' <<< "$configtest_output"; then
-    echo -e "${RED}mod_ssl${WHITE} собран для другой версии OpenSSL."
+    PrintMessage packages.apache.ssl "${RED}mod_ssl$WHITE"
     return 1
   fi
 
   if ((configtest_status != 0)); then
-    echo -e "Конфигурация Apache содержит ${RED}ошибки${WHITE}."
+    PrintMessage packages.apache.invalid "$RED" "$WHITE"
     return 1
   fi
 }
 
 ReportServicesNeedingRestart() {
   local services_output
+  local service_name
   local diagnostics_output
   local diagnostics_file
   local status
 
   if ! command -v needs-restarting >/dev/null 2>&1; then
     echo
-    echo -e "${YELLOW}Не удалось проверить другие службы:${WHITE} needs-restarting не найден."
+    PrintMessage common.command_missing "${YELLOW}needs-restarting$WHITE"
+    PrintMessage packages.services.failed
     return 0
   fi
 
   if ! diagnostics_file="$(mktemp /tmp/rish-needs-restarting.XXXXXX)"; then
     echo
-    echo -e "Не удалось проверить другие службы: ${YELLOW}не удалось создать временный файл${WHITE}."
+    PrintMessage common.temp_file_failed
+    PrintMessage packages.services.failed
     return 0
   fi
 
   services_output="$(needs-restarting -s 2>"$diagnostics_file")"
   status=$?
-  diagnostics_output="$(cat "$diagnostics_file")"
+  diagnostics_output="$(cat "$diagnostics_file")" || status=1
   rm -f "$diagnostics_file"
 
   if [[ -n "$diagnostics_output" ]]; then
     echo
-    echo -e "Диагностические сообщения ${YELLOW}needs-restarting${WHITE}:"
+    PrintMessage packages.services.diagnostics "${YELLOW}needs-restarting$WHITE"
     printf '%s\n' "$diagnostics_output"
     if ((status == 0)); then
-      echo "Результат проверки может быть неполным."
+      PrintMessage packages.services.incomplete "${YELLOW}needs-restarting -s$WHITE"
     fi
   fi
 
   if ((status != 0)); then
     echo
-    echo -e "${YELLOW}Не удалось определить службы, которым требуется перезапуск.${WHITE}"
+    PrintMessage packages.services.failed
     if [[ -n "$services_output" ]]; then
       printf '%s\n' "$services_output"
     fi
@@ -109,19 +128,19 @@ ReportServicesNeedingRestart() {
   if [[ -z "$services_output" ]]; then
     echo
     if [[ -n "$diagnostics_output" ]]; then
-      echo "needs-restarting не сообщил о службах, требующих перезапуска."
+      PrintMessage packages.services.empty needs-restarting
     else
-      echo "Других служб, требующих перезапуска, не обнаружено."
+      PrintMessage packages.services.none
     fi
     return 0
   fi
 
   echo
-  echo -e "${YELLOW}Обнаружены службы, которым требуется перезапуск:${WHITE}"
+  PrintMessage packages.services.restart
   while IFS= read -r service_name; do
-    [[ -n "$service_name" ]] && printf '  %s\n' "$service_name"
+    [[ -n "$service_name" ]] && printf '  %s\n' "$YELLOW$service_name$WHITE"
   done <<< "$services_output"
-  echo "Перезапустите их в подходящее время."
+  PrintMessage packages.services.later
 }
 
 ReportRebootRequired() {
@@ -130,17 +149,18 @@ ReportRebootRequired() {
   local diagnostics_file
   local status
   local reboot_result="unknown"
+  local unknown="$YELLOW${MSG[common.undetermined]}$WHITE"
 
   echo
   if ! command -v needs-restarting >/dev/null 2>&1; then
-    echo "needs-restarting не найден."
-    echo -e "Перезагрузка сервера: ${YELLOW}не удалось определить${WHITE}."
+    PrintMessage common.command_missing "${YELLOW}needs-restarting$WHITE"
+    PrintMessage packages.reboot.unknown "$unknown"
     return 0
   fi
 
   if ! diagnostics_file="$(mktemp /tmp/rish-reboot-check.XXXXXX)"; then
-    echo "Не удалось создать временный файл для проверки необходимости перезагрузки."
-    echo -e "Перезагрузка сервера: ${YELLOW}не удалось определить${WHITE}."
+    PrintMessage common.temp_file_failed
+    PrintMessage packages.reboot.unknown "$unknown"
     return 0
   fi
 
@@ -148,8 +168,8 @@ ReportRebootRequired() {
   status=$?
   if ! diagnostics_output="$(cat "$diagnostics_file")"; then
     rm -f "$diagnostics_file"
-    echo "Не удалось прочитать диагностику проверки необходимости перезагрузки."
-    echo -e "Перезагрузка сервера: ${YELLOW}не удалось определить${WHITE}."
+    PrintMessage packages.reboot.read_failed
+    PrintMessage packages.reboot.unknown "$unknown"
     return 0
   fi
   rm -f "$diagnostics_file"
@@ -169,16 +189,16 @@ ReportRebootRequired() {
 
   case "$reboot_result" in
     not_required)
-      echo -e "Перезагрузка сервера: ${GREEN}не требуется${WHITE}."
+      PrintMessage packages.reboot.no "$GREEN" "$WHITE"
       ;;
     required)
-      echo -e "Перезагрузка сервера: ${YELLOW}требуется${WHITE} для применения обновлений."
+      PrintMessage packages.reboot.yes "$YELLOW" "$WHITE"
       ;;
     *)
-      echo -e "Диагностические сообщения ${YELLOW}needs-restarting -r${WHITE} (код завершения: ${status}):"
+      PrintMessage packages.reboot.diagnostics "${YELLOW}needs-restarting -r$WHITE" "$status"
       [[ -z "$reboot_output" ]] || printf '%s\n' "$reboot_output"
       [[ -z "$diagnostics_output" ]] || printf '%s\n' "$diagnostics_output"
-      echo -e "Перезагрузка сервера: ${YELLOW}не удалось определить${WHITE}."
+      PrintMessage packages.reboot.unknown "$unknown"
       ;;
   esac
   return 0
@@ -189,18 +209,18 @@ ReportKernelBootSelection() {
 
   echo
   running_kernel="$(uname -r 2>/dev/null)"
-  printf 'Запущенное ядро: %s\n' "${running_kernel:-не удалось определить}"
+  PrintMessage common.kernel_running "${running_kernel:-${MSG[common.undetermined]}}"
 
   if default_kernel="$(grubby --default-kernel 2>/dev/null)" && [[ "$default_kernel" == /boot/vmlinuz-?* ]]; then
-    printf 'Ядро по умолчанию: %s\n' "${default_kernel#/boot/vmlinuz-}"
+    PrintMessage common.kernel_default "${default_kernel#/boot/vmlinuz-}"
   else
-    printf 'Ядро по умолчанию: %s\n' 'не удалось определить'
+    PrintMessage common.kernel_default "${MSG[common.undetermined]}"
   fi
 
   if grub_environment="$(grub2-editenv - list 2>/dev/null)"; then
     next_entry="$(sed -n 's/^next_entry=//p' <<< "$grub_environment")"
     if [[ -n "$next_entry" ]]; then
-      printf 'Для следующей загрузки задана разовая запись GRUB: %s\n' "$next_entry"
+      PrintMessage packages.kernel.once "$next_entry"
     fi
   fi
 }
@@ -211,46 +231,46 @@ FindPackageUpdates() {
   local -a packages=("$@")
   local check_output
   local check_output_file
-  local status
+  local -a statuses
 
   PACKAGE_UPDATES=()
 
+  printf '\n%s\n' "$GREEN$title$WHITE"
   if [[ "${#packages[@]}" -eq 0 ]]; then
-    echo -e "${YELLOW}Не найдены установленные пакеты для проверки: ${title}.${WHITE}"
+    PrintMessage packages.no_packages
     return 0
   fi
 
-  echo
-  echo -e "${GREEN}${title}${WHITE}"
-  echo "Проверяем доступные обновления..."
+  PrintMessage packages.checking
 
-  check_output_file="$(mktemp /tmp/rish-package-update.XXXXXX)" || return 1
+  if ! check_output_file="$(mktemp /tmp/rish-package-update.XXXXXX)"; then
+    PrintMessage common.temp_file_failed
+    return 1
+  fi
   dnf check-update "${packages[@]}" 2>&1 \
     | tee "$check_output_file" \
     | awk 'NF == 0 || ! /^[[:alnum:]_.:+-]+\.[[:alnum:]_]+[[:space:]]/ {print}'
-  status=${PIPESTATUS[0]}
-  check_output="$(cat "$check_output_file")"
+  statuses=("${PIPESTATUS[@]}")
+  if ((statuses[1] || statuses[2] || (statuses[0] != 0 && statuses[0] != 100))) \
+    || ! check_output="$(cat "$check_output_file")"; then
+    rm -f "$check_output_file"
+    PrintMessage packages.check_failed
+    return 1
+  fi
   rm -f "$check_output_file"
-  mapfile -t PACKAGE_UPDATES < <(printf '%s\n' "$check_output" | awk '/^[[:alnum:]_.:+-]+\.[[:alnum:]_]+[[:space:]]/ {print $1 " " $2 " " $3}')
-
-  if [[ "$status" -eq 0 ]]; then
-    PACKAGE_UPDATES=()
-    echo "Обновлений нет."
+  if ((statuses[0] == 0)); then
+    PrintMessage packages.none
     return 0
   fi
 
-  if [[ "$status" -ne 100 ]]; then
-    echo -e "${RED}Не удалось проверить обновления.${WHITE}"
+  mapfile -t PACKAGE_UPDATES < <(awk 'NF >= 3 && /^[[:alnum:]_.:+-]+\.[[:alnum:]_]+[[:space:]]/ {print $1 " " $2 " " $3}' <<< "$check_output")
+  if [[ "${#PACKAGE_UPDATES[@]}" -eq 0 ]]; then
+    PrintMessage packages.unreadable
     return 1
   fi
 
-  if [[ "${#PACKAGE_UPDATES[@]}" -eq 0 ]]; then
-    echo "Обновлений нет."
-    return 0
-  fi
-
   echo
-  echo "Доступны обновления:"
+  PrintMessage packages.available
   PrintPackageUpdates "${PACKAGE_UPDATES[@]}"
 }
 
@@ -264,55 +284,53 @@ CheckPackageUpdates() {
   [[ "${#PACKAGE_UPDATES[@]}" -gt 0 ]] || return 0
 
   echo
-  echo "Установить найденные обновления?"
-  vertical_menu "current" 2 0 5 "Да" "Нет"
-  if [[ "$?" -ne 0 ]]; then
-    echo "Обновление отменено."
+  PrintMessage packages.confirm
+  if ! vertical_menu "current" 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+    PrintMessage packages.cancelled
     return 0
   fi
 
   echo
-  echo "Устанавливаем обновления..."
+  PrintMessage packages.installing
   if dnf update -y "${packages[@]}"; then
     PACKAGE_UPDATES_INSTALLED=1
     echo
-    echo -e "Обновление ${GREEN}завершено${WHITE}."
-    echo "Запускаем проверку и восстановление настроек RISH."
+    PrintMessage packages.complete "$GREEN" "$WHITE"
+    PrintMessage packages.fix
     if ! bash "${RISH_HOME}/rish_check.sh" fix; then
-      echo -e "Проверка и восстановление настроек RISH завершились с ${YELLOW}ошибкой${WHITE}."
+      PrintMessage packages.fix_failed "$YELLOW" "$WHITE"
     fi
     return 0
   else
-    echo -e "Обновление завершилось с ${RED}ошибкой${WHITE}."
+    PrintMessage packages.failed "$RED" "$WHITE"
     return 1
   fi
 }
 
 PromptApacheRestart() {
   echo
-  echo -e "Обновления ${GREEN}Apache${WHITE} установлены."
-  echo "Для применения обновлений нужен полный перезапуск Apache."
-  echo "Это не быстрый reload: активные соединения могут быть прерваны."
-  echo "Перезапустить Apache сейчас?"
-  vertical_menu "current" 2 0 5 "Да" "Нет"
-  if [[ "$?" -ne 0 ]]; then
-    echo -e "Apache не перезапущен. ${YELLOW}Рекомендуется${WHITE} сделать это позже."
+  PrintMessage packages.apache.installed "${GREEN}Apache$WHITE"
+  PrintMessage packages.apache.restart
+  PrintMessage packages.apache.warning
+  PrintMessage packages.apache.confirm
+  if ! vertical_menu "current" 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+    PrintMessage packages.apache.deferred
     return 0
   fi
 
   echo
-  echo -e "Проверяем конфигурацию Apache: ${GREEN}apachectl configtest${WHITE}"
+  PrintMessage packages.apache.check "${GREEN}apachectl configtest$WHITE"
   if ! CheckApacheConfig; then
-    echo "Перезапуск Apache отменен."
+    PrintMessage apache.restart.config_error
     return 1
   fi
 
-  echo "Полный перезапуск может оказаться долгим - до минуты или более."
-  echo -e "Перезапускаем Apache: ${GREEN}systemctl restart httpd${WHITE}"
+  PrintMessage apache.restart.starting
+  PrintMessage packages.apache.restarting "${GREEN}systemctl restart httpd$WHITE"
   if systemctl restart httpd; then
-    echo -e "Apache ${GREEN}перезапущен${WHITE}."
+    PrintMessage apache.restart.success "${GREEN}Apache$WHITE"
   else
-    echo -e "Не удалось перезапустить ${RED}Apache${WHITE}."
+    PrintMessage apache.restart.failed
     return 1
   fi
 }
@@ -322,7 +340,7 @@ GetPhpUpdatePackages() {
   local installed_packages php_version
 
   if ! installed_packages="$(rpm -qa --qf '%{NAME}\n')"; then
-    echo "Не удалось получить список установленных пакетов PHP." >&2
+    PrintMessage packages.list_failed PHP >&2
     return 1
   fi
 
@@ -342,13 +360,13 @@ CheckPhpUpdates() {
   local -a packages=()
 
   GetPhpUpdatePackages packages || return "$?"
-  CheckPackageUpdates "Проверка обновлений PHP" "${packages[@]}"
+  CheckPackageUpdates "$PHP_TITLE" "${packages[@]}"
 }
 
 CheckApacheUpdates() {
   local restart_status=0
 
-  CheckPackageUpdates "Проверка обновлений Apache" "${APACHE_UPDATE_PACKAGES[@]}" || return 1
+  CheckPackageUpdates "$APACHE_TITLE" "${APACHE_UPDATE_PACKAGES[@]}" || return 1
   if [[ "$PACKAGE_UPDATES_INSTALLED" -eq 1 ]]; then
     if ! PromptApacheRestart; then
       restart_status=1
@@ -371,7 +389,8 @@ ReportCriticalComponentUpdates() {
   done <<< "$critical_packages"
 
   if ((${#matches[@]})); then
-    printf '\nУстановите эти критические обновления через пункт «%s».\n' "$menu_item"
+    echo
+    PrintMessage packages.critical.component "$menu_item"
     printf '  %s\n' "${matches[@]}"
   fi
 }
@@ -380,7 +399,10 @@ ReadCriticalAdvisories() (
   local transcript_file
   local -a statuses
 
-  transcript_file="$(mktemp /tmp/rish-critical-advisories.XXXXXX)" || exit 1
+  if ! transcript_file="$(mktemp /tmp/rish-critical-advisories.XXXXXX)"; then
+    PrintMessage common.temp_file_failed >&2
+    exit 1
+  fi
   trap 'rm -f -- "$transcript_file"' EXIT
 
   LC_ALL=C LANGUAGE=C dnf --refresh --color=never --debuglevel=2 --errorlevel=3 \
@@ -389,7 +411,7 @@ ReadCriticalAdvisories() (
   statuses=("${PIPESTATUS[@]}")
 
   if grep -Fq 'Ignoring repositories:' "$transcript_file"; then
-    echo "Проверка критических обновлений неполная. Подсказки по пропущенным репозиториям недоступны." >&2
+    PrintMessage packages.critical.incomplete >&2
   fi
   ((statuses[0] == 0)) || exit "${statuses[0]}"
   ((statuses[1] == 0)) || exit "${statuses[1]}"
@@ -401,7 +423,7 @@ CheckCriticalUpdates() {
   local -a php_packages=() exclusions=()
 
   echo
-  echo "Проверяем бюллетени Critical в подключённых репозиториях..."
+  PrintMessage packages.critical.check
   GetPhpUpdatePackages php_packages || return "$?"
   advisories="$(ReadCriticalAdvisories)" || return "$?"
   # Приглашение DNF может оказаться на той же строке, что и первый бюллетень.
@@ -410,16 +432,16 @@ CheckCriticalUpdates() {
     if (sub(/-[^-]+-[^-]+$/, "", package) && !seen[package]++) print package
   }' <<< "$advisories")" || return "$?"
 
-  ReportCriticalComponentUpdates "Проверка обновлений PHP" "$critical_packages" "${php_packages[@]}"
-  ReportCriticalComponentUpdates "Проверка обновлений Apache" "$critical_packages" "${APACHE_UPDATE_PACKAGES[@]}"
-  ReportCriticalComponentUpdates "Проверка обновлений MariaDB" "$critical_packages" "${MARIADB_UPDATE_PACKAGES[@]}"
+  ReportCriticalComponentUpdates "$PHP_TITLE" "$critical_packages" "${php_packages[@]}"
+  ReportCriticalComponentUpdates "$APACHE_TITLE" "$critical_packages" "${APACHE_UPDATE_PACKAGES[@]}"
+  ReportCriticalComponentUpdates "$MARIADB_TITLE" "$critical_packages" "${MARIADB_UPDATE_PACKAGES[@]}"
 
   for pattern in "${php_packages[@]}" "${APACHE_UPDATE_PACKAGES[@]}" "${MARIADB_UPDATE_PACKAGES[@]}"; do
     exclusions+=("--exclude=$pattern")
   done
 
   echo
-  echo "Если DNF укажет на исключённую зависимость, обновите её через пункт PHP, Apache (включая OpenSSL) или MariaDB."
+  PrintMessage packages.critical.dependency
   dnf upgrade-minimal --sec-severity=Critical \
     --setopt=disable_excludes= --setopt=assumeyes=False --setopt=assumeno=False --setopt=defaultyes=False \
     "${exclusions[@]}" || return "$?"
@@ -435,13 +457,13 @@ ReadMariaDbVersion() {
   local sql_check
 
   if ! result="$(mariadb --protocol=socket -uroot --connect-timeout=5 -NBe 'SELECT VERSION(); SELECT 1;')"; then
-    echo "Не удалось выполнить проверочный SQL-запрос к MariaDB." >&2
+    PrintMessage packages.db.sql_failed >&2
     return 1
   fi
   version="${result%%$'\n'*}"
   sql_check="${result#*$'\n'}"
   if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ || "$sql_check" != "1" ]]; then
-    echo "MariaDB вернула неожиданный результат проверочного SQL-запроса." >&2
+    PrintMessage packages.db.sql_unexpected >&2
     return 1
   fi
   printf '%s\n' "$version"
@@ -451,33 +473,33 @@ StartMariaDbAfterUpdate() {
   local expected_branch="$1"
   local version
 
-  echo "Запускаем MariaDB..."
+  PrintMessage common.service_starting MariaDB
   if ! systemctl start mariadb || ! systemctl is-active --quiet mariadb; then
-    echo -e "Не удалось запустить ${RED}MariaDB${WHITE}."
-    echo "Проверьте состояние: systemctl status mariadb --no-pager -l"
+    PrintMessage common.service_start_failed "${RED}MariaDB${WHITE}"
+    PrintMessage common.check_status 'systemctl status mariadb --no-pager -l'
     return 1
   fi
   if ! version="$(ReadMariaDbVersion)"; then
-    echo -e "Служба MariaDB активна, но SQL-проверка завершилась с ${RED}ошибкой${WHITE}."
+    PrintMessage packages.db.sql_error "$RED" "$WHITE"
     return 1
   fi
   if [[ "$version" != "$expected_branch".* ]]; then
-    echo "Работающий сервер ${version} не соответствует ожидаемой ветке ${expected_branch}."
+    PrintMessage packages.db.unexpected_version "$version" "$expected_branch"
     return 1
   fi
-  echo -e "MariaDB ${GREEN}${version}${WHITE} работает; SQL-проверка пройдена."
+  PrintMessage packages.db.running "${GREEN}${version}${WHITE}"
 }
 
 StartApacheAfterMariaDbUpdate() {
-  echo "Проверяем конфигурацию Apache перед запуском..."
+  PrintMessage packages.db.apache_config_check
   CheckApacheConfig || return 1
-  echo "Запускаем Apache..."
+  PrintMessage common.service_starting Apache
   if ! systemctl start httpd || ! systemctl is-active --quiet httpd; then
-    echo -e "Не удалось запустить ${RED}Apache${WHITE}."
-    echo "Проверьте состояние: systemctl status httpd --no-pager -l"
+    PrintMessage common.service_start_failed "${RED}Apache${WHITE}"
+    PrintMessage common.check_status 'systemctl status httpd --no-pager -l'
     return 1
   fi
-  echo -e "Apache ${GREEN}запущен${WHITE}."
+  PrintMessage packages.db.apache_started "$GREEN" "$WHITE"
 }
 
 CheckMariaDbPackageBranch() {
@@ -488,13 +510,13 @@ CheckMariaDbPackageBranch() {
 
   [[ "$package_name" == MariaDB-* ]] || return 0
   if [[ ! "$package_version" =~ ^([0-9]+\.[0-9]+)\.[0-9]+ ]]; then
-    echo "Не удалось определить ветку кандидата ${package_name}: ${package_version}."
+    PrintMessage packages.db.candidate_unknown "$package_name" "$package_version"
     return 1
   fi
   candidate_branch="${BASH_REMATCH[1]}"
   if [[ "$candidate_branch" != "$expected_branch" ]]; then
-    echo -e "Обновление ${RED}отменено${WHITE}: кандидат ${package_name} ${YELLOW}${package_version}${WHITE} относится к ветке ${YELLOW}${candidate_branch}${WHITE}."
-    echo -e "Текущая ветка MariaDB: ${GREEN}${expected_branch}${WHITE}."
+    PrintMessage packages.db.candidate_mismatch "$RED" "$WHITE" "$package_name" "${YELLOW}${package_version}${WHITE}" "${YELLOW}${candidate_branch}${WHITE}"
+    PrintMessage packages.db.current_branch "${GREEN}${expected_branch}${WHITE}"
     return 1
   fi
 }
@@ -530,14 +552,14 @@ CheckMariaDbUpdates() (
   RestoreMariaDbOnExit() {
     status=$?
     if ((restart_required || apache_restart_required)); then
-      echo "Пытаемся восстановить работу служб после незавершённого обновления."
+      PrintMessage packages.db.restore_services
       if StartMariaDbAfterUpdate "$installed_branch"; then
         if ((apache_restart_required)); then
           if ! StartApacheAfterMariaDbUpdate && ((status == 0)); then status=1; fi
         fi
       else
         if ((apache_restart_required)); then
-          echo "Apache оставлен остановленным: работоспособность MariaDB не подтверждена."
+          PrintMessage packages.db.apache_left_stopped
         fi
         ((status != 0)) || status=1
       fi
@@ -551,7 +573,7 @@ CheckMariaDbUpdates() (
   trap 'exit 129' HUP
 
   if ! installed_output="$(rpm -qa --qf '%{NAME}.%{ARCH} %{VERSION}\n')"; then
-    echo "Не удалось получить список установленных пакетов MariaDB."
+    PrintMessage packages.list_failed MariaDB
     return 1
   fi
   while read -r package_name package_version; do
@@ -564,23 +586,23 @@ CheckMariaDbUpdates() (
   done <<< "$installed_output"
 
   if [[ -z "$installed_version" ]]; then
-    echo "Установленный пакет MariaDB-server не найден."
+    PrintMessage packages.db.server_missing
     return 1
   fi
   if [[ ! "$installed_version" =~ ^([0-9]+\.[0-9]+)\.[0-9]+ ]]; then
-    echo "Не удалось определить ветку установленной MariaDB: ${installed_version}."
+    PrintMessage packages.db.branch_unknown "$installed_version"
     return 1
   fi
   installed_branch="${BASH_REMATCH[1]}"
-  echo -e "Установлена MariaDB ${GREEN}${installed_version}${WHITE}, ветка ${GREEN}${installed_branch}${WHITE}."
+  PrintMessage packages.db.installed "${GREEN}${installed_version}${WHITE}" "${GREEN}${installed_branch}${WHITE}"
 
-  FindPackageUpdates "Проверка обновлений MariaDB" "${packages[@]}" || return 1
+  FindPackageUpdates "$MARIADB_TITLE" "${packages[@]}" || return 1
   [[ "${#PACKAGE_UPDATES[@]}" -gt 0 ]] || return 0
 
   for update_line in "${PACKAGE_UPDATES[@]}"; do
     read -r package_name package_version package_repo <<< "$update_line"
     if ! PackageMatchesPattern "${package_name%.*}" "${MARIADB_UPDATE_PACKAGES[@]}"; then
-      echo "Обнаружен неожиданный пакет ${package_name}; обновление отменено."
+      PrintMessage packages.db.unexpected_package "$package_name"
       return 1
     fi
     CheckMariaDbPackageBranch "$installed_branch" "$package_name" "$package_version" || return 1
@@ -595,38 +617,37 @@ CheckMariaDbUpdates() (
   done
 
   if ! systemctl is-active --quiet mariadb || ! running_version="$(ReadMariaDbVersion)"; then
-    echo "Перед обновлением MariaDB должна работать и быть доступна через локальный SQL-клиент."
+    PrintMessage packages.db.sql_required
     return 1
   fi
   if [[ ! "$running_version" =~ ^([0-9]+\.[0-9]+)\. || "${BASH_REMATCH[1]}" != "$installed_branch" ]]; then
-    echo "Ветка работающего сервера ${running_version} отличается от ветки пакетов ${installed_branch}; обновление отменено."
+    PrintMessage packages.db.running_mismatch "$running_version" "$installed_branch"
     return 1
   fi
 
   echo
   if [[ -n "$target_version" ]]; then
-    echo -e "Обновление MariaDB: ${GREEN}${installed_version}${WHITE} → ${GREEN}${target_version}${WHITE}"
+    PrintMessage packages.db.versions "${GREEN}${installed_version}${WHITE}" "${GREEN}${target_version}${WHITE}"
   else
-    echo -e "MariaDB-server: ${GREEN}${installed_version}${WHITE} (версия не изменится)"
-    echo "Обновляются сопутствующие пакеты."
+    PrintMessage packages.db.unchanged "${GREEN}${installed_version}${WHITE}"
+    PrintMessage packages.db.related_packages
   fi
-  echo -e "Ветка: ${GREEN}${installed_branch}${WHITE}"
+  PrintMessage packages.db.branch "${GREEN}${installed_branch}${WHITE}"
   echo
-  echo "Резервная копия баз"
-  echo "  Перед обновлением нужна свежая копия всех баз данных."
+  PrintMessage packages.db.backup
+  PrintMessage packages.db.backup_required
   echo
-  echo "Копии конфигурации"
-  echo -e "  ${YELLOW}/etc/my.cnf.bak${WHITE}"
-  echo -e "  ${YELLOW}/etc/my.cnf.d/*.cnf.bak${WHITE}"
-  echo -e "  Существующие .bak будут ${YELLOW}перезаписаны${WHITE}."
+  PrintMessage packages.db.config_backups
+  printf '  %s\n' "${YELLOW}/etc/my.cnf.bak${WHITE}" "${YELLOW}/etc/my.cnf.d/*.cnf.bak${WHITE}"
+  PrintMessage packages.db.overwrite "$YELLOW" "$WHITE"
   echo
-  echo "На время обновления"
-  echo "  MariaDB и работающий Apache будут остановлены."
-  echo -e "  Сайты будут временно ${YELLOW}недоступны${WHITE}."
+  PrintMessage packages.db.downtime
+  PrintMessage packages.db.will_stop
+  PrintMessage packages.db.sites_offline "$YELLOW" "$WHITE"
   echo
-  echo "Установить обновления?"
-  if ! vertical_menu "current" 2 0 5 default=1 "Да" "Нет"; then
-    echo "Обновление отменено."
+  PrintMessage packages.confirm
+  if ! vertical_menu "current" 2 0 5 default=1 "${MSG[common.yes]}" "${MSG[common.no]}"; then
+    PrintMessage packages.cancelled
     return 0
   fi
 
@@ -635,35 +656,40 @@ CheckMariaDbUpdates() (
     if [[ -f "$config_path" ]]; then
       config_paths+=("$config_path")
     elif [[ -e "$config_path" || -L "$config_path" ]]; then
-      echo -e "Не удалось прочитать конфигурационный файл ${YELLOW}${config_path}${WHITE}; обновление отменено."
+      PrintMessage common.config_read_failed "${YELLOW}${config_path}${WHITE}"
+      PrintMessage packages.cancelled
       return 1
     fi
   done
   if [[ "${#config_paths[@]}" -eq 0 ]]; then
-    echo "Конфигурационные файлы MariaDB не найдены; обновление отменено."
+    PrintMessage packages.db.config_missing
     return 1
   fi
   for config_path in "${config_paths[@]}"; do
     if ! cp -aL --remove-destination --no-target-directory -- "$config_path" "${config_path}.bak"; then
-      echo -e "Не удалось сохранить ${YELLOW}${config_path}.bak${WHITE}; обновление отменено."
+      PrintMessage common.write_failed "${YELLOW}${config_path}.bak${WHITE}"
+      PrintMessage packages.cancelled
       return 1
     fi
-    echo -e "Конфигурация сохранена: ${GREEN}${config_path}.bak${WHITE}."
+    PrintMessage packages.db.saved "${GREEN}${config_path}.bak${WHITE}"
   done
 
-  download_dir="$(mktemp -d /tmp/rish-mariadb-packages.XXXXXX)" || return 1
-  echo "Загружаем пакеты перед остановкой MariaDB..."
+  if ! download_dir="$(mktemp -d /tmp/rish-mariadb-packages.XXXXXX)"; then
+    PrintMessage common.temp_dir_failed
+    return 1
+  fi
+  PrintMessage packages.db.download
   if ! dnf update --downloadonly --destdir="$download_dir" -y --best --setopt=obsoletes=False --setopt=strict=True "${update_packages[@]}"; then
-    echo "Не удалось подготовить пакеты; MariaDB продолжает работать."
+    PrintMessage packages.db.download_failed
     return 1
   fi
   package_files=("$download_dir/"*.rpm)
   if [[ "${#package_files[@]}" -eq 0 ]]; then
-    echo "Не найдены подготовленные RPM-пакеты; обновление отменено."
+    PrintMessage packages.db.rpm_missing
     return 1
   fi
   if ! downloaded_output="$(rpm -qp --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH}\n' "${package_files[@]}")"; then
-    echo "Не удалось проверить подготовленные RPM-пакеты; обновление отменено."
+    PrintMessage packages.db.rpm_check_failed
     return 1
   fi
   while read -r package_name package_version package_arch; do
@@ -673,54 +699,54 @@ CheckMariaDbUpdates() (
   # Успех DNF не гарантирует, что отсутствующие точные версии не были пропущены.
   for expected_package in "${update_packages[@]}"; do
     if [[ -z "${prepared_packages[$expected_package]:-}" ]]; then
-      echo -e "Не подготовлен выбранный пакет: ${YELLOW}${expected_package}${WHITE}."
-      echo "Обновление отменено; MariaDB продолжает работать."
+      PrintMessage packages.db.package_missing "${YELLOW}${expected_package}${WHITE}"
+      PrintMessage packages.db.still_running
       return 1
     fi
   done
 
   if systemctl is-active --quiet httpd; then
     echo
-    echo "Проверка Apache"
+    PrintMessage packages.db.apache_check
     if apache_config_output="$(CheckApacheConfig)"; then
       while IFS= read -r config_line; do
         [[ -z "$config_line" || "$config_line" == "Syntax OK" ]] || printf '  %s\n' "$config_line"
       done <<< "$apache_config_output"
-      echo -e "  Конфигурация: ${GREEN}OK${WHITE}"
+      PrintMessage packages.db.configuration "${GREEN}OK${WHITE}"
     else
-      echo -e "  Конфигурация: ${RED}ошибка${WHITE}"
+      PrintMessage packages.db.configuration "${RED}${MSG[common.error]}${WHITE}"
       printf '%s\n' "$apache_config_output"
       return 1
     fi
     echo
-    echo "Остановка служб"
+    PrintMessage packages.db.stopping
     apache_restart_required=1
     printf '  Apache:  '
     if ! systemctl stop httpd || systemctl is-active --quiet httpd; then
-      echo -e "${RED}ошибка остановки${WHITE}"
-      echo "Не удалось подтвердить остановку Apache; обновление MariaDB отменено."
+      printf '%s\n' "${RED}${MSG[packages.db.stop_failed]}${WHITE}"
+      PrintMessage packages.db.stop_unconfirmed Apache
       return 1
     fi
-    echo -e "${YELLOW}остановлен${WHITE}"
+    printf '%s\n' "${YELLOW}${MSG[apache.state.inactive]}${WHITE}"
   else
     echo
-    echo "Остановка служб"
-    echo "  Apache:  не запущен"
+    PrintMessage packages.db.stopping
+    printf '  Apache:  %s\n' "${MSG[common.not_running]}"
   fi
   restart_required=1
   printf '  MariaDB: '
   if ! systemctl stop mariadb || systemctl is-active --quiet mariadb; then
-    echo -e "${RED}ошибка остановки${WHITE}"
-    echo "Не удалось подтвердить остановку MariaDB; установка пакетов отменена."
+    printf '%s\n' "${RED}${MSG[packages.db.stop_failed]}${WHITE}"
+    PrintMessage packages.db.stop_unconfirmed MariaDB
     return 1
   fi
-  echo -e "${YELLOW}остановлена${WHITE}"
+  printf '%s\n' "${YELLOW}${MSG[packages.db.mariadb_stopped]}${WHITE}"
   echo
-  echo "Установка обновлений MariaDB"
+  PrintMessage packages.db.install
   echo
   # Репозитории отключены: в транзакцию входят только проверенные RPM и установленные зависимости.
   if ! dnf --disablerepo='*' upgrade -y --best --setopt=obsoletes=False --setopt=strict=True --setopt=localpkg_gpgcheck=True "${package_files[@]}"; then
-    echo -e "Обновление пакетов завершилось с ${RED}ошибкой${WHITE}."
+    PrintMessage packages.failed "$RED" "$WHITE"
     return 1
   fi
   StartMariaDbAfterUpdate "$installed_branch" || return 1
@@ -729,7 +755,7 @@ CheckMariaDbUpdates() (
     StartApacheAfterMariaDbUpdate || return 1
     apache_restart_required=0
   fi
-  echo -e "Обновление MariaDB ${GREEN}завершено${WHITE}."
+  PrintMessage packages.db.complete "$GREEN" "$WHITE"
 )
 
 case "${1:-}" in
@@ -746,7 +772,7 @@ case "${1:-}" in
     CheckCriticalUpdates
     ;;
   *)
-    echo "Использование: $0 php|apache|mariadb|critical"
+    printf '%s: %s php|apache|mariadb|critical\n' "${MSG[common.usage]}" "$0"
     exit 1
     ;;
 esac
