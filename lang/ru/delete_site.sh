@@ -15,6 +15,7 @@ MSG[delete_site.lock_open]='Не удалось открыть файл блок
 MSG[delete_site.lock_busy]='Сейчас выполняется синхронизация сертификатов Selectel. Повторите удаление позже.'
 MSG[delete_site.move_failed]='Не удалось временно переместить vhost Apache %s.'
 MSG[delete_site.disabled]='Конфигурации сайта %s временно отключены.'
+MSG[delete_site.configs_removed]='Конфигурации сайта %s удалены.'
 MSG[delete_site.restored]='Конфигурации Apache для сайта %s восстановлены.'
 MSG[delete_site.restore_failed]='Не все конфигурации Apache восстановлены. Проверьте файлы в %s.'
 MSG[delete_site.aborted]='Удаление сайта прервано.'

@@ -398,6 +398,7 @@ if [[ -n "$certbot_certificate_file" ]] &&
   fi
 fi
 
+vhosts_removed=0
 if ((selectel_cleanup_failed == 1)); then
   for vhost_file in "$vhost_backup_dir"/*; do
     [[ -f "$vhost_file" && "$vhost_file" != "$selectel_vhost_backup" ]] || continue
@@ -411,6 +412,8 @@ if ((selectel_cleanup_failed == 1)); then
 elif ! rm -rf -- "$vhost_backup_dir"; then
   printf -- "${MSG[common.remove_directory]}\n" "${RED}$vhost_backup_dir${WHITE}"
   delete_site_status=1
+else
+  vhosts_removed=1
 fi
 
 if rm -f -- \
@@ -488,5 +491,8 @@ printf '%s\n' "${MSG[delete_site.cron_check]}"
 printf -- "${MSG[delete_site.cron_help]}\n" "${MSG[server.menu.cron]}"
 show_site_cron root
 show_site_cron "$user_name"
+if ((vhosts_removed)); then
+  printf -- "\n${MSG[delete_site.configs_removed]}\n" "${GREEN}$site_label${WHITE}"
+fi
 vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
 exit "$delete_site_status"
