@@ -126,27 +126,27 @@ Install() {
     if ((ensure_latest == 1)) || ! rpm -q "$@" >/dev/null 2>&1; then
         Up
         if ((ensure_latest == 1)); then
-            echo -e "Устанавливаем или обновляем ${GREEN}${*}${WHITE}"
+            printf -- "${MSG[common.package.update]}\n" "${GREEN}${*}${WHITE}"
         else
-            echo -e "Ставим ${GREEN}${*}${WHITE}"
+            printf -- "${MSG[common.package.install]}\n" "${GREEN}${*}${WHITE}"
         fi
         Down
         if yum -y install "$@"; then
             (( upperY -- ))
             Up
-            echo -e "${GREEN}${*}${WHITE} установлен"
+            printf -- "${MSG[common.package.installed]}\n" "${GREEN}${*}${WHITE}"
         else
             Up
-            echo -e "Установить ${RED}${*}${WHITE} не удалось, очищаем кэш и пытаемся снова"
+            printf -- "${MSG[common.package.retry]}\n" "${RED}${*}${WHITE}"
             Down
             yum clean all
             yum makecache
             if yum -y install "$@"; then
                 Up
-                echo -e "${GREEN}${*}${WHITE} установлен после очистки кэша"
+                printf -- "${MSG[common.package.recovered]}\n" "${GREEN}${*}${WHITE}"
             else
                 Up
-                echo -e "Установить ${RED}${*}${WHITE} не удалось даже после очистки кэша"
+                printf -- "${MSG[common.package.failed]}\n" "${RED}${*}${WHITE}"
                 if ((optional)); then
                     Down
                     return 1
@@ -158,7 +158,7 @@ Install() {
         echo
     else
         Up
-        echo -e "${GREEN}${*}${WHITE} уже установлен"
+        printf -- "${MSG[common.package.present]}\n" "${GREEN}${*}${WHITE}"
     fi
     Down
 }
@@ -167,7 +167,7 @@ _rish_system_logrotate_debug() {
   local check_output
 
   if ! check_output="$(LC_ALL=C logrotate --debug /etc/logrotate.conf 2>&1)"; then
-    printf 'Проверка конфигурации logrotate завершилась ошибкой:\n%s\n' "$check_output" >&2
+    printf '%s\n' "${MSG[common.logrotate.config_failed]}" "$check_output" >&2
     return 1
   fi
   printf '%s\n' "$check_output"
@@ -194,7 +194,7 @@ rish_ensure_system_logrotate() {
 
   if ! os_major="$(awk -F= '$1 == "VERSION_ID" { gsub(/["\047]/, "", $2); split($2, version, "."); print version[1]; exit }' /etc/os-release)" ||
     [[ ! "$os_major" =~ ^(8|9|10)$ ]]; then
-    echo "Не удалось определить поддерживаемую версию EL для ротации системных журналов." >&2
+    printf '%s\n' "${MSG[common.logrotate.os_failed]}" >&2
     return 1
   fi
 
@@ -216,39 +216,39 @@ rish_ensure_system_logrotate() {
 
   missing_logs="$(_rish_system_logrotate_missing_logs "$check_output")"
   if [[ -n "$missing_logs" ]]; then
-    printf 'Не найдены действующие правила logrotate для журналов:\n%s\n' "$missing_logs" >&2
-    echo "Проверьте штатные правила rsyslog и их подключение через /etc/logrotate.conf." >&2
+    printf '%s\n' "${MSG[common.logrotate.missing_rules]}" "$missing_logs" >&2
+    printf -- "${MSG[common.logrotate.check_rules]}\n" /etc/logrotate.conf >&2
     return 1
   fi
 
   if systemctl cat logrotate.timer >/dev/null 2>&1; then
     if ! systemctl enable --now logrotate.timer; then
-      echo "Не удалось включить или запустить logrotate.timer." >&2
+      printf -- "${MSG[common.logrotate.enable_failed]}\n" logrotate.timer >&2
       return 1
     fi
     if ! systemctl is-enabled --quiet logrotate.timer || ! systemctl is-active --quiet logrotate.timer; then
-      echo "logrotate.timer не перешёл в состояния enabled и active." >&2
+      printf -- "${MSG[common.logrotate.state_failed]}\n" logrotate.timer >&2
       return 1
     fi
-    echo "Ротация системных журналов проверена: используется logrotate.timer."
+    printf -- "${MSG[common.logrotate.timer]}\n" logrotate.timer
   elif [[ -x /etc/cron.daily/logrotate ]]; then
     Install cronie || return 1
     if ! systemctl enable --now crond.service; then
-      echo "Не удалось включить или запустить crond.service." >&2
+      printf -- "${MSG[common.logrotate.enable_failed]}\n" crond.service >&2
       return 1
     fi
     if ! systemctl is-enabled --quiet crond.service || ! systemctl is-active --quiet crond.service; then
-      echo "crond.service не перешёл в состояния enabled и active." >&2
+      printf -- "${MSG[common.logrotate.state_failed]}\n" crond.service >&2
       return 1
     fi
     if ! command -v run-parts >/dev/null 2>&1 ||
       ! run-parts --test /etc/cron.daily 2>/dev/null | grep -Fxq /etc/cron.daily/logrotate; then
-      echo "/etc/cron.daily/logrotate не включён в ежедневный запуск." >&2
+      printf -- "${MSG[common.logrotate.daily_missing]}\n" /etc/cron.daily/logrotate >&2
       return 1
     fi
-    echo "Ротация системных журналов проверена: используется /etc/cron.daily/logrotate через crond.service."
+    printf -- "${MSG[common.logrotate.daily]}\n" crond.service /etc/cron.daily/logrotate
   else
-    echo "Не найден механизм запуска logrotate: нет logrotate.timer и исполняемого /etc/cron.daily/logrotate." >&2
+    printf -- "${MSG[common.logrotate.no_scheduler]}\n" logrotate.timer /etc/cron.daily/logrotate >&2
     return 1
   fi
   return 0

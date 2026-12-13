@@ -1,5 +1,8 @@
 # shellcheck shell=bash disable=SC2034,SC2154
 
+MSG[postupdate.incomplete]='Установка RISH неполная.'
+MSG[postupdate.reinstall]='Откройте меню F2 → 7 и переустановите RISH.'
+
 MSG[postupdate.monthly.title]='Месячные резервные копии'
 MSG[postupdate.monthly.summary]='В дополнение к обычным копиям RISH сохранит последнюю доступную копию за прошлый месяц.'
 MSG[postupdate.monthly.added]='В файл %s добавлена настройка %s.'

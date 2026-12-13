@@ -1,5 +1,8 @@
 # shellcheck shell=bash disable=SC2034,SC2154
 
+MSG[postupdate.incomplete]='The RISH installation is incomplete.'
+MSG[postupdate.reinstall]='Open F2 → 7 and reinstall RISH.'
+
 MSG[postupdate.monthly.title]='Monthly backups'
 MSG[postupdate.monthly.summary]='In addition to regular backups, RISH will keep the last available backup from the previous month.'
 MSG[postupdate.monthly.added]='Updated %s with %s.'

@@ -19,6 +19,7 @@ if ! source /root/rish/rish_config.sh; then
 fi
 RISH_HOME=/root/rish rish_load_messages common || exit 1
 RISH_HOME=/root/rish rish_load_messages steps || exit 1
+RISH_HOME=/root/rish rish_load_messages postupdate || exit 1
 source /root/rish/scripts/steps.sh || exit 1
 if [[ -f "$COMPLETED_STEPS_FILE" ]]; then
   rm -f -- "$LEGACY_COMPLETED_STEPS_FILE"
@@ -54,126 +55,18 @@ fi
 if [[ -f /root/rish/templates/mc.menu.local ]]; then
   rm -f /root/rish/mc.menu.local
 fi
-if [[ -f /root/rish/phpmyadmin_install.sh ]]; then
-  if [[ -f /root/rish/scripts/phpmyadmin_install.sh ]]; then
-    rm -f /root/rish/phpmyadmin_install.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/phpmyadmin_install.sh не найден."
-    echo "Повторите установку RISH через обновление."
+for legacy_script in phpmyadmin_install.sh create_swapfile.sh checkip.sh php_restart.sh \
+  certs.sh mariadb_install.sh mariadb_repo_setup.sh apache_restart.sh cron_users.sh \
+  mariadb_restart.sh local_router.sh clonesite.sh; do
+  [[ -f "/root/rish/$legacy_script" ]] || continue
+  if [[ ! -f "/root/rish/scripts/$legacy_script" ]]; then
+    printf '%s\n' "${MSG[postupdate.incomplete]}" >&2
+    printf -- "${MSG[common.file_missing]}\n" "$RED/root/rish/scripts/$legacy_script$WHITE" >&2
+    printf '%s\n' "${MSG[postupdate.reinstall]}" >&2
     exit 1
   fi
-fi
-if [[ -f /root/rish/create_swapfile.sh ]]; then
-  if [[ -f /root/rish/scripts/create_swapfile.sh ]]; then
-    rm -f /root/rish/create_swapfile.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/create_swapfile.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
-if [[ -f /root/rish/checkip.sh ]]; then
-  if [[ -f /root/rish/scripts/checkip.sh ]]; then
-    rm -f /root/rish/checkip.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/checkip.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
-if [[ -f /root/rish/php_restart.sh ]]; then
-  if [[ -f /root/rish/scripts/php_restart.sh ]]; then
-    rm -f /root/rish/php_restart.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/php_restart.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
-if [[ -f /root/rish/certs.sh ]]; then
-  if [[ -f /root/rish/scripts/certs.sh ]]; then
-    rm -f /root/rish/certs.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/certs.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
-if [[ -f /root/rish/mariadb_install.sh ]]; then
-  if [[ -f /root/rish/scripts/mariadb_install.sh ]]; then
-    rm -f /root/rish/mariadb_install.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/mariadb_install.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
-if [[ -f /root/rish/mariadb_repo_setup.sh ]]; then
-  if [[ -f /root/rish/scripts/mariadb_repo_setup.sh ]]; then
-    rm -f /root/rish/mariadb_repo_setup.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/mariadb_repo_setup.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
-if [[ -f /root/rish/apache_restart.sh ]]; then
-  if [[ -f /root/rish/scripts/apache_restart.sh ]]; then
-    rm -f /root/rish/apache_restart.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/apache_restart.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
-if [[ -f /root/rish/cron_users.sh ]]; then
-  if [[ -f /root/rish/scripts/cron_users.sh ]]; then
-    rm -f /root/rish/cron_users.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/cron_users.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
-if [[ -f /root/rish/mariadb_restart.sh ]]; then
-  if [[ -f /root/rish/scripts/mariadb_restart.sh ]]; then
-    rm -f /root/rish/mariadb_restart.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/mariadb_restart.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
-if [[ -f /root/rish/local_router.sh ]]; then
-  if [[ -f /root/rish/scripts/local_router.sh ]]; then
-    rm -f /root/rish/local_router.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/local_router.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
-if [[ -f /root/rish/clonesite.sh ]]; then
-  if [[ -f /root/rish/scripts/clonesite.sh ]]; then
-    rm -f /root/rish/clonesite.sh
-  else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/scripts/clonesite.sh не найден."
-    echo "Повторите установку RISH через обновление."
-    exit 1
-  fi
-fi
+  rm -f -- "/root/rish/$legacy_script"
+done
 for archive in /root/rish/phpMyAdmin-*-all-languages.tar.gz; do
   if [[ -f "$archive" && -f "/root/rish/templates/$(basename "$archive")" ]]; then
     rm -f "$archive"
@@ -205,23 +98,23 @@ bash /root/rish/scripts/mc_menu.sh || exit 1
 
 Install() {
   if ! rpm -q "$@" >/dev/null 2>&1; then
-    echo -e "Ставим ${GREEN}${*}${WHITE}"
+    printf -- "${MSG[common.package.install]}\n" "${GREEN}${*}${WHITE}"
     if yum -y install "$@"; then
-      echo -e "${GREEN}${*}${WHITE} установлен"
+      printf -- "${MSG[common.package.installed]}\n" "${GREEN}${*}${WHITE}"
     else
-      echo -e "Установить ${RED}${*}${WHITE} не удалось, очищаем кэш и пытаемся снова"
+      printf -- "${MSG[common.package.retry]}\n" "${RED}${*}${WHITE}"
       yum clean all
       yum makecache
       if yum -y install "$@"; then
-        echo -e "${GREEN}${*}${WHITE} установлен после очистки кэша"
+        printf -- "${MSG[common.package.recovered]}\n" "${GREEN}${*}${WHITE}"
       else
-        echo -e "Установить ${RED}${*}${WHITE} не удалось даже после очистки кэша"
+        printf -- "${MSG[common.package.failed]}\n" "${RED}${*}${WHITE}"
         exit 1
       fi
     fi
     echo
   else
-    echo -e "${GREEN}${*}${WHITE} уже установлен"
+    printf -- "${MSG[common.package.present]}\n" "${GREEN}${*}${WHITE}"
   fi
 }
 
@@ -229,17 +122,17 @@ InstallOptional() {
   local package="$1"
 
   if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
-    echo -e "${GREEN}${package}${WHITE} уже установлен"
+    printf -- "${MSG[common.package.present]}\n" "${GREEN}${package}${WHITE}"
     return 0
   fi
 
-  echo -e "Пытаемся установить необязательный пакет ${GREEN}${package}${WHITE}"
+  printf -- "${MSG[common.package.optional]}\n" "${GREEN}${package}${WHITE}"
   if yum -y install "$package" && command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
-    echo -e "${GREEN}${package}${WHITE} установлен"
+    printf -- "${MSG[common.package.installed]}\n" "${GREEN}${package}${WHITE}"
     return 0
   fi
 
-  echo -e "Пакет ${YELLOW}${package}${WHITE} недоступен. Шифрование бэкапов предлагаться не будет."
+  printf -- "${MSG[common.package.age_unavailable]}\n" "${YELLOW}${package}${WHITE}"
   return 1
 }
 
@@ -300,8 +193,9 @@ fi
 STEP=925
 if ! check_step "$STEP"; then
   if ! rish_ensure_system_logrotate; then
-    echo -e "Проверка ротации ${RED}системных журналов${WHITE} завершилась ошибкой."
-    echo "После устранения причины повторите обновление RISH."
+    printf '%s\n' "${MSG[common.logrotate.failed]}" >&2
+    RISH_HOME=/root/rish rish_load_messages update || exit 1
+    printf '%s\n' "${MSG[update.retry]}" >&2
     exit 1
   fi
   mark_step_completed "$STEP" || exit 1
@@ -341,10 +235,10 @@ if ! check_step "$STEP" || ! command -v jq >/dev/null 2>&1 ||
   ! command -v rclone >/dev/null 2>&1 || ! rclone version >/dev/null 2>&1; then
   Install jq
   if ! install_rclone; then
-    echo -e "Установить или проверить ${RED}rclone${WHITE} не удалось."
+    printf -- "${MSG[common.package.verify_failed]}\n" "${RED}rclone${WHITE}" >&2
     exit 1
   fi
-  echo -e "${GREEN}$(rclone version | sed -n '1p')${WHITE} установлен."
+  printf -- "${MSG[common.package.installed]}\n" "${GREEN}$(rclone version | sed -n '1p')${WHITE}"
   if ! check_step "$STEP"; then
     mark_step_completed "$STEP"
   fi
@@ -912,8 +806,6 @@ if [[ $ERROR_FOUND -eq 1 ]]; then
   fi
 
 fi
-
-RISH_HOME=/root/rish rish_load_messages postupdate || exit 1
 
 # Уведомление о хранении месячных резервных копий
 backup_retention_config="/root/rish/rish_config.sh"

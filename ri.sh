@@ -267,23 +267,23 @@ InstallOptional() {
 
     if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
         Up
-        echo -e "${GREEN}${package}${WHITE} уже установлен"
+        printf -- "${MSG[common.package.present]}\n" "${GREEN}${package}${WHITE}"
         Down
         return 0
     fi
 
     Up
-    echo -e "Пытаемся установить необязательный пакет ${GREEN}${package}${WHITE}"
+    printf -- "${MSG[common.package.optional]}\n" "${GREEN}${package}${WHITE}"
     Down
     if yum -y install "$package" && command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
         Up
-        echo -e "${GREEN}${package}${WHITE} установлен"
+        printf -- "${MSG[common.package.installed]}\n" "${GREEN}${package}${WHITE}"
         Down
         return 0
     fi
 
     Up
-    echo -e "Пакет ${YELLOW}${package}${WHITE} недоступен. Шифрование бэкапов предлагаться не будет."
+    printf -- "${MSG[common.package.age_unavailable]}\n" "${YELLOW}${package}${WHITE}"
     Down
     return 1
 }
@@ -716,8 +716,8 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     Down
     if ! rish_ensure_system_logrotate; then
       Up
-      echo -e "Проверка ротации ${RED}системных журналов${WHITE} завершилась ошибкой."
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
+      printf '%s\n' "${MSG[common.logrotate.failed]}" >&2
+      printf -- "${MSG[common.rerun_installer]}\n" "${GREEN}/root/rish/ri.sh${WHITE}" >&2
       Down
       RemoveRim
       exit 1
@@ -1058,14 +1058,14 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     Install jq
     if ! install_rclone; then
       Up
-      echo -e "Установить или проверить ${RED}rclone${WHITE} не удалось."
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
+      printf -- "${MSG[common.package.verify_failed]}\n" "${RED}rclone${WHITE}" >&2
+      printf -- "${MSG[common.rerun_installer]}\n" "${GREEN}/root/rish/ri.sh${WHITE}" >&2
       Down
       RemoveRim
       exit 1
     fi
     Up
-    echo -e "${GREEN}$(rclone version | sed -n '1p')${WHITE} установлен."
+    printf -- "${MSG[common.package.installed]}\n" "${GREEN}$(rclone version | sed -n '1p')${WHITE}"
     Down
     mark_step_completed "$STEP"
     if ! check_step 3500; then
