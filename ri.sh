@@ -187,6 +187,7 @@ source php_multi_install.sh
 source php_helpers.sh
 source scripts/mariadb_install.sh
 source create_hotlist.sh
+rish_load_messages swap || exit 1
 source scripts/create_swapfile.sh
 source scripts/ssh_authentication.sh
 source scripts/cron_access.sh
@@ -474,6 +475,13 @@ OpenFirewall() {
   fi
 }
 
+StopInstallation() {
+  RemoveRim
+  printf '%s\n' "${MSG[installer.stopped]}"
+  printf -- "${MSG[installer.terminal.resume]}\n" "${GREEN}/root/rish/ri.sh${WHITE}"
+  exit 0
+}
+
 printf '%s\n' "${GREEN}${MSG[server.info.memory]}${WHITE}"
 free -m
 echo
@@ -613,10 +621,14 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   STEP=700
   if ! check_step "$STEP"; then
     Down
-    if ! create_swapfile; then
+    create_swapfile
+    ret=$?
+    if ((ret == 255)); then
+      StopInstallation
+    elif ((ret != 0)); then
       Up
-      echo -e "Не удалось проверить или настроить ${RED}swap${WHITE}."
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
+      printf -- "${MSG[swap.failed]}\n" "${RED}swap${WHITE}"
+      printf -- "${MSG[common.rerun_installer]}\n" "${GREEN}/root/rish/ri.sh${WHITE}"
       Down
       RemoveRim
       exit 1
@@ -628,48 +640,41 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   STEP=800
   Down
   if ! check_step "$STEP"; then
-    echo -e "Выберите тип установки:"
-    echo -e "${GREEN}Боевой (production) сервер${WHITE} — для размещения сайтов, доступных из интернета."
-    echo -e "${YELLOW}Локальный сервер${WHITE} — для разработки и тестирования:"
-    echo -e "  при клонировании сайтов домен будет заменяться на ${GREEN}.test${WHITE},"
-    echo -e "  будет предложена установка ${GREEN}Xdebug${WHITE},"
-    echo -e "  в меню MC появятся инструменты для локальной сети."
+    printf '%s\n' "${MSG[installer.type.choose]}"
+    printf -- "${MSG[installer.type.production_info]}\n" "$GREEN${MSG[installer.type.production]}$WHITE"
+    printf -- "${MSG[installer.type.local_info]}\n" "$YELLOW${MSG[installer.type.local]}$WHITE"
+    printf -- "  ${MSG[installer.type.clone]}\n" "${GREEN}.test${WHITE}"
+    printf -- "  ${MSG[installer.type.xdebug]}\n" "${GREEN}Xdebug${WHITE}"
+    printf -- "  ${MSG[installer.type.network]}\n" MC
     echo
-    LocalServer=false
     while true; do
-      vertical_menu "current" 2 0 5 "Установка боевого (production) сервера" "Установка локального сервера" "Выйти"
+      vertical_menu current 2 0 5 "${MSG[installer.type.production]}" "${MSG[installer.type.local]}" "${MSG[common.exit]}"
       ret=$?
       if ((ret > 1)); then
-        RemoveRim
-        echo -e "${YELLOW}Установка сервера прервана${WHITE}"
-        echo -e "Продолжить установку можно, запустив команду ${GREEN}/root/rish/ri.sh${WHITE}"
-        exit
+        StopInstallation
       fi
       if ((ret == 1)); then
-        echo -e "Вы выбрали ${YELLOW}локальную${WHITE} установку."
-        echo "Этот режим предназначен для разработки и тестирования, а не для публичного сервера."
-        echo -e "При клонировании сайтов домены будут заменяться на ${GREEN}.test${WHITE}."
+        printf '%s\n' "${MSG[installer.type.warning]}"
+        printf -- "${MSG[installer.type.clone]}\n" "${GREEN}.test${WHITE}"
         echo
-        echo "Продолжить с локальной установкой?"
-        vertical_menu "current" 2 0 5 "Да, установить локальный сервер" "Нет, вернуться к выбору"
-        if (($? == 0)); then
-          LocalServer=true
-          add_var_if_not_exists "LocalServer" "LocalServer=true"
-          Up
-          echo -e "Установка ${YELLOW}локального${WHITE} сервера"
-          Down
-          break
+        printf '%s\n' "${MSG[installer.type.confirm]}"
+        if ! vertical_menu current 2 0 5 "${MSG[installer.type.confirm_local]}" "${MSG[installer.type.back]}"; then
+          echo
+          continue
         fi
-        echo
-        continue
+        LocalServer=true
+        server_type="$YELLOW${MSG[installer.type.local]}$WHITE"
+      else
+        LocalServer=false
+        server_type="$GREEN${MSG[installer.type.production]}$WHITE"
       fi
-      Up
-      echo -e "Установка ${GREEN}боевого${WHITE} сервера"
-      add_var_if_not_exists "LocalServer" "LocalServer=false"
-      Down
       break
     done
 
+    add_var_if_not_exists "LocalServer" "LocalServer=$LocalServer"
+    Up
+    printf -- "${MSG[installer.type.selected]}\n" "$server_type"
+    Down
     mark_step_completed "$STEP"
   fi
 

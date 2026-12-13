@@ -8,42 +8,42 @@ function ensure_swapfile_configuration() {
     if ! awk -v swap_file="$SWAP_FILE" \
         '$1 == swap_file && $3 == "swap" { found=1 } END { exit !found }' /etc/fstab; then
         if ! printf '%s\n' "$SWAP_FILE none swap sw 0 0" | tee -a /etc/fstab > /dev/null; then
-            echo -e "${RED}Ошибка${WHITE}: не удалось добавить swap в /etc/fstab."
+            printf -- "${MSG[swap.fstab.add_failed]}\n" "${RED}/etc/fstab${WHITE}"
             return 1
         fi
-        echo -e "Swap добавлен в ${GREEN}/etc/fstab${WHITE}."
+        printf -- "${MSG[swap.fstab.added]}\n" "${GREEN}/etc/fstab${WHITE}"
     else
-        echo -e "Swap уже присутствует в ${GREEN}/etc/fstab${WHITE}."
+        printf -- "${MSG[swap.fstab.present]}\n" "${GREEN}/etc/fstab${WHITE}"
     fi
     if ! awk -v swap_file="$SWAP_FILE" \
         '$1 == swap_file && $3 == "swap" { found=1 } END { exit !found }' /etc/fstab; then
-        echo -e "${RED}Ошибка${WHITE}: запись swap не найдена в /etc/fstab после сохранения."
+        printf -- "${MSG[swap.fstab.verify_failed]}\n" "${RED}/etc/fstab${WHITE}"
         return 1
     fi
 
-    echo -e "Настройка ${GREEN}vm.swappiness${WHITE} в ${GREEN}$SWAPPINESS_VALUE${WHITE}"
+    printf -- "${MSG[swap.sysctl.setting]}\n" "${GREEN}vm.swappiness${WHITE}" "$GREEN$SWAPPINESS_VALUE$WHITE"
     if ! sysctl "vm.swappiness=$SWAPPINESS_VALUE"; then
-        echo -e "${RED}Ошибка${WHITE}: не удалось применить vm.swappiness."
+        printf -- "${MSG[swap.sysctl.apply_failed]}\n" "${RED}vm.swappiness${WHITE}"
         return 1
     fi
 
     if ! grep -Eq '^[[:space:]]*vm\.swappiness[[:space:]]*=' /etc/sysctl.conf; then
         if ! printf '%s\n' "vm.swappiness=$SWAPPINESS_VALUE" | tee -a /etc/sysctl.conf > /dev/null; then
-            echo -e "${RED}Ошибка${WHITE}: не удалось записать vm.swappiness в /etc/sysctl.conf."
+            printf -- "${MSG[common.config_add_failed]}\n" vm.swappiness "${RED}/etc/sysctl.conf${WHITE}"
             return 1
         fi
-        echo -e "${GREEN}vm.swappiness${WHITE} добавлен в ${GREEN}/etc/sysctl.conf${WHITE}"
+        printf -- "${MSG[swap.sysctl.added]}\n" vm.swappiness "${GREEN}/etc/sysctl.conf${WHITE}"
     else
         if ! sed -i -E \
             "s/^[[:space:]]*vm\.swappiness[[:space:]]*=.*/vm.swappiness=$SWAPPINESS_VALUE/" \
             /etc/sysctl.conf; then
-            echo -e "${RED}Ошибка${WHITE}: не удалось обновить vm.swappiness в /etc/sysctl.conf."
+            printf -- "${MSG[swap.sysctl.save_failed]}\n" vm.swappiness "${RED}/etc/sysctl.conf${WHITE}"
             return 1
         fi
-        echo -e "${GREEN}vm.swappiness${WHITE} обновлен в ${GREEN}/etc/sysctl.conf${WHITE}"
+        printf -- "${MSG[swap.sysctl.updated]}\n" vm.swappiness "${GREEN}/etc/sysctl.conf${WHITE}"
     fi
     if ! grep -Fxq "vm.swappiness=$SWAPPINESS_VALUE" /etc/sysctl.conf; then
-        echo -e "${RED}Ошибка${WHITE}: vm.swappiness не сохранён в /etc/sysctl.conf."
+        printf -- "${MSG[swap.sysctl.save_failed]}\n" vm.swappiness "${RED}/etc/sysctl.conf${WHITE}"
         return 1
     fi
 }
@@ -52,12 +52,12 @@ function create_swapfile() {
     echo
     local ACTIVE_SWAP
     if ! ACTIVE_SWAP=$(swapon --show=NAME --noheadings --raw); then
-        echo -e "${RED}Ошибка${WHITE}: не удалось получить список активных swap устройств."
+        printf '%s\n' "${MSG[swap.list_failed]}"
         return 1
     fi
 
     if [ -n "$ACTIVE_SWAP" ]; then
-        echo "Активные swap устройства:"
+        printf '%s\n' "${MSG[swap.active]}"
         swapon --show
         echo
     fi
@@ -66,22 +66,22 @@ function create_swapfile() {
     if echo "$ACTIVE_SWAP" | awk 'NF && $1 !~ "^/dev/zram[0-9]+$" { found=1 } END { exit !found }'; then
         local DISK_SWAP_SIZE
         DISK_SWAP_SIZE=$(swapon --show=NAME,SIZE --noheadings --raw --bytes | awk '$1 !~ "^/dev/zram[0-9]+$" { total += $2 } END { print total + 0 }')
-        DISK_SWAP_SIZE=$(awk -v bytes="$DISK_SWAP_SIZE" 'BEGIN { printf "%.1fG", bytes / 1024 / 1024 / 1024 }')
-        echo -e "${GREEN}Дисковый swap${WHITE} размером ${GREEN}$DISK_SWAP_SIZE${WHITE} уже активен. Подключение swap файла не требуется."
+        DISK_SWAP_SIZE=$(awk -v bytes="$DISK_SWAP_SIZE" 'BEGIN { printf "%.1f", bytes / 1024 / 1024 / 1024 }')
+        printf -- "${MSG[swap.disk_active]}\n" "$GREEN$DISK_SWAP_SIZE ${MSG[swap.gib]}$WHITE"
         if printf '%s\n' "$ACTIVE_SWAP" | awk '$1 == "/swapfile" { found=1 } END { exit !found }'; then
             ensure_swapfile_configuration "/swapfile" 10 || return 1
         fi
     else
         if [ -n "$ACTIVE_SWAP" ]; then
-            echo -e "Обнаружен только ${YELLOW}zram swap${WHITE}."
-            echo "Рекомендуется создать swap файл на диске как резерв при нехватке памяти."
+            printf -- "${MSG[swap.zram]}\n" "${YELLOW}zram${WHITE}"
+        else
+            printf '%s\n' "${MSG[swap.missing]}"
         fi
 
-        echo "Swap файл не найден."
         local total_mem_kib TOTAL_MEM
         if ! total_mem_kib=$(awk '$1 == "MemTotal:" && $3 == "kB" { print $2; exit }' /proc/meminfo) ||
            [[ ! "$total_mem_kib" =~ ^[1-9][0-9]*$ ]]; then
-            echo -e "${RED}Ошибка${WHITE}: не удалось определить объём памяти по MemTotal в /proc/meminfo." >&2
+            printf -- "${MSG[swap.memory_failed]}\n" MemTotal /proc/meminfo >&2
             return 1
         fi
         TOTAL_MEM=$((total_mem_kib / 1024))
@@ -97,50 +97,52 @@ function create_swapfile() {
             RECOMMENDED_SWAP_GB=4
         fi
 
-        local def="default=1"
-        local menu_items=("Не создавать swap файл" "Создать рекомендуемый swap файл размером ${RECOMMENDED_SWAP_GB} GiB")
+        local recommended_size="${RECOMMENDED_SWAP_GB} ${MSG[swap.gib]}"
+        local label size choice
+        printf -v label -- "${MSG[swap.menu.recommended]}" "$recommended_size"
+        local menu_items=("${MSG[swap.menu.skip]}" "$label")
         local menu_sizes=("" "${RECOMMENDED_SWAP_GB}G")
-        local size
 
         for size in 1 2 4; do
             if [ "$size" -ne "$RECOMMENDED_SWAP_GB" ]; then
-                menu_items+=("Создать swap файл размером ${size} GiB")
+                printf -v label -- "${MSG[swap.menu.size]}" "$size ${MSG[swap.gib]}"
+                menu_items+=("$label")
                 menu_sizes+=("${size}G")
             fi
         done
 
-        echo -e "Размер памяти сервера: ${GREEN}${TOTAL_MEM}${WHITE} Mb"
+        printf -- "${MSG[swap.memory]}\n" "$GREEN$TOTAL_MEM ${MSG[common.mib]}$WHITE"
         if [ "$TOTAL_MEM" -lt 1024 ]; then
-          echo -e "Для вас ${YELLOW}обязательно${WHITE} требуется ${YELLOW}включение swap файла${WHITE}."
+            printf -- "${MSG[swap.low_memory]}\n" "${YELLOW}swap${WHITE}"
+        else
+            printf '%s\n' "${MSG[swap.recommend]}"
         fi
-        echo "Рекомендуется включить swap файл как резерв при нехватке памяти."
-        echo "Его размер можно изменить позже в зависимости от нагрузки."
-        echo -e "Рекомендуемый размер swap файла: ${GREEN}${RECOMMENDED_SWAP_GB} GiB${WHITE}"
-        vertical_menu "current" 2 0 5 "${def}" "${menu_items[@]}"
+        printf '%s\n' "${MSG[swap.resize]}"
+        printf -- "${MSG[swap.recommended_size]}\n" "$GREEN$recommended_size$WHITE"
+        vertical_menu current 2 0 5 default=1 "${menu_items[@]}"
         choice=$?
 
-        if [ "$choice" -eq 0 ]; then
-          echo -e "Swap файл ${YELLOW}не был создан${WHITE}."
-          return
+        if ((choice == 255)); then
+            return 255
+        elif ((choice == 0)); then
+            printf '%s\n' "${MSG[swap.skipped]}"
+            return 0
         fi
 
         SWAP_SIZE="${menu_sizes[$choice]}"
 
-        echo -e "Создание swap файла размером ${GREEN}$SWAP_SIZE${WHITE}"
+        printf -- "${MSG[swap.creating]}\n" "$GREEN${SWAP_SIZE%G} ${MSG[swap.gib]}$WHITE"
 
         if [ -e "$SWAP_FILE" ]; then
-            echo -e "${RED}Ошибка${WHITE}: файл $SWAP_FILE уже существует."
-            echo "Удалите или подключите его вручную после проверки содержимого."
+            printf -- "${MSG[common.file_exists]}\n" "$RED$SWAP_FILE$WHITE"
+            printf '%s\n' "${MSG[swap.exists_hint]}"
             return 1
         fi
 
         # Создаем файл для swap
-        fallocate -l "$SWAP_SIZE" "$SWAP_FILE"
-
-        # Проверка на успех создания файла
-        if [ $? -ne 0 ]; then
-            echo -e "${RED}Ошибка${WHITE}: не удалось создать swap файл."
-            exit 1
+        if ! fallocate -l "$SWAP_SIZE" "$SWAP_FILE"; then
+            printf -- "${MSG[common.file_create_failed]}\n" "$RED$SWAP_FILE$WHITE"
+            return 1
         fi
 
         # Назначаем правильные права доступа
@@ -154,10 +156,10 @@ function create_swapfile() {
 
         # Проверяем статус swap
         if sudo swapon --show | grep -q "$SWAP_FILE"; then
-            echo -e "Swap файл успешно ${GREEN}активирован${WHITE}."
+            printf -- "${MSG[swap.activated]}\n" "$GREEN$SWAP_FILE$WHITE"
         else
-            echo -e "${RED}Ошибка${WHITE}: не удалось активировать swap файл."
-            exit 1
+            printf -- "${MSG[swap.activate_failed]}\n" "$RED$SWAP_FILE$WHITE"
+            return 1
         fi
         ensure_swapfile_configuration "$SWAP_FILE" 10 || return 1
 
