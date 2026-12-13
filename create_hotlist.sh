@@ -15,7 +15,8 @@ function create_hotlist() {
   local users
   local user
   mkdir -p "$(dirname "$hotlist_file")"
-  mapfile -t sites < <(find "/var/www" -mindepth 3 -maxdepth 3 -type d -path "/var/www/*/www/*" -printf '%f\t%p\n' | sort)
+  # Проверка закладок сравнивает порядок URL, независимо от локали сеанса MC или SSH.
+  mapfile -t sites < <(find "/var/www" -mindepth 3 -maxdepth 3 -type d -path "/var/www/*/www/*" -printf '%f\t%p\n' | LC_ALL=en_US.UTF-8 sort)
   for site_entry in "${sites[@]}"; do
     site_name="${site_entry%%$'\t'*}"
     if (( ${#site_name} > max_site_name_length )); then
@@ -60,7 +61,7 @@ EOF
     echo 'ENTRY "Путь к php.ini '${installed}' /etc/opt/remi/'${installed}'" URL "/etc/opt/remi/'${installed}'"' >>"$hotlist_file"
   done
   echo "ENDGROUP" >>"$hotlist_file"
-  mapfile -t users < <(find "/var/www" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | grep -vE "^(cgi-bin|html)$" | sort)
+  mapfile -t users < <(find "/var/www" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | grep -vE "^(cgi-bin|html)$" | LC_ALL=en_US.UTF-8 sort)
   for user in "${users[@]}"; do
     echo 'ENTRY "Путь к сайтам '${user}' /var/www/'${user}'/www" URL "/var/www/'${user}'/www"' >>"$hotlist_file"
   done
