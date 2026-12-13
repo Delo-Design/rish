@@ -92,13 +92,13 @@ ReadRelease() {
 }
 
 DownloadRelease() {
-  local version="$1" host="$2" file="$3" path="" actual
+  local version="$1" host="$2" file="$3" actual
+  local filename="rish-$version.tar.gz"
   local -a options=(-L --connect-timeout 15 --max-time 60 --fail --progress-bar -o "$file")
-  [[ "$version" == *-rc.* ]] && path=rc/
 
   if [[ "$host" == rish.su ]]; then
     printf -- "${MSG[update.downloading]}\n" "$host"
-    if curl "${options[@]}" "https://rish.su/${path}rish2.tar.gz"; then
+    if curl "${options[@]}" "https://rish.su/releases/$filename"; then
       printf '%s\n' "${MSG[update.downloaded]}"
     else
       printf -- "${MSG[update.try_github]}\n" "$host"
@@ -107,7 +107,7 @@ DownloadRelease() {
   fi
   if [[ "$host" == getrish.sovmart.com ]]; then
     printf -- "${MSG[update.downloading]}\n" GitHub
-    if ! curl "${options[@]}" "https://github.com/Delo-Design/rish/releases/download/v$version/rish2.tar.gz"; then
+    if ! curl "${options[@]}" "https://github.com/Delo-Design/rish/releases/download/v$version/$filename"; then
       printf '%s\n' "${MSG[update.download_failed]}"
       return 1
     fi
