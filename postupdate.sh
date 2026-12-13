@@ -481,22 +481,23 @@ if ! check_step "$STEP"; then
   yandex_updated=0
   yandex_skipped=0
   yandex_failed=0
+  printf -v yandex_title -- "${MSG[postupdate.yandex.check]}" hard_delete "${GREEN}rclone${WHITE}"
 
   if ! rclone_config_dump="$(rclone config dump 2>/dev/null)"; then
     yandex_failed=1
-    echo -e "Проверяем параметр hard_delete для Yandex-подключений ${GREEN}rclone${WHITE}..."
-    echo -e "${YELLOW}Не удалось прочитать конфигурацию rclone (config dump).${WHITE}"
+    printf '%s\n' "$yandex_title"
+    printf -- "${MSG[postupdate.yandex.read_failed]}\n" 'rclone config dump'
   elif [ -z "$rclone_config_dump" ]; then
     yandex_failed=1
-    echo -e "Проверяем параметр hard_delete для Yandex-подключений ${GREEN}rclone${WHITE}..."
-    echo -e "${YELLOW}Конфигурация rclone прочитана, но получен пустой результат.${WHITE}"
+    printf '%s\n' "$yandex_title"
+    printf -- "${MSG[postupdate.yandex.empty]}\n" 'rclone config dump'
   elif ! yandex_remotes_output="$(
     printf '%s' "$rclone_config_dump" \
       | jq -r 'to_entries[] | select((.value.type // "") == "yandex") | .key'
   )"; then
     yandex_failed=1
-    echo -e "Проверяем параметр hard_delete для Yandex-подключений ${GREEN}rclone${WHITE}..."
-    echo -e "${YELLOW}Не удалось разобрать конфигурацию rclone с помощью jq.${WHITE}"
+    printf '%s\n' "$yandex_title"
+    printf -- "${MSG[postupdate.yandex.parse_failed]}\n" rclone jq
   else
     yandex_remotes=()
     if [ -n "$yandex_remotes_output" ]; then
@@ -504,7 +505,7 @@ if ! check_step "$STEP"; then
     fi
 
     if [ "${#yandex_remotes[@]}" -gt 0 ]; then
-      echo -e "Проверяем параметр hard_delete для Yandex-подключений ${GREEN}rclone${WHITE}..."
+      printf '%s\n' "$yandex_title"
       for remote_name in "${yandex_remotes[@]}"; do
         yandex_total=$((yandex_total + 1))
         if ! hard_delete_value="$(
@@ -512,7 +513,7 @@ if ! check_step "$STEP"; then
             | jq -r --arg remote "$remote_name" '.[$remote].hard_delete // ""'
         )"; then
           yandex_failed=$((yandex_failed + 1))
-          echo -e "Для ${YELLOW}${remote_name}${WHITE}: не удалось прочитать параметр hard_delete"
+          printf -- "${MSG[postupdate.yandex.value_failed]}\n" hard_delete "$YELLOW$remote_name$WHITE"
           continue
         fi
         hard_delete_value="$(printf '%s' "$hard_delete_value" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
@@ -520,30 +521,31 @@ if ! check_step "$STEP"; then
         case "$hard_delete_value" in
           true|1|yes|on)
             yandex_skipped=$((yandex_skipped + 1))
-            echo -e "${GREEN}${remote_name}${WHITE}: hard_delete уже включен"
+            printf -- "${MSG[postupdate.yandex.enabled]}\n" "$GREEN$remote_name$WHITE" hard_delete
             continue
             ;;
         esac
 
         if rclone config update "$remote_name" hard_delete true --non-interactive >/dev/null 2>&1; then
           yandex_updated=$((yandex_updated + 1))
-          echo -e "Для ${GREEN}${remote_name}${WHITE}: включили параметр ${GREEN}hard_delete=true${WHITE}"
+          printf -- "${MSG[postupdate.yandex.updated]}\n" "$GREEN$remote_name$WHITE" "${GREEN}hard_delete=true$WHITE"
         else
           yandex_failed=$((yandex_failed + 1))
-          echo -e "Для ${YELLOW}${remote_name}${WHITE}: не удалось применить hard_delete=true"
+          printf -- "${MSG[postupdate.yandex.update_failed]}\n" "$YELLOW$remote_name$WHITE" hard_delete=true
         fi
       done
     fi
 
     if [ "$yandex_total" -gt 0 ]; then
-      echo -e "Yandex remote: всего ${GREEN}${yandex_total}${WHITE}, уже включено ${GREEN}${yandex_skipped}${WHITE}, обновлено ${GREEN}${yandex_updated}${WHITE}, ошибок ${YELLOW}${yandex_failed}${WHITE}"
+      printf -- "${MSG[postupdate.yandex.summary]}\n" "$GREEN$yandex_total$WHITE" "$GREEN$yandex_skipped$WHITE" \
+        "$GREEN$yandex_updated$WHITE" "$YELLOW$yandex_failed$WHITE"
     fi
   fi
 
   if [ "$yandex_failed" -eq 0 ]; then
     mark_step_completed "$STEP"
   else
-    echo -e "${YELLOW}Шаг не помечен выполненным, повторим на следующем запуске postupdate.${WHITE}"
+    printf '%s\n' "${MSG[postupdate.yandex.retry]}"
   fi
 fi
 
@@ -553,7 +555,10 @@ create_hotlist
 STEP=2400
 if ! check_step "$STEP"; then
   if [[ ! -f /root/rish/templates/apache-noindex.html ]]; then
-    install -m 644 /root/rish/templates/default-apache-noindex.html /root/rish/templates/apache-noindex.html || exit 1
+    if ! install -m 644 /root/rish/templates/default-apache-noindex.html /root/rish/templates/apache-noindex.html; then
+      printf -- "${MSG[common.file_create_failed]}\n" "$RED/root/rish/templates/apache-noindex.html$WHITE" >&2
+      exit 1
+    fi
   fi
   mark_step_completed "$STEP"
 fi
@@ -561,9 +566,9 @@ if [[ -f /root/rish/index.html ]]; then
   if [[ -f /root/rish/templates/apache-noindex.html ]]; then
     rm -f /root/rish/index.html
   else
-    echo -e "${RED}Ошибка:${WHITE} установка RISH неполная."
-    echo "Новый файл /root/rish/templates/apache-noindex.html не найден."
-    echo "Повторите установку RISH через обновление."
+    printf '%s\n' "${MSG[postupdate.incomplete]}" >&2
+    printf -- "${MSG[common.file_missing]}\n" "$RED/root/rish/templates/apache-noindex.html$WHITE" >&2
+    printf '%s\n' "${MSG[postupdate.reinstall]}" >&2
     exit 1
   fi
 fi
