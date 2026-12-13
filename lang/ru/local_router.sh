@@ -9,7 +9,7 @@ MSG[local_router.ip]='IP-адрес роутера — %s.'
 
 MSG[local_router.login]='Введите логин для входа в роутер или нажмите Enter для выхода.'
 MSG[local_router.login_empty]='Логин не введён. Выход.'
-MSG[local_router.password]='Введите пароль роутера. Ввод не отображается.'
+MSG[local_router.password]='Введите пароль роутера. Он виден до нажатия Enter.'
 MSG[local_router.auth_failed]='Не удалось войти в роутер. Код ответа — %s.'
 MSG[local_router.retry_login]='Проверьте логин и пароль и введите их ещё раз.'
 MSG[local_router.session_expired]='Сеанс истёк. Подключаемся к роутеру повторно.'

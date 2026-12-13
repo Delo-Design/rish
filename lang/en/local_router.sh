@@ -9,7 +9,7 @@ MSG[local_router.ip]='Router IP address — %s.'
 
 MSG[local_router.login]='Enter your router username or press Enter to exit.'
 MSG[local_router.login_empty]='No username entered. Exiting.'
-MSG[local_router.password]='Enter your router password. It will not appear as you type.'
+MSG[local_router.password]='Enter the router password. It stays visible until you press Enter.'
 MSG[local_router.auth_failed]='Could not sign in to the router. Response code — %s.'
 MSG[local_router.retry_login]='Check your username and password and try again.'
 MSG[local_router.session_expired]='The session expired. Reconnecting to the router.'

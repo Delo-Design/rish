@@ -26,9 +26,10 @@ request_credentials() {
         printf '%s\n' "${MSG[local_router.login_empty]}"
         exit 1
     fi
-    printf '%s\n' "${MSG[local_router.password]}"
-    read -r -s ROUTER_PASSWORD
-    echo
+    # Сохраняем начало ввода, чтобы стереть и перенесённые строки пароля.
+    printf '%s\n\e7' "${MSG[local_router.password]}"
+    IFS= read -r -e ROUTER_PASSWORD
+    printf '\e8\e[0J'
 }
 
 # Функция для проверки доступности IP-адреса роутера
