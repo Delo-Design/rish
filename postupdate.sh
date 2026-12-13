@@ -734,13 +734,13 @@ if firewall-cmd --get-services | grep -qw ispmanager; then
 
   # 1) Permanent
   if firewall-cmd --permanent --zone="$ZoneName" --query-service=ispmanager >/dev/null 2>&1; then
-    echo -e "Закрываю сервис ${GREEN}ispmanager${WHITE} (permanent) в зоне ${ZoneName}"
+    printf -- "${MSG[common.firewall.remove]}\n" "${YELLOW}ispmanager${WHITE}" "$ZoneName" permanent
     firewall-cmd --permanent --zone="$ZoneName" --remove-service=ispmanager
     firewall-cmd --reload >/dev/null 2>&1
   fi
 
   if firewall-cmd --zone="$ZoneName" --query-service=ispmanager >/dev/null 2>&1; then
-    echo -e "Закрываю сервис ${GREEN}ispmanager${WHITE} (runtime) в зоне ${ZoneName}"
+    printf -- "${MSG[common.firewall.remove]}\n" "${YELLOW}ispmanager${WHITE}" "$ZoneName" runtime
     firewall-cmd --zone="$ZoneName" --remove-service=ispmanager >/dev/null 2>&1
   fi
 fi

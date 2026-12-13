@@ -325,3 +325,5 @@ MSG[common.cron.failed]='Could not configure %s.'
 MSG[common.tmpfiles.apply]='Configuring tmpfiles to preserve permissions on %s.'
 MSG[common.tmpfiles.remove]='Removing the obsolete tmpfiles rule for %s.'
 MSG[common.tmpfiles.failed]='Could not configure tmpfiles to preserve permissions on %s.'
+
+MSG[common.firewall.remove]='Removing the %s rule from zone %s (%s).'

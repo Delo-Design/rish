@@ -163,6 +163,7 @@ RISH_LANG=ru
 source "$config_file" || exit 1
 source "${RISH_HOME}/scripts/i18n.sh" || exit 1
 rish_load_messages common || exit 1
+rish_load_messages installer || exit 1
 rish_load_messages steps || exit 1
 source scripts/steps.sh || exit 1
 if ! initialize_completed_steps true; then
@@ -422,7 +423,7 @@ GetSELinuxState() {
 OpenFirewall() {
   # Проверка наличия и состояния firewalld
   if ! command -v firewall-cmd >/dev/null 2>&1 || ! systemctl is-active --quiet firewalld; then
-    echo -e "${GREEN}Firewall${WHITE} не установлен или не запущен"
+    printf -- "${MSG[installer.firewall.inactive]}\n" "${YELLOW}firewalld${WHITE}"
     Install firewalld
     Down
     systemctl enable --now firewalld
@@ -438,13 +439,13 @@ OpenFirewall() {
   if firewall-cmd --get-services | grep -qw ispmanager; then
     # Удалить из permanent при наличии
     if firewall-cmd --permanent --zone="$ZoneName" --query-service=ispmanager >/dev/null 2>&1; then
-      echo -e "Закрываю сервис ${GREEN}ispmanager${WHITE} (permanent) в зоне ${ZoneName}"
+      printf -- "${MSG[common.firewall.remove]}\n" "${YELLOW}ispmanager${WHITE}" "$ZoneName" permanent
       firewall-cmd --permanent --zone="$ZoneName" --remove-service=ispmanager
       changed=1
     fi
     # Попробовать убрать из runtime (если там был)
     if ! firewall-cmd --zone="$ZoneName" --remove-service=ispmanager >/dev/null 2>&1; then
-      echo -e "${YELLOW}Предупреждение:${WHITE} сервис ispmanager уже не был активен (runtime)"
+      printf -- "${MSG[installer.firewall.runtime_failed]}\n" "${YELLOW}ispmanager${WHITE}" "$ZoneName"
     fi
   fi
 
@@ -460,7 +461,7 @@ OpenFirewall() {
 
   # 3) Применить изменения при необходимости
   if [ "$changed" -eq 1 ]; then
-    echo -e "Применяю изменения ${GREEN}firewalld${WHITE}"
+    printf -- "${MSG[installer.firewall.apply]}\n" "${GREEN}firewalld${WHITE}"
     firewall-cmd --reload
   fi
 
@@ -469,15 +470,15 @@ OpenFirewall() {
   # 4) Итоговый статус
   if firewall-cmd --zone="$ZoneName" --query-service=http >/dev/null 2>&1 \
     && firewall-cmd --zone="$ZoneName" --query-service=https >/dev/null 2>&1; then
-    echo -e "${GREEN}Firewall${WHITE}: http/https открыты в зоне ${ZoneName}."
+    printf -- "${MSG[installer.firewall.open]}\n" "${GREEN}HTTP${WHITE}" "${GREEN}HTTPS${WHITE}" "$ZoneName"
   else
-    echo -e "${RED}Внимание:${WHITE} не удалось гарантировать открытие http/https в зоне ${ZoneName}."
+    printf -- "${MSG[installer.firewall.unconfirmed]}\n" "${YELLOW}HTTP${WHITE}" "${YELLOW}HTTPS${WHITE}" "$ZoneName"
   fi
   # Сообщение о состоянии ispmanager (для наглядности)
   if firewall-cmd --zone="$ZoneName" --query-service=ispmanager >/dev/null 2>&1; then
-    echo -e "${YELLOW}Замечание:${WHITE} сервис ${YELLOW}ispmanager${WHITE} всё ещё активен в runtime/зоне ${ZoneName}."
+    printf -- "${MSG[installer.firewall.active]}\n" "${YELLOW}ispmanager${WHITE}" "$ZoneName"
   else
-    echo -e "Сервис ${GREEN}ispmanager${WHITE} в зоне ${ZoneName} отключён."
+    printf -- "${MSG[installer.firewall.closed]}\n" "${GREEN}ispmanager${WHITE}" "$ZoneName"
   fi
 }
 
@@ -850,20 +851,20 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
       # Проверяем наличие службы cockpit
       if firewall-cmd --get-services | grep -qw cockpit; then
         Down
-        echo -e "Закрываем порт доступа ${GREEN}cockpit${WHITE}?"
-        echo "Если не знаете что это такое — закрывайте"
-        if vertical_menu "current" 2 0 5 "Да" "Нет"; then
+        printf -- "${MSG[installer.cockpit.confirm]}\n" "${YELLOW}Cockpit${WHITE}"
+        printf '%s\n' "${MSG[installer.cockpit.hint]}"
+        if vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
           ZoneName="$(firewall-cmd --get-default-zone)"
           if firewall-cmd --get-zones | grep -qw "$ZoneName"; then
             firewall-cmd --zone="${ZoneName}" --remove-service=cockpit --permanent
             firewall-cmd --reload
           else
-            echo -e "${YELLOW}Зона firewalld ${ZoneName} не найдена, cockpit не изменён${WHITE}"
+            printf -- "${MSG[installer.cockpit.zone_missing]}\n" "$YELLOW$ZoneName$WHITE" Cockpit
           fi
         fi
         Up
       else
-        echo -e "${YELLOW}Служба cockpit${WHITE} не найдена, шаг пропущен"
+        printf -- "${MSG[installer.cockpit.missing]}\n" "${YELLOW}cockpit${WHITE}"
       fi
     fi
     mark_step_completed "$STEP"

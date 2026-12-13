@@ -325,3 +325,5 @@ MSG[common.cron.failed]='Не удалось настроить %s.'
 MSG[common.tmpfiles.apply]='Настраиваем постоянные права доступа к %s через tmpfiles.'
 MSG[common.tmpfiles.remove]='Удаляем ненужное правило tmpfiles для %s.'
 MSG[common.tmpfiles.failed]='Не удалось настроить постоянные права доступа к %s через tmpfiles.'
+
+MSG[common.firewall.remove]='Удаляем правило %s из зоны %s (%s).'
