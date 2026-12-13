@@ -478,6 +478,79 @@ OpenFirewall() {
   fi
 }
 
+AbortInstallerStep() {
+  printf -- "${MSG[common.rerun_installer]}\n" "${GREEN}/root/rish/ri.sh${WHITE}"
+  Down
+  RemoveRim
+  exit 1
+}
+
+ConfigureServiceRestart() {
+  local name="$1" unit="$2"
+  local directory="/etc/systemd/system/$unit.service.d"
+
+  Up
+  echo
+  printf -- "${MSG[installer.restart.setup]}\n" "$GREEN$name$WHITE"
+  printf -- "${MSG[installer.restart.delay]}\n" "${GREEN}3${WHITE}"
+  Down
+  if ! install -d -m 755 "$directory"; then
+    Up
+    printf -- "${MSG[common.folder_create_failed]}\n" "$RED$directory$WHITE"
+    AbortInstallerStep
+  fi
+  if ! cat >"$directory/local.conf" <<EOF
+[Service]
+Restart=always
+RestartSec=180
+EOF
+  then
+    Up
+    printf -- "${MSG[common.write_failed]}\n" "$RED$directory/local.conf$WHITE"
+    AbortInstallerStep
+  fi
+
+  if ! systemctl daemon-reload; then
+    Up
+    printf -- "${MSG[common.command_failed]}\n" "${RED}systemctl daemon-reload${WHITE}"
+    AbortInstallerStep
+  fi
+
+  if [[ "$(systemctl show "$unit.service" --property=Restart --value 2>/dev/null)" != "always" ]]; then
+    Up
+    printf -- "${MSG[installer.restart.verify_failed]}\n" "$RED$name$WHITE"
+    printf -- "${MSG[installer.restart.check_config]}\n" "${YELLOW}systemctl cat $unit --no-pager${WHITE}"
+    AbortInstallerStep
+  fi
+
+  if systemctl is-active --quiet "$unit.service"; then
+    Up
+    printf -- "${MSG[installer.restart.configured]}\n" "$GREEN$name$WHITE"
+    printf -- "${MSG[installer.restart.running]}\n" "$GREEN$name$WHITE"
+    Down
+  else
+    Up
+    printf -- "${MSG[installer.restart.starting]}\n" "$YELLOW$name$WHITE"
+    Down
+    if ! systemctl start "$unit.service"; then
+      Up
+      printf -- "${MSG[common.service_start_failed]}\n" "$RED$name$WHITE"
+      printf -- "${MSG[common.check_status]}\n" "${YELLOW}systemctl status $unit --no-pager -l${WHITE}"
+      AbortInstallerStep
+    fi
+    if ! systemctl is-active --quiet "$unit.service"; then
+      Up
+      printf -- "${MSG[installer.restart.inactive]}\n" "$RED$name$WHITE"
+      printf -- "${MSG[common.check_status]}\n" "${YELLOW}systemctl status $unit --no-pager -l${WHITE}"
+      AbortInstallerStep
+    fi
+    Up
+    printf -- "${MSG[installer.restart.started]}\n" "$GREEN$name$WHITE"
+    printf -- "${MSG[installer.restart.configured]}\n" "$GREEN$name$WHITE"
+    Down
+  fi
+}
+
 StopInstallation() {
   RemoveRim
   printf '%s\n' "${MSG[installer.stopped]}"
@@ -1212,34 +1285,28 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     Up
     echo
     Down
-    echo -e "Установить ${GREEN}certbot${WHITE} для получения SSL-сертификатов?"
-    if vertical_menu "current" 2 0 5 "Да" "Нет"; then
+    printf -- "${MSG[installer.certbot.confirm]}\n" "${GREEN}Certbot${WHITE}"
+    if vertical_menu current 2 0 5 "${MSG[common.yes]}" "${MSG[common.no]}"; then
       Install certbot python3-certbot-apache
       echo "───────────────────────────────────────"
-      echo -e "Регистрация ${GREEN}аккаунта Let's Encrypt${WHITE}..."
-      echo -e "Email не требуется, регистрация будет выполнена без него."
+      printf -- "${MSG[installer.certbot.register]}\n" "${GREEN}Let's Encrypt${WHITE}"
+      printf '%s\n' "${MSG[installer.certbot.no_email]}"
       echo "───────────────────────────────────────"
       if ! certbot register \
         --agree-tos \
         --register-unsafely-without-email \
         --non-interactive; then
         Up
-        echo -e "Не удалось зарегистрировать ${RED}аккаунт Let's Encrypt${WHITE}."
-        echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-        Down
-        RemoveRim
-        exit 1
+        printf -- "${MSG[installer.certbot.register_failed]}\n" "${RED}Let's Encrypt${WHITE}"
+        AbortInstallerStep
       fi
       if ! systemctl enable --now certbot-renew.timer; then
         Up
-        echo -e "Не удалось включить или запустить ${RED}certbot-renew.timer${WHITE}."
-        echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-        Down
-        RemoveRim
-        exit 1
+        printf -- "${MSG[installer.certbot.timer_failed]}\n" "${RED}certbot-renew.timer${WHITE}"
+        AbortInstallerStep
       fi
       Up
-      echo -e "${GREEN}certbot-renew.timer${WHITE} включен и запущен."
+      printf -- "${MSG[installer.certbot.timer_enabled]}\n" "${GREEN}certbot-renew.timer${WHITE}"
       Down
     fi
     mark_step_completed "$STEP"
@@ -1248,36 +1315,30 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
   STEP=4300
   if ! check_step "$STEP"; then
     Up
-    echo -e "Проверяем почтовую службу ${GREEN}Postfix${WHITE}."
+    printf -- "${MSG[installer.postfix.check]}\n" "${GREEN}Postfix${WHITE}"
     Down
     postfix_unit_files=""
     # Запрос по имени возвращает ненулевой код и при отсутствии службы.
     if ! postfix_unit_files="$(systemctl list-unit-files --type=service --no-legend --no-pager 2>&1)"; then
       Up
-      echo -e "Не удалось проверить наличие почтовой службы ${RED}Postfix${WHITE}."
+      printf -- "${MSG[installer.postfix.check_failed]}\n" "${RED}Postfix${WHITE}"
       printf '%s\n' "$postfix_unit_files"
-      echo -e "Повторите проверку вручную: ${YELLOW}systemctl list-unit-files --type=service --no-pager${WHITE}"
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-      Down
-      RemoveRim
-      exit 1
+      printf -- "${MSG[installer.postfix.retry]}\n" "${YELLOW}systemctl list-unit-files --type=service --no-pager${WHITE}"
+      AbortInstallerStep
     fi
     if grep -q '^postfix\.service[[:space:]]' <<<"$postfix_unit_files"; then
       if ! systemctl disable --now postfix.service; then
         Up
-        echo -e "Не удалось остановить или отключить ${RED}Postfix${WHITE}."
-        echo -e "Проверьте состояние службы: ${YELLOW}systemctl status postfix --no-pager -l${WHITE}"
-        echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-        Down
-        RemoveRim
-        exit 1
+        printf -- "${MSG[installer.postfix.disable_failed]}\n" "${RED}Postfix${WHITE}"
+        printf -- "${MSG[common.check_status]}\n" "${YELLOW}systemctl status postfix --no-pager -l${WHITE}"
+        AbortInstallerStep
       fi
       Up
-      echo -e "Почтовая служба ${GREEN}Postfix остановлена и отключена${WHITE}."
+      printf -- "${MSG[installer.postfix.disabled]}\n" "${GREEN}Postfix${WHITE}"
       Down
     else
       Up
-      echo -e "Почтовая служба ${GREEN}Postfix не установлена${WHITE} — отключать нечего."
+      printf -- "${MSG[installer.postfix.missing]}\n" "${GREEN}Postfix${WHITE}"
       Down
     fi
     mark_step_completed "$STEP"
@@ -1285,167 +1346,13 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
 
   STEP=4400
   if ! check_step "$STEP"; then
-    Up
-    echo
-    echo -e "Настраиваем автоматический перезапуск ${GREEN}Apache${WHITE} после непредвиденной остановки."
-    echo -e "В таком случае systemd запустит службу снова через ${GREEN}3 минуты${WHITE}."
-    Down
-    if ! install -d -m 755 /etc/systemd/system/httpd.service.d; then
-      Up
-      echo -e "Не удалось создать каталог настроек службы ${RED}Apache${WHITE}."
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-      Down
-      RemoveRim
-      exit 1
-    fi
-    if ! cat >/etc/systemd/system/httpd.service.d/local.conf <<EOF
-[Service]
-Restart=always
-RestartSec=180
-EOF
-    then
-      Up
-      echo -e "Не удалось сохранить настройки автоматического перезапуска ${RED}Apache${WHITE}."
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-      Down
-      RemoveRim
-      exit 1
-    fi
-
-    if ! systemctl daemon-reload; then
-      Up
-      echo -e "Не удалось применить настройки службы ${RED}Apache${WHITE}: команда systemctl daemon-reload завершилась ошибкой."
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-      Down
-      RemoveRim
-      exit 1
-    fi
-
-    if [[ "$(systemctl show httpd.service --property=Restart --value 2>/dev/null)" != "always" ]]; then
-      Up
-      echo -e "Не удалось подтвердить политику автоматического перезапуска ${RED}Apache${WHITE}."
-      echo -e "Проверьте настройки: ${YELLOW}systemctl cat httpd --no-pager${WHITE}"
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-      Down
-      RemoveRim
-      exit 1
-    fi
-
-    if systemctl is-active --quiet httpd.service; then
-      Up
-      echo -e "Автоматический перезапуск ${GREEN}Apache настроен${WHITE}."
-      echo -e "Служба ${GREEN}Apache уже работает${WHITE}; перезапуск не требуется."
-      Down
-    else
-      Up
-      echo -e "Служба ${YELLOW}Apache сейчас не работает${WHITE}. Запускаем её."
-      Down
-      if ! systemctl start httpd.service; then
-        Up
-        echo -e "Не удалось запустить службу ${RED}Apache${WHITE}."
-        echo -e "Проверьте состояние службы: ${YELLOW}systemctl status httpd --no-pager -l${WHITE}"
-        echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-        Down
-        RemoveRim
-        exit 1
-      fi
-      if ! systemctl is-active --quiet httpd.service; then
-        Up
-        echo -e "Команда запуска завершилась, но служба ${RED}Apache не перешла в рабочее состояние${WHITE}."
-        echo -e "Проверьте состояние службы: ${YELLOW}systemctl status httpd --no-pager -l${WHITE}"
-        echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-        Down
-        RemoveRim
-        exit 1
-      fi
-      Up
-      echo -e "Служба ${GREEN}Apache запущена${WHITE}."
-      echo -e "Автоматический перезапуск ${GREEN}Apache настроен${WHITE}."
-      Down
-    fi
+    ConfigureServiceRestart Apache httpd
     mark_step_completed "$STEP"
   fi
 
   STEP=4500
   if ! check_step "$STEP"; then
-    Up
-    echo
-    echo -e "Настраиваем автоматический перезапуск ${GREEN}MariaDB${WHITE} после непредвиденной остановки."
-    echo -e "В таком случае systemd запустит службу снова через ${GREEN}3 минуты${WHITE}."
-    Down
-    if ! install -d -m 755 /etc/systemd/system/mariadb.service.d; then
-      Up
-      echo -e "Не удалось создать каталог настроек службы ${RED}MariaDB${WHITE}."
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-      Down
-      RemoveRim
-      exit 1
-    fi
-    if ! cat >/etc/systemd/system/mariadb.service.d/local.conf <<EOF
-[Service]
-Restart=always
-RestartSec=180
-EOF
-    then
-      Up
-      echo -e "Не удалось сохранить настройки автоматического перезапуска ${RED}MariaDB${WHITE}."
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-      Down
-      RemoveRim
-      exit 1
-    fi
-
-    if ! systemctl daemon-reload; then
-      Up
-      echo -e "Не удалось применить настройки службы ${RED}MariaDB${WHITE}: команда systemctl daemon-reload завершилась ошибкой."
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-      Down
-      RemoveRim
-      exit 1
-    fi
-
-    if [[ "$(systemctl show mariadb.service --property=Restart --value 2>/dev/null)" != "always" ]]; then
-      Up
-      echo -e "Не удалось подтвердить политику автоматического перезапуска ${RED}MariaDB${WHITE}."
-      echo -e "Проверьте настройки: ${YELLOW}systemctl cat mariadb --no-pager${WHITE}"
-      echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-      Down
-      RemoveRim
-      exit 1
-    fi
-
-    if systemctl is-active --quiet mariadb.service; then
-      Up
-      echo -e "Автоматический перезапуск ${GREEN}MariaDB настроен${WHITE}."
-      echo -e "Служба ${GREEN}MariaDB уже работает${WHITE}; перезапуск не требуется."
-      Down
-    else
-      Up
-      echo -e "Служба ${YELLOW}MariaDB сейчас не работает${WHITE}. Запускаем её."
-      Down
-      if ! systemctl start mariadb.service; then
-        Up
-        echo -e "Не удалось запустить службу ${RED}MariaDB${WHITE}."
-        echo -e "Проверьте состояние службы: ${YELLOW}systemctl status mariadb --no-pager -l${WHITE}"
-        echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-        Down
-        RemoveRim
-        exit 1
-      fi
-      if ! systemctl is-active --quiet mariadb.service; then
-        Up
-        echo -e "Команда запуска завершилась, но служба ${RED}MariaDB не перешла в рабочее состояние${WHITE}."
-        echo -e "Проверьте состояние службы: ${YELLOW}systemctl status mariadb --no-pager -l${WHITE}"
-        echo -e "После устранения причины повторно запустите ${GREEN}/root/rish/ri.sh${WHITE}."
-        Down
-        RemoveRim
-        exit 1
-      fi
-      Up
-      echo -e "Служба ${GREEN}MariaDB запущена${WHITE}."
-      echo -e "Автоматический перезапуск ${GREEN}MariaDB настроен${WHITE}."
-      Down
-    fi
+    ConfigureServiceRestart MariaDB mariadb
     mark_step_completed "$STEP"
   fi
 
