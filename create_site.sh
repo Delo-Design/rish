@@ -358,13 +358,19 @@ function create_site() {
   fi
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-  created_site_name=""
-  status=0
+create_site_interactive() {
+  local site_name created_site_name="" status=0
   create_site "${1:-}" "${2:-}" created_site_name || status=$?
   if ((status != 0)) || [[ -z "$created_site_name" ]] ||
      ! bash "$RISH_HOME/backup2.sh" --new-site "$created_site_name" "$2"; then
     vertical_menu current 2 0 5 "${MSG[common.press_enter]}" || :
   fi
-  exit "$status"
+  if ((status == 0)) && [[ -n "${3:-}" ]]; then
+    printf -v "$3" '%s' "$created_site_name"
+  fi
+  return "$status"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  create_site_interactive "${1:-}" "${2:-}"
 fi

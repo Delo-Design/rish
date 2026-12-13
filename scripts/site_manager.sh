@@ -85,6 +85,25 @@ site_manager_choose_user() {
   done
 }
 
+site_manager_create_site() {
+  local directory="$SM_SITE_DIRECTORY" created RISH_LANG
+  if ((SM_CREATE_NEEDS_USER)); then
+    site_manager_choose_user || return 1
+    if ! site_manager_user_is_available "$SM_SELECTED_USER"; then
+      site_manager_message "${MSG[site.user_changed]}"
+      return 1
+    fi
+    directory="$SM_CREATE_DIRECTORY"
+  fi
+
+  # Каталоги сообщений мастера загружаются в области видимости этой функции.
+  # shellcheck source=create_site.sh
+  source "$RISH_HOME/create_site.sh" || return 1
+  create_site_interactive "$SM_CREATE_NAME" "$directory" created || return 1
+  SM_DIRECTORY="$directory"
+  SM_FILE_NAME="$created"
+}
+
 site_manager_resolve_context() {
   local current_directory current_www user_root user_real selected_real logical_real site_relative site_real parent_real document_root document_real
 
@@ -1065,17 +1084,7 @@ site_manager_main() {
     case "$action" in
       create)
         ((SM_CREATE_AVAILABLE)) || continue
-        if ((SM_CREATE_NEEDS_USER)); then
-          if site_manager_choose_user; then
-            if site_manager_user_is_available "$SM_SELECTED_USER"; then
-              bash "${RISH_HOME}/create_site.sh" "" "$SM_CREATE_DIRECTORY"
-            else
-              site_manager_message "${MSG[site.user_changed]}"
-            fi
-          fi
-        else
-          bash "${RISH_HOME}/create_site.sh" "$SM_CREATE_NAME" "$SM_SITE_DIRECTORY"
-        fi
+        site_manager_create_site && default_action=permissions
         ;;
       permissions)
         ((SM_PERMISSIONS_AVAILABLE)) || continue
