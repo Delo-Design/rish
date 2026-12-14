@@ -108,15 +108,32 @@ rish_server_save_language() (
 )
 
 rish_server_select_language() {
-  local previous="${RISH_LANG:-ru}" selected=0 language
-  [[ "$previous" == en ]] && selected=1
+  local previous="${RISH_LANG:-ru}" selected=0 language dir name choice
+  local -a codes=() names=()
+  local -A seen=()
+
+  # RU и EN всегда первые. Для списка читаем только самоназвания языков.
+  for dir in "$RISH_HOME"/lang/{ru,en} "$RISH_HOME"/lang/*; do
+    [[ -f "$dir/name.txt" && -r "$dir/name.txt" ]] || continue
+    language=${dir##*/}
+    [[ "$language" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
+    [[ -z "${seen[$language]:-}" ]] || continue
+    name=$(<"$dir/name.txt")
+    [[ "$name" =~ [^[:space:]] && "$name" != *[[:cntrl:]]* ]] || continue
+    [[ "$name" != nomouse && "$name" != default=* ]] || continue
+    seen[$language]=1
+    if [[ "$language" == "$previous" ]]; then
+      selected=${#codes[@]}
+    fi
+    codes+=("$language")
+    names+=("$name")
+  done
+
   printf '%s\n\n' "${MSG[server.menu.language]}"
-  vertical_menu current 2 0 20 "default=$selected" "${MSG[server.language.ru]}" "${MSG[server.language.en]}"
-  case $? in
-    0) language=ru ;;
-    1) language=en ;;
-    *) return 0 ;;
-  esac
+  vertical_menu current 2 0 20 "default=$selected" "${names[@]}"
+  choice=$?
+  (( choice != 255 && choice < ${#codes[@]} )) || return 0
+  language=${codes[choice]}
   [[ "$language" != "$previous" ]] || return 0
   rish_server_save_language "$language" || return 1
   RISH_LANG=$language

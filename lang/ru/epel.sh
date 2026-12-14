@@ -3,7 +3,7 @@
 MSG[epel.openh264.os_failed]='Не удалось определить версию ОС для настройки зеркала OpenH264.'
 MSG[epel.openh264.prepare_failed]='Не удалось подготовить настройки зеркала OpenH264 для файла %s.'
 MSG[epel.openh264.save_failed]='Не удалось сохранить настройки зеркала OpenH264 в файле %s.'
-MSG[epel.openh264.added]='Для OpenH264 добавлено резервное зеркало Яндекса.'
+MSG[epel.openh264.configured]='Для OpenH264 настроено резервное зеркало Яндекса.'
 MSG[epel.openh264.install_continues]='Не удалось настроить резервное зеркало OpenH264. Установка RISH продолжается.'
 MSG[epel.openh264.update_continues]='Не удалось настроить резервное зеркало OpenH264. Обновление RISH продолжается.'
 MSG[epel.openh264.retry_install]='RISH повторит попытку при следующем запуске установки или обновления.'

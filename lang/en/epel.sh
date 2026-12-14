@@ -3,7 +3,7 @@
 MSG[epel.openh264.os_failed]='Could not determine the OS version needed to configure the OpenH264 mirror.'
 MSG[epel.openh264.prepare_failed]='Could not prepare the OpenH264 mirror settings for %s.'
 MSG[epel.openh264.save_failed]='Could not save the OpenH264 mirror settings to %s.'
-MSG[epel.openh264.added]='Added the Yandex mirror as a fallback for OpenH264.'
+MSG[epel.openh264.configured]='Configured the Yandex mirror as a fallback for OpenH264.'
 MSG[epel.openh264.install_continues]='Could not configure the fallback mirror for OpenH264. RISH installation will continue.'
 MSG[epel.openh264.update_continues]='Could not configure the fallback mirror for OpenH264. The RISH update will continue.'
 MSG[epel.openh264.retry_install]='RISH will try again the next time you run the installer or update RISH.'

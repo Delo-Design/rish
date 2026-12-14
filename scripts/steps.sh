@@ -40,6 +40,7 @@ rish_register_step 900 "Установка mc, cronie, logrotate, idn2, epel-rel
 rish_register_step 925 "Проверка правил и запуска ротации системных журналов"
 rish_register_step 950 "Проверка ветки EPEL для минорной версии EL"
 rish_register_step 975 "Добавление резервного зеркала Cisco OpenH264"
+rish_register_step 980 "Исправление адреса резервного зеркала Cisco OpenH264"
 rish_register_step 1000 "Установка age для шифрования бэкапов"
 rish_register_step 1100 "Установка pv"
 rish_register_step 1200 "Ограничение пользовательского CRON через cron.allow"

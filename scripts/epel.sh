@@ -5,22 +5,41 @@ _rish_epel_prepare_openh264_mirror() {
     local source_file="$1"
     local prepared_file="$2"
     local os_major="$3"
-    local mirror_url='https://mirror.yandex.ru/mirrors/codecs.fedoraproject.org/openh264/epel/$releasever_major/$basearch/'
+    local mode="${4:-configure}"
+    local mirror_root='https://mirror.yandex.ru/mirrors/codecs.fedoraproject.org/openh264/epel/'
+    local mirror_path='$basearch/'
 
     case "$os_major" in
-        9) mirror_url+='os/' ;;
+        9) mirror_path+='os/' ;;
         10) ;;
         *) return 1 ;;
     esac
 
-    # Сохраняем metalink: DNF добавляет baseurl к полученным из него зеркалам.
-    # Пользовательские источники и остальные секции репозиториев не меняем.
-    awk -v mirror_url="$mirror_url" '
-        function flush_section(    i, key, value, official_metalink, other_source) {
+    # Старые версии DNF на EL9 не подставляют $releasever_major.
+    # При обновлении заменяем только прежний адрес с комментарием RISH.
+    awk -v mode="$mode" -v mirror_url="${mirror_root}${os_major}/${mirror_path}" \
+        -v legacy_url="${mirror_root}\$releasever_major/${mirror_path}" '
+        BEGIN { marker = "# RISH: резервное зеркало для недоступных пакетов Cisco OpenH264." }
+
+        function flush_section(    i, key, value, official_metalink, other_source, legacy_line) {
             official_metalink = 0
             other_source = 0
             if (repository_id == "epel-cisco-openh264") {
-                for (i = 1; i <= line_count; i++) {
+                for (i = 2; i <= line_count; i++) {
+                    if (lines[i] == marker) {
+                        if (legacy_line || lines[i + 1] != ("baseurl=" legacy_url)) {
+                            other_source = 1
+                            break
+                        }
+                        legacy_line = ++i
+                        continue
+                    }
+                    if (lines[i] ~ /^[[:space:]]*([#;]|$)/) continue
+                    # Не меняем секции с многострочными списками адресов.
+                    if (lines[i] !~ /^[[:space:]]*[[:alnum:]_-]+[[:space:]]*=/) {
+                        other_source = 1
+                        break
+                    }
                     if (lines[i] !~ /^[[:space:]]*(baseurl|metalink|mirrorlist)[[:space:]]*=/) continue
                     key = lines[i]
                     sub(/=.*/, "", key)
@@ -31,19 +50,25 @@ _rish_epel_prepare_openh264_mirror() {
                     if (key == "metalink" &&
                         value ~ /^https?:\/\/mirrors\.fedoraproject\.org\/metalink\?/ &&
                         value ~ /[?&]repo=epel-cisco-openh264-/) {
-                        official_metalink = 1
+                        official_metalink++
                     } else {
                         other_source = 1
+                        break
                     }
                 }
             }
 
-            for (i = 1; i <= line_count; i++) print lines[i]
-            if (official_metalink && !other_source) {
-                print "# RISH: резервное зеркало для недоступных пакетов Cisco OpenH264."
-                print "baseurl=" mirror_url
-                changed = 1
+            if (official_metalink == 1 && !other_source) {
+                if (legacy_line) {
+                    lines[legacy_line] = "baseurl=" mirror_url
+                    changed = 1
+                } else if (mode == "configure") {
+                    lines[++line_count] = marker
+                    lines[++line_count] = "baseurl=" mirror_url
+                    changed = 1
+                }
             }
+            for (i = 1; i <= line_count; i++) print lines[i]
         }
 
         /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
@@ -57,12 +82,14 @@ _rish_epel_prepare_openh264_mirror() {
         { lines[++line_count] = $0 }
         END {
             flush_section()
-            if (!changed) exit 2
+            # Код 2 у gawk означает фатальную ошибку.
+            if (!changed) exit 10
         }
     ' "$source_file" >"$prepared_file"
 }
 
 rish_configure_openh264_mirror() {
+    local mode="${1:-configure}"
     local os_major
     local repository_file
     local prepared_file
@@ -80,7 +107,11 @@ rish_configure_openh264_mirror() {
 
     for repository_file in /etc/yum.repos.d/*.repo; do
         [[ -f "$repository_file" ]] || continue
-        grep -qE '^[[:space:]]*\[epel-cisco-openh264\][[:space:]]*$' "$repository_file" || continue
+        grep -E '^[[:space:]]*\[epel-cisco-openh264\][[:space:]]*$' "$repository_file" >/dev/null || {
+            [[ $? -eq 1 ]] && continue
+            printf -- "${MSG[common.file_read_failed]}\n" "$repository_file" >&2
+            return 1
+        }
         if [[ -L "$repository_file" ]]; then
             printf -- "${MSG[common.symlink_forbidden]}\n" "$repository_file" >&2
             return 1
@@ -89,11 +120,11 @@ rish_configure_openh264_mirror() {
             printf '%s\n' "${MSG[common.temp_file_failed]}" >&2
             return 1
         fi
-        _rish_epel_prepare_openh264_mirror "$repository_file" "$prepared_file" "$os_major"
-        prepare_status=$?
+        prepare_status=0
+        _rish_epel_prepare_openh264_mirror "$repository_file" "$prepared_file" "$os_major" "$mode" || prepare_status=$?
         case "$prepare_status" in
             0) ;;
-            2)
+            10)
                 rm -f -- "$prepared_file"
                 continue
                 ;;
@@ -120,9 +151,25 @@ rish_configure_openh264_mirror() {
             printf -- "${MSG[epel.openh264.save_failed]}\n" "$repository_file" >&2
             return 1
         fi
-        printf '%s\n' "${MSG[epel.openh264.added]}"
+        printf '%s\n' "${MSG[epel.openh264.configured]}"
         printf -- "${MSG[common.backup_file]}\n" "$backup_dir/${repository_file##*/}"
     done
+}
+
+rish_run_openh264_steps() {
+    local mode=configure
+
+    if check_step 975; then
+        if check_step 980; then
+            return 0
+        fi
+        # Не восстанавливаем зеркало, если администратор его удалил.
+        mode=repair
+    fi
+
+    rish_configure_openh264_mirror "$mode" || return 1
+    mark_step_completed 975
+    mark_step_completed 980
 }
 
 _rish_epel_read_single_baseurl() {

@@ -11,8 +11,6 @@ MSG[server.menu.ssh]='Включить/отключить авторизацию
 MSG[server.menu.dns]='Включить/отключить управление DNS'
 MSG[server.menu.external_dns]='Добавить внешние DNS'
 MSG[server.menu.language]='Язык интерфейса / Language'
-MSG[server.language.ru]='Русский'
-MSG[server.language.en]='English'
 
 MSG[server.info.version]='Версия RISH: %s'
 MSG[server.info.version_unknown]='не определена'

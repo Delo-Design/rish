@@ -11,8 +11,6 @@ MSG[server.menu.ssh]='Enable or disable SSH password authentication'
 MSG[server.menu.dns]='Enable or disable DNS management'
 MSG[server.menu.external_dns]='Add external DNS servers'
 MSG[server.menu.language]='Язык интерфейса / Language'
-MSG[server.language.ru]='Русский'
-MSG[server.language.en]='English'
 
 MSG[server.info.version]='RISH version: %s'
 MSG[server.info.version_unknown]='unknown'

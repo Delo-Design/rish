@@ -783,13 +783,8 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     mark_step_completed "$STEP" || exit 1
   fi
 
-  STEP=975
-  if ! check_step "$STEP"; then
-    if rish_configure_openh264_mirror; then
-      mark_step_completed "$STEP"
-    else
-      printf '%s\n' "${MSG[epel.openh264.install_continues]}" "${MSG[epel.openh264.retry_install]}"
-    fi
+  if ! rish_run_openh264_steps; then
+    printf '%s\n' "${MSG[epel.openh264.install_continues]}" "${MSG[epel.openh264.retry_install]}"
   fi
 
   STEP=1000

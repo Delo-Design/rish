@@ -178,13 +178,8 @@ if ! check_step "$STEP"; then
   mark_step_completed "$STEP" || exit 1
 fi
 
-STEP=975
-if ! check_step "$STEP"; then
-  if rish_configure_openh264_mirror; then
-    mark_step_completed "$STEP"
-  else
-    printf '%s\n' "${MSG[epel.openh264.update_continues]}" "${MSG[epel.openh264.retry_update]}"
-  fi
+if ! rish_run_openh264_steps; then
+  printf '%s\n' "${MSG[epel.openh264.update_continues]}" "${MSG[epel.openh264.retry_update]}"
 fi
 
 STEP=200
