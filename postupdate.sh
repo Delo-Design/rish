@@ -75,12 +75,6 @@ for archive in /root/rish/phpMyAdmin-*-all-languages.tar.gz; do
   fi
 done
 
-# На чистой установке наблюдатель понадобится только при первом подключении.
-# Существующие подключения получают его без повторного включения сайтов.
-if compgen -G '/etc/systemd/system/paths.target.wants/rish-joomla-backup@*.path' >/dev/null; then
-  /bin/bash /root/rish/scripts/joomla_backup.sh install-storage || exit 1
-fi
-
 if ! check_step "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"; then
   RISH_HOME=/root/rish rish_load_messages server_management || exit 1
   rish_dns_management_migrate_legacy_state

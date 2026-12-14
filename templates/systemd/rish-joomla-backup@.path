@@ -4,6 +4,7 @@ Description=RISH backup requests from the site admin panel (%f)
 [Path]
 PathExists=%f/inbox/backup.request
 PathExists=%f/inbox/export.request
+PathExists=%f/inbox/cloud-check.request
 PathExists=%f/inbox/cloud-list.request
 PathExistsGlob=%f/inbox/cloud-fetch.*.request
 PathExistsGlob=%f/inbox/delete.*.request

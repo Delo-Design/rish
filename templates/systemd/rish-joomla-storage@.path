@@ -1,9 +1,0 @@
-[Unit]
-Description=Watch RISH backup storage settings (%f)
-
-[Install]
-WantedBy=paths.target
-
-[Path]
-PathChanged=%f
-Unit=rish-joomla-storage.service

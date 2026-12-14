@@ -113,7 +113,6 @@ backup_joomla_connected_sites() {
             fi
             # Даже при закрытом приёме заявок служба может ещё работать.
             if [[ "$inbox_mode" != "0:$site_gid:730" ]]; then
-                [[ "${1:-}" != open ]] || continue
                 unit="$(systemd-escape --path -- "$job_dir")" || continue
                 unit="rish-joomla-backup@$unit"
                 if ! systemctl is-active --quiet "$unit.path" 2>/dev/null &&

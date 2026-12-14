@@ -211,57 +211,6 @@ publish_schedule() {
     fi
 }
 
-# Отдельный экземпляр .path на файл. При нескольких PathChanged в одном юните
-# после переименования файла systemd может пропустить следующую атомарную замену.
-storage_watch_paths() (
-    local backupall2="" server="" rclone_remote=""
-    printf '%s\n' "$RISH_DIR/rish_config.sh" "$RISH_DIR/site_databases" \
-        /root/.config/rclone/rclone.conf /root/.rclone.conf
-    if backup_joomla_read_config "$RISH_DIR" && [[ "$backupall2" == /* && "$backupall2" != *[$'\r\n']* ]]; then
-        printf '%s\n' "$backupall2"
-    else
-        printf '%s\n' "$RISH_DIR/backup_list_all"
-    fi
-)
-
-configure_storage_watch() (
-    local name=rish-joomla-storage path unit file link changed=0
-    local -a start=() stop=()
-    local -A needed=()
-    if [[ "$1" == install ]]; then
-        for file in "$name@.path" "$name.service"; do
-            if ! cmp -s -- "$RISH_DIR/templates/systemd/$file" "$SYSTEMD_DIR/$file"; then
-                install -o root -g root -m 0644 -- "$RISH_DIR/templates/systemd/$file" "$SYSTEMD_DIR/$file" || return 1
-                changed=1
-            fi
-        done
-        if ((changed)); then
-            systemctl daemon-reload || return 1
-        fi
-        systemctl enable "$name.service" || return 1
-    fi
-
-    while IFS= read -r path; do
-        unit="$(systemd-escape --path --template="$name@.path" -- "$path")" || return 1
-        needed["$unit"]=1
-        if [[ "$1" == install || ! -L "$SYSTEMD_DIR/paths.target.wants/$unit" ]]; then
-            start+=("$unit")
-        fi
-    done < <(storage_watch_paths)
-    for link in "$SYSTEMD_DIR/paths.target.wants/$name@"*.path; do
-        [[ -L "$link" ]] || continue
-        unit=${link##*/}
-        [[ -n "${needed[$unit]:-}" ]] || stop+=("$unit")
-    done
-    # При смене backupall2 не ждём запуска .path из активированной им службы.
-    if ((${#start[@]})); then
-        systemctl --no-block enable --now "${start[@]}" || return 1
-    fi
-    if ((${#stop[@]})); then
-        systemctl --no-block disable --now "${stop[@]}" || return 1
-    fi
-)
-
 cloud_access_enabled() {
     local path="$JOB_DIR/cloud-enabled"
     [[ -f "$path" && ! -L "$path" && ! -s "$path" &&
@@ -283,65 +232,33 @@ publish_cloud_access() {
     fi
 }
 
-sync_site_storage() (
-    local DATABASE access_lock enabled=0
-    site_paths "$1" "$2"
-    exec {access_lock}>>"/run/lock/rish-backup-access-$SITE_UID.lock" || return 1
-    flock -x "$access_lock" || return 1
-    trusted_directory "$JOB_DIR" "$SITE_GID" 750 && trusted_directory "$WORK_DIR" 0 700 || return 1
-    trusted_directory "$INBOX" "$SITE_GID" 730 || return 0
-    if [[ -n "$3" ]]; then
-        if read_site_database; then
-            [[ "$DATABASE" != "$3" ]] || enabled=1
-        elif [[ $? == 2 ]]; then
-            publish_cloud_access 0 || return 1
-            return 2
-        fi
+refresh_cloud_access() {
+    local database="$1" row enabled=0
+    if [[ -n "$database" ]] &&
+       row="$(backup_joomla_cloud_sites "$RISH_DIR" "$SITE_USER" "$SITE_NAME" "$database")" &&
+       [[ -n "$row" ]]; then
+        enabled=1
     fi
     publish_cloud_access "$enabled"
+}
+
+process_cloud_check() (
+    local marker="$INBOX/cloud-check.request" access_lock DATABASE result=0
+    [[ -e "$marker" || -L "$marker" ]] || return 0
+    exec {access_lock}>>"/run/lock/rish-backup-access-$SITE_UID.lock" || return 1
+    flock -x "$access_lock" || return 1
+
+    # Пока заявка видна в inbox, Joomla скрывает прежний результат проверки.
+    if valid_claim "$marker" && trusted_directory "$INBOX" "$SITE_GID" 730; then
+        read_site_database || DATABASE=""
+        if ! refresh_cloud_access "$DATABASE"; then
+            printf '%s\n' "${MSG[joomla_backup.cloud_save]}" >&2
+            result=1
+        fi
+    fi
+    discard_claim "$marker" || return 1
+    return "$result"
 )
-
-sync_storage_once() {
-    local user site status=0
-    local -A cloud=()
-    configure_storage_watch refresh || return 1
-    backup_joomla_cloud_index cloud "$RISH_DIR" || status=$?
-    while IFS=';' read -r user site _; do
-        if sync_site_storage "$user" "$site" "${cloud[$user/$site]:-}"; then
-            continue
-        elif [[ $? == 2 ]]; then
-            status=2
-        else
-            printf '%s (%s/%s)\n' "${MSG[joomla_backup.cloud_save]}" "$user" "$site" >&2
-            ((status != 0)) || status=1
-        fi
-    done < <(backup_joomla_connected_sites open)
-    return "$status"
-}
-
-storage_settings_stamp() {
-    local -a paths=()
-    mapfile -t paths < <(storage_watch_paths)
-    stat -c '%n:%d:%i:%z' -- "${paths[@]}" 2>/dev/null || :
-}
-
-# Во время обхода всех сайтов systemd может объединить несколько изменений.
-# Повторяем сверку, если настройки успели поменяться или база временно недоступна.
-sync_storage() {
-    local before status attempt
-    for attempt in 1 2 3; do
-        before="$(storage_settings_stamp)"
-        status=0
-        sync_storage_once || status=$?
-        if [[ "$status" != 2 && "$before" == "$(storage_settings_stamp)" ]]; then
-            return "$status"
-        fi
-        if ((status == 2 && attempt < 3)); then
-            sleep "$((attempt * 2))"
-        fi
-    done
-    return "$status"
-}
 
 prepare_cloud_fetch_lock() {
     local path="$JOB_DIR/cloud-fetch.lock" temporary
@@ -396,7 +313,7 @@ rollback_activation() {
 }
 
 enable_site() (
-    local database="$3" unit template temporary access_lock active=0 enabled=0 cloud_row cloud_enabled=0
+    local database="$3" unit template temporary access_lock active=0 enabled=0
     local activation_started=0 inbox_was_open=0 previous_db="" previous_cloud=0
     site_paths "$1" "$2"
     valid_backup_database_name "$database" || fail "${MSG[common.db_name_invalid]}" "$database"
@@ -427,7 +344,6 @@ enable_site() (
     fi
     publish_schedule || fail "${MSG[joomla_backup.schedule_failed]}"
     prepare_cloud_fetch_lock || fail "${MSG[joomla_backup.download_lock]}"
-    configure_storage_watch install || fail "${MSG[joomla_backup.cloud_prepare]}"
     for template in path service; do
         install -o root -g root -m 0644 -- \
             "$RISH_DIR/templates/systemd/rish-joomla-backup@.$template" \
@@ -453,11 +369,7 @@ enable_site() (
         fail "${MSG[joomla_backup.db_save]}"
     fi
     previous_db="$temporary.old"
-    if cloud_row="$(backup_joomla_cloud_sites "$RISH_DIR" "$SITE_USER" "$SITE_NAME" "$database")" &&
-       [[ -n "$cloud_row" ]]; then
-        cloud_enabled=1
-    fi
-    publish_cloud_access "$cloud_enabled" || fail "${MSG[joomla_backup.cloud_save]}"
+    refresh_cloud_access "$database" || fail "${MSG[joomla_backup.cloud_prepare]}"
     chmod 0730 -- "$INBOX" || fail "${MSG[joomla_backup.enable_failed]}"
     trap - EXIT HUP INT TERM
     rm -f -- "$previous_db"
@@ -556,7 +468,7 @@ cancel_pending_requests() (
         done
     fi
     for directory in "$INBOX" "$WORK_DIR"; do
-        for claim in "$directory"/{backup.request,export.request,cloud-list.request,cloud-fetch.*.request,delete.*.request,backup.request.duplicate,export.request.duplicate}; do
+        for claim in "$directory"/{backup.request,export.request,cloud-check.request,cloud-list.request,cloud-fetch.*.request,delete.*.request,backup.request.duplicate,export.request.duplicate}; do
             if [[ -e "$claim" || -L "$claim" ]]; then
                 discard_claim "$claim" || return 1
             fi
@@ -893,6 +805,7 @@ run_site() {
     find "$JOB_DIR" "$DOWNLOADS" -mindepth 1 -maxdepth 1 -type d -uid 0 -name '.export.????????' \
         -exec rm -rf -- {} + || status=1
     process_delete_requests || status=1
+    process_cloud_check || status=1
     process_request backup || status=1
     process_request export || status=1
     process_cloud_requests || status=1
@@ -901,10 +814,6 @@ run_site() {
 
 ((EUID == 0)) || fail "${MSG[common.root_required]}"
 case "${1:-}:$#" in
-    install-storage:1)
-        configure_storage_watch install && systemctl --no-block start rish-joomla-storage.service
-        ;;
-    sync-storage:1) sync_storage ;;
     enable:4) enable_site "$2" "$3" "$4" ;;
     disable:3) disable_site "$2" "$3" ;;
     run:2) run_site "$2" ;;
