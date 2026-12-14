@@ -150,8 +150,12 @@ current_backup_site_database() {
             return 1
         fi
     fi
-    # У ранее подключённых сайтов имя БД могло быть задано вручную.
-    db_name="${mapped_db:-${3:-$site_name}}"
+    db_name="${mapped_db:-$site_name}"
+    # Для определения режима хранилища достаточно настроек сайта.
+    if [[ "${3:-}" == --name-only ]]; then
+        printf '%s\n' "$db_name"
+        return 0
+    fi
     if ! db="$(lookup_backup_database "$db_name" exact)"; then
         printf -- "${MSG[common.db_check_failed]}\n" "$YELLOW$db_name$WHITE" >&2
         return 2
@@ -163,27 +167,9 @@ current_backup_site_database() {
     printf '%s\n' "$db"
 }
 
-backup_joomla_saved_database() {
-    local file="/var/www/$1/backups/$2/database" db
-    [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%g:%a' -- "$file")" == 0:0:600 ]] &&
-        IFS= read -r db < "$file" && valid_backup_database_name "$db" &&
-        printf '%s\n' "$db"
-}
-
-backup_joomla_activation_database() {
-    local user="$1" site="$2" saved="" job="/var/www/$1/backups/$2"
-    if [[ -d "$job" ]] && backup_root_managed_path "$job"; then
-        saved="$(backup_joomla_saved_database "$user" "$site")" || saved=""
-    fi
-    current_backup_site_database "$user" "$site" "$saved"
-}
-
 backup_joomla_check_site() {
-    local user="$1" site="$2" db="$3" current
-    [[ -d "/var/www/$user/www/$site" ]] && is_site "$site" "/var/www/$user/www/$site" &&
-        valid_backup_database_name "$db" &&
-        current="$(current_backup_site_database "$user" "$site" "$db")" &&
-        [[ "$current" == "$db" ]]
+    local user="$1" site="$2"
+    [[ -d "/var/www/$user/www/$site" ]] && is_site "$site" "/var/www/$user/www/$site"
 }
 
 # Загружаем настройки хранилища только при проверке облачных операций.
@@ -205,12 +191,15 @@ backup_joomla_storage_valid() {
        "/$server/" != */../* && "/$server/" != */./* ]]
 }
 
-# Одна выборка списка и подключений на все сайты. При передаче пользователя,
-# домена и БД проверяется только эта тройка. Выход — user;site;db;путь.
+# Для меню и подключения сверяем список с настройками сайта без запроса к MariaDB.
+# При выполнении задания передаётся уже проверенная БД. Выход — user;site;db;путь.
 backup_joomla_cloud_sites() (
     local RISH_HOME="$1" backupall2="" server="" rclone_remote="" rows available
-    local user site db remote policy
+    local user site db remote policy expected
     shift
+    if (($# == 3)) && ! valid_backup_database_name "$3"; then
+        return 0
+    fi
     backup_joomla_read_config "$RISH_HOME" || return 1
     [[ -f "$backupall2" ]] || return 0
     rows="$(backup_joomla_site_records "$@")" || return 1
@@ -226,6 +215,10 @@ backup_joomla_cloud_sites() (
         remote="$(backup_crypto_trim "$remote")"
         remote="${remote:-$rclone_remote}"
         backup_joomla_storage_valid "$remote" && grep -Fxq -- "$remote:" <<< "$available" || continue
+        if (($# < 3)); then
+            expected="$(current_backup_site_database "$user" "$site" --name-only 2>/dev/null)" || continue
+            [[ "$db" == "$expected" ]] || continue
+        fi
         printf '%s;%s;%s;%s\n' "$user" "$site" "$db" "$remote:$server/$user"
     done <<< "$rows"
     return 0

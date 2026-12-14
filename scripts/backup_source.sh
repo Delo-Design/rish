@@ -1,5 +1,35 @@
 #!/bin/bash
 
+BACKUP_EXPORT_RESERVE_BYTES=536870912
+
+# Вызывать под общей блокировкой до создания нового рабочего каталога.
+backup_cleanup_exports() {
+    local downloads="$1"
+    [[ "$downloads" == /*/downloads && -d "$downloads" && ! -L "$downloads" ]] || return 1
+    find "${downloads%/*}" "$downloads" -mindepth 1 -maxdepth 1 -type d -uid 0 -name '.export.????????' \
+        -exec rm -rf -- {} +
+}
+
+backup_free_bytes() {
+    local available
+    available="$(LC_ALL=C df -B1 --output=avail -- "$1")" || return 1
+    available="${available##*$'\n'}"
+    available="${available//[[:space:]]/}"
+    [[ "$available" =~ ^[0-9]{1,18}$ ]] || return 1
+    printf '%s\n' "$available"
+}
+
+# Лимит размера очередного файла в КиБ для ulimit -f. Пересчитываем его
+# после каждого этапа экспорта или скачивания в каталог сайта.
+backup_export_blocks() {
+    local available reserve="$BACKUP_EXPORT_RESERVE_BYTES"
+    if ! available="$(backup_free_bytes "$1")" || ((available < reserve + 1024)); then
+        printf -- "${MSG[joomla_backup.reserve]}\n" "$((reserve / 1024 / 1024))" >&2
+        return 1
+    fi
+    printf '%s\n' "$(((available - reserve) / 1024))"
+}
+
 site_backup_group_gid() {
     local user="$1" uid="$2" site_gid="$3" allow_empty="${4:-0}"
     local entry gid members apache_groups
@@ -43,6 +73,23 @@ backup_source_tar_transform() {
     # Преобразуем имена записей и жёстких ссылок, сохраняя текст симлинков.
     printf 'flags=rh;s|^\\./|%s/|;s|^\\.$|%s/|' "$name" "$name"
 }
+
+# Для скачивания кладём дамп рядом с каталогом сайта в один архив.
+# В хранилище файлы и SQL передаются отдельными потоками.
+backup_source_tar_gzip() (
+    local base="$1" path="$2" name="$3" scope="$4" dump_dir="$5" transform
+    shift 5
+    local -a tar_env=(/usr/bin/env -u TAR_OPTIONS) entries=(-- .)
+    if [[ "$scope" == admin ]]; then
+        tar_env=(/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C)
+    fi
+    if [[ -n "$dump_dir" ]]; then
+        entries=(. -C "$dump_dir" -- "$name.sql.gz")
+    fi
+    backup_source_enter_user "$base" "$path" || return 2
+    transform="$(backup_source_tar_transform "$name")" || return 2
+    "${tar_env[@]}" /usr/bin/tar -czf - --transform="$transform" "$@" "${entries[@]}"
+)
 
 # Удаляем только служебные команды mariadb-dump. В INSERT те же слова могут быть данными сайта.
 backup_filter_sql_dump() {

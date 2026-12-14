@@ -22,7 +22,6 @@ source "$RISH_DIR/scripts/joomla_backup_config.sh" || exit 1
 SITE_ROOT=/var/www
 SYSTEMD_DIR=/etc/systemd/system
 BACKUP_LOCK=/run/lock/rish-backup.lock
-DISK_RESERVE=536870912
 REQUEST_COOLDOWN=60
 
 fail() {
@@ -233,9 +232,8 @@ publish_cloud_access() {
 }
 
 refresh_cloud_access() {
-    local database="$1" row enabled=0
-    if [[ -n "$database" ]] &&
-       row="$(backup_joomla_cloud_sites "$RISH_DIR" "$SITE_USER" "$SITE_NAME" "$database")" &&
+    local row enabled=0
+    if row="$(backup_joomla_cloud_sites "$RISH_DIR" "$SITE_USER" "$SITE_NAME" "$@")" &&
        [[ -n "$row" ]]; then
         enabled=1
     fi
@@ -276,18 +274,9 @@ prepare_cloud_fetch_lock() {
 
 rollback_activation() {
     local unit="$1" active="$2" enabled="$3" activation_started="$4" inbox_was_open="$5"
-    local path_unit="rish-joomla-backup@$unit.path" previous_db="$6" previous_cloud="$7"
+    local path_unit="rish-joomla-backup@$unit.path" previous_cloud="$6"
 
-    # Восстанавливаем привязку БД до возобновления приёма заявок.
-    if [[ -n "$previous_db" ]]; then
-        if [[ -f "$previous_db" ]]; then
-            mv -fT -- "$previous_db" "$JOB_DIR/database"
-        else
-            rm -f -- "$JOB_DIR/database"
-        fi || {
-            printf '%s\n' "${MSG[joomla_backup.db_restore]}" >&2
-            return 1
-        }
+    if [[ -n "$previous_cloud" ]]; then
         publish_cloud_access "$previous_cloud" || return 1
     fi
 
@@ -313,12 +302,11 @@ rollback_activation() {
 }
 
 enable_site() (
-    local database="$3" unit template temporary access_lock active=0 enabled=0
-    local activation_started=0 inbox_was_open=0 previous_db="" previous_cloud=0
+    local unit template access_lock active=0 enabled=0
+    local activation_started=0 inbox_was_open=0 previous_cloud=""
     site_paths "$1" "$2"
-    valid_backup_database_name "$database" || fail "${MSG[common.db_name_invalid]}" "$database"
     check_user_directory
-    backup_joomla_check_site "$SITE_USER" "$SITE_NAME" "$database" || fail "${MSG[common.db_check_failed]}" "$database"
+    backup_joomla_check_site "$SITE_USER" "$SITE_NAME" || fail "${MSG[joomla_backup.site_invalid]}"
     (open_site_source) || exit 1
     unit="$(systemd-escape --path -- "$JOB_DIR")" || fail "${MSG[joomla_backup.unit_name]}"
 
@@ -331,17 +319,13 @@ enable_site() (
     prepare_directory "$WORK_DIR" 0 700
     systemctl is-active --quiet "rish-joomla-backup@$unit.path" && active=1
     systemctl is-enabled --quiet "rish-joomla-backup@$unit.path" && enabled=1
-    cloud_access_enabled && previous_cloud=1
-    trap 'rollback_activation "$unit" "$active" "$enabled" "$activation_started" "$inbox_was_open" "$previous_db" "$previous_cloud"' EXIT
+    trap 'rollback_activation "$unit" "$active" "$enabled" "$activation_started" "$inbox_was_open" "$previous_cloud"' EXIT
     trap 'exit 1' HUP INT TERM
     if trusted_directory "$INBOX" "$SITE_GID" 730; then
         inbox_was_open=1
         chmod 0710 -- "$INBOX" || fail "${MSG[joomla_backup.inbox_pause]}"
     fi
     prepare_directory "$INBOX" "$SITE_GID" 710
-    if [[ -L "$JOB_DIR/database" || ( -e "$JOB_DIR/database" && ! -f "$JOB_DIR/database" ) ]]; then
-        fail "${MSG[joomla_backup.db_prepare]}"
-    fi
     publish_schedule || fail "${MSG[joomla_backup.schedule_failed]}"
     prepare_cloud_fetch_lock || fail "${MSG[joomla_backup.download_lock]}"
     for template in path service; do
@@ -359,20 +343,10 @@ enable_site() (
         fail "${MSG[joomla_backup.enable_failed]}"
     fi
 
-    # Меняем привязку БД только после запуска обработчика. Пока приём заявок
-    # не открыт, прежний файл доступен для отката через жёсткую ссылку.
-    temporary="$(mktemp -- "$WORK_DIR/database.XXXXXXXX")" || fail "${MSG[joomla_backup.db_prepare]}"
-    if ! printf '%s\n' "$database" > "$temporary" ||
-       { [[ -f "$JOB_DIR/database" ]] && ! ln -T -- "$JOB_DIR/database" "$temporary.old"; } ||
-       ! mv -fT -- "$temporary" "$JOB_DIR/database"; then
-        rm -f -- "$temporary" "$temporary.old"
-        fail "${MSG[joomla_backup.db_save]}"
-    fi
-    previous_db="$temporary.old"
-    refresh_cloud_access "$database" || fail "${MSG[joomla_backup.cloud_prepare]}"
+    if cloud_access_enabled; then previous_cloud=1; else previous_cloud=0; fi
+    refresh_cloud_access || fail "${MSG[joomla_backup.cloud_prepare]}"
     chmod 0730 -- "$INBOX" || fail "${MSG[joomla_backup.enable_failed]}"
     trap - EXIT HUP INT TERM
-    rm -f -- "$previous_db"
     printf -- "${MSG[joomla_backup.job_dir]}\n" "$JOB_DIR"
 )
 
@@ -481,81 +455,39 @@ valid_claim() {
 }
 
 read_site_database() {
-    DATABASE="$(backup_joomla_saved_database "$SITE_USER" "$SITE_NAME")" &&
-        backup_joomla_check_site "$SITE_USER" "$SITE_NAME" "$DATABASE"
+    backup_joomla_check_site "$SITE_USER" "$SITE_NAME" &&
+        DATABASE="$(current_backup_site_database "$SITE_USER" "$SITE_NAME")" &&
+        valid_backup_database_name "$DATABASE"
 }
 
 valid_archive_id() {
     [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}(-[0-9]{9})?$ ]]
 }
 
-free_export_blocks() {
-    local available
-    available="$(df -B1 --output=avail -- "$DOWNLOADS" | awk 'NR == 2 {print $1}')" || return 1
-    if [[ ! "$available" =~ ^[0-9]+$ ]] || ((available <= DISK_RESERVE)); then
-        printf -- "${MSG[joomla_backup.reserve]}\n" "$((DISK_RESERVE / 1024 / 1024))" >&2
-        return 1
-    fi
-    printf '%s\n' "$(((available - DISK_RESERVE) / 1024))"
-}
-
-make_export() (
-    set -o pipefail
-    local temporary archive_id archive blocks lock_fd
-    [[ ! -L "$BACKUP_LOCK" && ( ! -e "$BACKUP_LOCK" || -f "$BACKUP_LOCK" ) ]] || return 1
-    exec {lock_fd}>>"$BACKUP_LOCK" || return 1
-    flock -w 300 -E 75 "$lock_fd" || return "$?"
-    (open_site_source) || return 1
-    temporary="$(mktemp -d -- "$DOWNLOADS/.export.XXXXXXXX")" || return 1
-    trap 'rm -rf -- "$temporary"' EXIT
-    trap 'exit 1' HUP INT TERM
-    archive_id="$(date +%Y-%m-%d_%H-%M-%S)" && valid_archive_id "$archive_id" || return 1
-    archive="${SITE_NAME}_$archive_id.tar.gz"
-
-    blocks="$(free_export_blocks)" || return 1
-    if ! (ulimit -f "$blocks" && mariadb-dump --single-transaction --quick --routines \
-            --events --triggers --hex-blob "$DATABASE" | gzip -c) > "$temporary/$SITE_NAME.sql.gz"; then
-        return 1
-    fi
-    blocks="$(free_export_blocks)" || return 1
-    if ! (
-        ulimit -f "$blocks" || exit 1
-        open_site_source || exit 1
-        # Преобразуем имена файлов и жёстких ссылок, сохраняя цели симлинков.
-        /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/tar -cf - \
-            --transform="flags=rh;s|^\\./|$SITE_NAME/|;s|^\\.$|$SITE_NAME/|" \
-            . -C "$temporary" -- "$SITE_NAME.sql.gz" {worker_lock}>&- {lock_fd}>&- |
-            /usr/bin/gzip -c
-    ) > "$temporary/archive"; then
-        return 1
-    fi
-    if ! chgrp -- "$SITE_GID" "$temporary/archive" || ! chmod 0640 -- "$temporary/archive" ||
-       ! mv -nT -- "$temporary/archive" "$DOWNLOADS/$archive" || [[ -e "$temporary/archive" ]]; then
-        return 1
-    fi
-    printf '%s\n' "$archive"
-)
-
 report_joomla_backup_progress() {
     write_status backup running "$1"
 }
 
-backup_to_storage() (
-    local attempt result
-    export STATUS_DIR SITE_GID
-    export -f write_status report_joomla_backup_progress
+run_site_backup() (
+    local destination="$1" attempt result
+    export RISH_LANG
+    if [[ "$destination" == storage ]]; then
+        export STATUS_DIR SITE_GID
+        export -f write_status report_joomla_backup_progress
+    fi
     for ((attempt = 0; attempt < 20; attempt++)); do
         result=0
-        /bin/bash "$RISH_DIR/backup2.sh" --joomla-site "$SITE_USER" "$SITE_NAME" "$DATABASE" \
+        /bin/bash "$RISH_DIR/backup2.sh" --site-backup "$SITE_USER" "$SITE_NAME" "$destination" \
             {worker_lock}>&- || result=$?
-        [[ "$result" == 75 ]] || return "$result"
+        # Локальный экспорт сам ожидает освобождения общей блокировки.
+        [[ "$result" == 75 && "$destination" == storage ]] || return "$result"
         sleep 15
     done
     return 75
 )
 
 process_request() {
-    local action="$1" archive="" result=0 now last=0 next_at message DATABASE
+    local action="$1" archive="" archive_id result=0 now last=0 next_at="" message
     local marker="$INBOX/$1.request" claim="$WORK_DIR/$1.request" stamp="$WORK_DIR/$1.stamp"
     if [[ -e "$claim" || -L "$claim" ]]; then
         if status_is_running "$action"; then
@@ -576,12 +508,6 @@ process_request() {
         discard_claim "$claim"
         return "$?"
     fi
-    if ! read_site_database; then
-        write_status "$action" failed 'Нужна действующая настройка базы данных.' || return 1
-        discard_claim "$claim"
-        return "$?"
-    fi
-
     now="$(date +%s)" || return 1
     if [[ -f "$stamp" ]]; then
         last="$(stat -c %Y -- "$stamp")" || return 1
@@ -594,31 +520,40 @@ process_request() {
     fi
     write_status "$action" running 'Задание выполняется.' || return 1
     if [[ "$action" == backup ]]; then
-        backup_to_storage || result=$?
+        run_site_backup storage || result=$?
     else
-        archive="$(make_export)" || result=$?
+        archive="$(run_site_backup local)" || result=$?
+        if ((result == 0)); then
+            archive_id="${archive#"$SITE_NAME"_}"
+            archive_id="${archive_id%.tar.gz}"
+            if ! valid_archive_id "$archive_id" ||
+               [[ "$archive" != "${SITE_NAME}_$archive_id.tar.gz" || -L "$DOWNLOADS/$archive" ||
+                  ! -f "$DOWNLOADS/$archive" || ! -s "$DOWNLOADS/$archive" ]]; then
+                result=21
+            fi
+        fi
     fi
     if [[ -e "$marker" || -L "$marker" ]]; then
         mv -T -- "$marker" "$claim.duplicate" && discard_claim "$claim.duplicate"
     fi
-    now="$(date +%s)" || return 1
-    next_at=$((now + REQUEST_COOLDOWN))
-    touch -d "@$now" -- "$stamp" || return 1
+    # При недоступной БД копирование не начиналось, допускаем повтор сразу.
+    if ((result != 24)); then
+        now="$(date +%s)" || return 1
+        next_at=$((now + REQUEST_COOLDOWN))
+        touch -d "@$now" -- "$stamp" || return 1
+    fi
     if [[ "$result" == 75 ]]; then
         write_status "$action" failed 'Система занята другим бэкапом. Повторите позже.' "" "" "$next_at" || return 1
     elif ((result != 0)); then
-        message='Не удалось завершить копирование. Подробности в журнале RISH.'
-        if [[ "$action" == backup ]]; then
-            # Коды этапов возвращает backup2.sh в режиме --joomla-site.
-            case "$result" in
-                20) message='Не удалось подготовить дамп базы данных. Подробности в журнале RISH.' ;;
-                21) message='Не удалось создать архив файлов сайта. Подробности в журнале RISH.' ;;
-                22) message='Файлы сайта изменились во время архивации. Повторите бэкап.' ;;
-                23) message='Не удалось выгрузить или подтвердить копию в хранилище. Подробности в журнале RISH.' ;;
-                24) message='База данных сайта недоступна. Проверьте её настройки в RISH.' ;;
-                130|143) message='Задание прервано. Запустите его заново.' ;;
-            esac
-        fi
+        case "$result" in
+            20) message='Не удалось подготовить дамп базы данных. Подробности в журнале RISH.' ;;
+            21) message='Не удалось создать архив файлов сайта. Подробности в журнале RISH.' ;;
+            22) message='Файлы сайта изменились во время архивации. Повторите бэкап.' ;;
+            23) message='Не удалось выгрузить или подтвердить копию в хранилище. Подробности в журнале RISH.' ;;
+            24) message='База данных сайта недоступна. Проверьте её настройки в RISH.' ;;
+            130|143) message='Задание прервано. Запустите его заново.' ;;
+            *) message='Не удалось завершить копирование. Подробности в журнале RISH.' ;;
+        esac
         write_status "$action" failed "$message" "" "" "$next_at" || return 1
     elif [[ "$action" == backup ]]; then
         write_status "$action" ready 'Копия сайта и базы сохранена в хранилище.' "" "" "$next_at" || return 1
@@ -802,8 +737,6 @@ run_site() {
         printf '%s\n' "${MSG[joomla_backup.schedule_failed]}" >&2
         status=1
     fi
-    find "$JOB_DIR" "$DOWNLOADS" -mindepth 1 -maxdepth 1 -type d -uid 0 -name '.export.????????' \
-        -exec rm -rf -- {} + || status=1
     process_delete_requests || status=1
     process_cloud_check || status=1
     process_request backup || status=1
@@ -814,7 +747,7 @@ run_site() {
 
 ((EUID == 0)) || fail "${MSG[common.root_required]}"
 case "${1:-}:$#" in
-    enable:4) enable_site "$2" "$3" "$4" ;;
+    enable:3) enable_site "$2" "$3" ;;
     disable:3) disable_site "$2" "$3" ;;
     run:2) run_site "$2" ;;
     *)

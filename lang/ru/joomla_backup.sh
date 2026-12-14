@@ -1,7 +1,8 @@
 # shellcheck shell=bash disable=SC2034,SC2154
 
+MSG[joomla_backup.usage_backup]='Запуск — %s --site-backup <пользователь> <сайт> <local|storage>'
 MSG[joomla_backup.usage_site]='Запуск — %s --joomla-site <пользователь> <сайт> <база-данных>'
-MSG[joomla_backup.usage_enable]='Включение — %s enable <пользователь> <сайт> <база-данных>'
+MSG[joomla_backup.usage_enable]='Включение — %s enable <пользователь> <сайт>'
 MSG[joomla_backup.usage_disable]='Отключение — %s disable <пользователь> <сайт>'
 MSG[joomla_backup.site_invalid]='Некорректное имя пользователя или сайта.'
 MSG[joomla_backup.user_required]='Для сайта нужна отдельная учётная запись Unix без прав root.'
@@ -25,9 +26,6 @@ MSG[joomla_backup.unit_name]='Не удалось определить имя с
 MSG[joomla_backup.lock_open]='Не удалось открыть файл блокировки настроек резервного копирования.'
 MSG[joomla_backup.lock_failed]='Не удалось заблокировать настройки резервного копирования.'
 MSG[joomla_backup.inbox_pause]='Не удалось временно приостановить приём заявок.'
-MSG[joomla_backup.db_prepare]='Не удалось подготовить файл настроек базы данных.'
-MSG[joomla_backup.db_save]='Не удалось сохранить настройки базы данных.'
-MSG[joomla_backup.db_restore]='Не удалось восстановить прежние настройки базы данных. Приём заявок закрыт.'
 MSG[joomla_backup.schedule_failed]='Не удалось опубликовать расписание резервного копирования.'
 MSG[joomla_backup.download_lock]='Не удалось подготовить блокировку запросов скачивания.'
 MSG[joomla_backup.cloud_prepare]='Не удалось подготовить доступ к хранилищу.'

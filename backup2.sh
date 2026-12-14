@@ -1,12 +1,15 @@
 #!/bin/bash
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKUP_MENU_ARGS=("$@")
-BACKUP_JOOMLA_MODE=0
+BACKUP_SITE_MODE=""
 BACKUP_NEW_SITE_MODE=0
 BACKUP_USAGE_ERROR=0
 BACKUP_SNAPSHOT_TIME_PATTERN='[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}(-[0-9]{2}(-[0-9]{9})?)?'
-if [[ "${1:-}" == --joomla-site ]]; then
-    BACKUP_JOOMLA_MODE=1
+if [[ "${1:-}" == --site-backup ]]; then
+    BACKUP_SITE_MODE="${4:-invalid}"
+elif [[ "${1:-}" == --joomla-site ]]; then
+    # Совместимость с ранее установленным обработчиком заявок.
+    BACKUP_SITE_MODE=storage
 elif [[ "${1:-}" == --new-site ]]; then
     BACKUP_NEW_SITE_MODE=1
 else
@@ -36,11 +39,14 @@ fi
 GREEN=$'\033[0;32m'
 LRED=$'\033[1;31m'
 YELLOW=$'\033[0;33m'
+LYELLOW=$'\033[1;33m'
 WHITE=$'\033[0m'
 
-# shellcheck source=./windows.sh
-# shellcheck disable=SC1091
-source /root/rish/windows.sh
+if [[ "$BACKUP_SITE_MODE" != local ]]; then
+    # shellcheck source=./windows.sh
+    # shellcheck disable=SC1091
+    source /root/rish/windows.sh
+fi
 
 require_cmd() {
   local cmd="$1"
@@ -92,14 +98,18 @@ is_remote_configured() {
 
 # Путь к конфигурационному файлу
 config_file="/root/rish/rish_config.sh"
-RISH_LANG=ru
+if [[ "$BACKUP_SITE_MODE" == local ]]; then
+    RISH_LANG="${RISH_LANG:-ru}"
+else
+    RISH_LANG=ru
+fi
 # shellcheck source=scripts/i18n.sh
 source "$SCRIPT_DIR/scripts/i18n.sh" || exit 1
 RISH_HOME="$SCRIPT_DIR" rish_load_messages common || exit 1
 
 # Только штатные режимы настройки и архивации создают и дополняют конфиг.
 config_writable=0
-if [[ -z "$BACKUP_REMOTE_MENU_MODE" && "$BACKUP_NEW_SITE_MODE" == 0 && "$BACKUP_JOOMLA_MODE" == 0 && "$BACKUP_USAGE_ERROR" == 0 ]]; then
+if [[ -z "$BACKUP_REMOTE_MENU_MODE" && "$BACKUP_NEW_SITE_MODE" == 0 && -z "$BACKUP_SITE_MODE" && "$BACKUP_USAGE_ERROR" == 0 ]]; then
     config_writable=1
 fi
 if [[ ! -f "$config_file" && "$config_writable" == 1 ]]; then
@@ -177,7 +187,7 @@ fi
 
 # Конфигурационный файл создаётся на сервере и отсутствует в репозитории.
 # shellcheck disable=SC1090
-if [[ -f "$config_file" ]] && ! source "$config_file"; then
+if [[ "$BACKUP_SITE_MODE" != local && -f "$config_file" ]] && ! source "$config_file"; then
     printf -- "${MSG[common.config_read_failed]}\n" "$LRED$config_file$WHITE" >&2
     exit 1
 fi
@@ -201,18 +211,26 @@ if [[ "$BACKUP_NEW_SITE_MODE" == 1 ]]; then
     server="${server-backup_server}"
     rclone_remote="${rclone_remote-ydisk}"
 fi
-if [[ "$BACKUP_JOOMLA_MODE" == 1 ]]; then
+if [[ -n "$BACKUP_SITE_MODE" ]]; then
     if ((EUID != 0)); then
         printf '%s\n' "${MSG[common.root_required]}" >&2
         exit 2
     fi
     RISH_HOME="$SCRIPT_DIR" rish_load_messages joomla_backup || exit 1
-    if [[ "$#" -ne 4 || ! "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*[$]?$ ||
-          ! "$3" =~ ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] ||
-       ! valid_backup_database_name "$4"; then
+    if [[ "$1" == --site-backup ]]; then
+        if [[ "$#" -ne 4 || ( "$4" != local && "$4" != storage ) ]] ||
+           ! backup_joomla_site_name_valid "$2" "$3"; then
+            printf -- "${MSG[joomla_backup.usage_backup]}\n" "${0##*/}" >&2
+            exit 2
+        fi
+    elif [[ "$#" -ne 4 || ! "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*[$]?$ ||
+            ! "$3" =~ ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] ||
+         ! valid_backup_database_name "$4"; then
         printf -- "${MSG[joomla_backup.usage_site]}\n" "${0##*/}" >&2
         exit 2
     fi
+fi
+if [[ "$BACKUP_SITE_MODE" == storage ]]; then
     if [[ ! -f "$config_file" ]]; then
         printf -- "${MSG[common.file_missing]}\n" "$config_file" >&2
         exit 1
@@ -243,7 +261,7 @@ fi
 source "${SCRIPT_DIR}/scripts/backup_source.sh" || exit 1
 # shellcheck source=scripts/mariadb_grants.sh
 source "${SCRIPT_DIR}/scripts/mariadb_grants.sh" || exit 1
-if [[ "$BACKUP_JOOMLA_MODE" == 1 || -n "$BACKUP_REMOTE_MENU_MODE" || "$1" == auto ]]; then
+if [[ "$BACKUP_SITE_MODE" == storage || -n "$BACKUP_REMOTE_MENU_MODE" || "$1" == auto ]]; then
     require_cmd rclone
 fi
 
@@ -304,7 +322,7 @@ backup_single_record() (
     fi
 
     # Исходный список сохраняется; общий механизм получает ровно одну запись.
-    backupall "$backup_scope" "$temp_list"
+    backup_from_list "$backup_scope" "$temp_list"
 )
 
 backup_selected_object() {
@@ -314,15 +332,32 @@ backup_selected_object() {
         printf -- "${MSG[backup.run.selection_unavailable]}\n" "$YELLOW$BACKUP_MC_NAME$WHITE"
         return 1
     fi
-    backup_single_record "$selected_record" selected
+    backupall selected "$selected_record"
 }
 
-backup_joomla_site() {
-    local site_user="$1" site_name="$2" site_db="$3" site_uid selected_record row_policy
+backup_admin_site() {
+    local destination="$1" site_user="$2" site_name="$3" site_db="${4:-}"
+    local site_uid selected_record row_policy
 
     if ! site_uid="$(id -u -- "$site_user")" || [[ "$site_uid" == 0 ]]; then
         printf '%s\n' "${MSG[joomla_backup.user_required]}" >&2
         return 1
+    fi
+    # Только прежний --joomla-site передаёт уже проверенное имя БД.
+    if [[ -z "$site_db" ]]; then
+        if ! backup_joomla_check_site "$site_user" "$site_name"; then
+            printf '%s\n' "${MSG[joomla_backup.site_invalid]}" >&2
+            return 1
+        fi
+        if ! site_db="$(current_backup_site_database "$site_user" "$site_name")" ||
+           ! valid_backup_database_name "$site_db"; then
+            printf -- "${MSG[backup.run.db_unavailable]}\n" "$site_name" >&2
+            return 24
+        fi
+    fi
+    if [[ "$destination" == local ]]; then
+        backup_local_export "$site_user" "$site_name" "$site_db"
+        return $?
     fi
     selected_record="$(backup_joomla_site_records "$site_user" "$site_name" "$site_db")" || return 1
     if [[ -z "$selected_record" ]]; then
@@ -335,13 +370,13 @@ backup_joomla_site() {
         return 1
     fi
 
-    backup_single_record "$selected_record" joomla
+    backup_single_record "$selected_record" admin
 }
 
 # Список для подключения строится по сайтам, а не по настройкам хранилища.
 # Оставшиеся задания добавляем в конец, чтобы их можно было отключить.
 backup_joomla_menu_rows() {
-    local path user site key db current gid state unit
+    local path user site key gid state unit
     local -A connected=() cloud=()
     local -a jobs=()
 
@@ -360,12 +395,7 @@ backup_joomla_menu_rows() {
         key="$user/$site"
         gid=${connected[$key]:-}
         if [[ -z "$gid" ]]; then
-            db="$(backup_joomla_activation_database "$user" "$site" 2>/dev/null)" || db=""
-            if valid_backup_database_name "$db"; then
-                printf '%s;%s;%s;enable;off\n' "$user" "$site" "$db"
-            else
-                printf '%s;%s;;unavailable;no_db\n' "$user" "$site"
-            fi
+            printf '%s;%s;off\n' "$user" "$site"
             continue
         fi
 
@@ -376,42 +406,36 @@ backup_joomla_menu_rows() {
         elif ! unit="$(systemd-escape --path -- "/var/www/$user/backups/$site")" ||
              ! systemctl is-active --quiet "rish-joomla-backup@$unit.path" 2>/dev/null; then
             state=stopped
-        elif ! db="$(backup_joomla_saved_database "$user" "$site")" ||
-             ! current="$(current_backup_site_database "$user" "$site" "$db" 2>/dev/null)" ||
-             [[ "$current" != "$db" ]]; then
-            state=no_db
-        elif [[ "${cloud[$key]:-}" == "$db" ]]; then
+        elif [[ -n "${cloud[$key]:-}" ]]; then
             state=cloud
         fi
-        printf '%s;%s;;disable;%s\n' "$user" "$site" "$state"
+        printf '%s;%s;%s\n' "$user" "$site" "$state"
     done
     for key in "${jobs[@]}"; do
         [[ -n "${connected[$key]:-}" ]] || continue
-        printf '%s;%s;;disable;missing\n' "${key%/*}" "${key##*/}"
+        printf '%s;%s;missing\n' "${key%/*}" "${key##*/}"
     done
 }
 
 backup_joomla_setup_menu() (
-    local site_user site_name site_db verified_db state marker detail action
+    local site_user site_name state marker label
+    local site_width=0 user_width=0 index
     local page_size=250 page_start page_end default_index=0
     local previous_index next_index choice status=0
     local terminal_size terminal_lines terminal_columns list_height
     local menu_y menu_x menu_height menu_width menu_right_x selected_row action_y action_x
     local action_label action_width
-    local -a records=() labels=() page_labels=()
+    local -a records=() page_labels=()
 
     RISH_HOME="$SCRIPT_DIR" rish_load_messages joomla_backup || return 1
-    while IFS=';' read -r site_user site_name site_db action state; do
+    # Ширина колонок одинакова на всех страницах списка.
+    while IFS=';' read -r site_user site_name state; do
         if [[ "${BACKUP_MC_DIRECTORY%/}" == "/var/www/$site_user/www" && "$BACKUP_MC_NAME" == "$site_name" ]]; then
-            default_index=${#labels[@]}
+            default_index=${#records[@]}
         fi
-        case "$state" in
-            off) marker='[-]'; detail="" ;;
-            local|cloud) marker='[+]'; detail=" — ${MSG[backup.joomla.$state]}" ;;
-            *) marker='[!]'; detail=" — ${MSG[backup.joomla.$state]}" ;;
-        esac
-        records+=("$site_user;$site_name;$site_db;$action")
-        labels+=("$marker $site_name ($site_user)$detail")
+        ((${#site_name} > site_width)) && site_width=${#site_name}
+        ((${#site_user} > user_width)) && user_width=${#site_user}
+        records+=("$site_user;$site_name;$state")
     done < <(backup_joomla_menu_rows)
 
     if ((${#records[@]} == 0)); then
@@ -425,15 +449,28 @@ backup_joomla_setup_menu() (
     page_start=$((default_index / page_size * page_size))
     while true; do
         page_end=$((page_start + page_size))
-        ((page_end <= ${#labels[@]})) || page_end=${#labels[@]}
-        page_labels=("${labels[@]:page_start:page_end-page_start}")
+        ((page_end <= ${#records[@]})) || page_end=${#records[@]}
+        page_labels=()
+        for ((index = page_start; index < page_end; index++)); do
+            IFS=';' read -r site_user site_name state <<< "${records[index]}"
+            case "$state" in
+                off) marker='[-]' ;;
+                local|cloud) marker='[+]' ;;
+                *) marker='[!]' ;;
+            esac
+            printf -v label '%s %-*s  (%s)' "$marker" "$site_width" "$site_name" "$site_user"
+            if [[ "$state" != off ]]; then
+                printf -v label '%s%*s — %s' "$label" "$((user_width - ${#site_user}))" "" "${MSG[backup.joomla.$state]}"
+            fi
+            page_labels+=("$label")
+        done
         previous_index=-1
         next_index=-1
         if ((page_start > 0)); then
             previous_index=${#page_labels[@]}
             page_labels+=("${MSG[common.previous_page]}")
         fi
-        if ((page_end < ${#labels[@]})); then
+        if ((page_end < ${#records[@]})); then
             next_index=${#page_labels[@]}
             page_labels+=("${MSG[common.next_page]}")
         fi
@@ -462,18 +499,11 @@ backup_joomla_setup_menu() (
         fi
 
         default_index=$((page_start + choice))
-        IFS=';' read -r site_user site_name site_db action <<< "${records[default_index]}"
-        if [[ "$action" == unavailable ]]; then
-            clear_last_vertical_menu
-            cursor_to "$menu_y" 1
-            printf '%s\n' "${MSG[backup.joomla.db_required]}"
-            vertical_menu current 2 0 5 "${MSG[common.back]}"
-            return 0
-        fi
-        if [[ "$action" == disable ]]; then
-            action_label="${MSG[common.disable]}"
-        else
+        IFS=';' read -r site_user site_name state <<< "${records[default_index]}"
+        if [[ "$state" == off ]]; then
             action_label="${MSG[common.enable]}"
+        else
+            action_label="${MSG[common.disable]}"
         fi
         action_width=${#action_label}
         ((action_width < ${#MSG[common.back]})) && action_width=${#MSG[common.back]}
@@ -507,7 +537,7 @@ backup_joomla_setup_menu() (
         cursor_to "$menu_y" 1
         ((choice == 0)) || continue
 
-        if [[ "$action" == disable ]]; then
+        if [[ "$state" != off ]]; then
             if /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" disable "$site_user" "$site_name"; then
                 printf -- "${MSG[backup.joomla.disabled]}\n" "$GREEN$site_name$WHITE"
             else
@@ -517,14 +547,12 @@ backup_joomla_setup_menu() (
             return "$status"
         fi
 
-        printf -- "${MSG[backup.joomla.enabling]}\n" "$GREEN$site_name$WHITE" "$GREEN$site_db$WHITE"
+        printf -- "${MSG[backup.joomla.enabling]}\n" "$GREEN$site_name$WHITE"
 
-        if [[ ! -d "/var/www/$site_user/www/$site_name" ]] || ! is_site "$site_name" "/var/www/$site_user/www/$site_name" ||
-           ! verified_db="$(backup_joomla_activation_database "$site_user" "$site_name")" ||
-           [[ "$verified_db" != "$site_db" ]]; then
+        if ! backup_joomla_check_site "$site_user" "$site_name"; then
             printf '%s\n' "${MSG[backup.joomla.changed]}" >&2
             status=1
-        elif /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" enable "$site_user" "$site_name" "$site_db"; then
+        elif /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" enable "$site_user" "$site_name"; then
             printf -- "${MSG[backup.joomla.enabled]}\n" "$GREEN$site_name$WHITE"
         else
             status=$?
@@ -883,28 +911,57 @@ add_cron_backup_objects() {
     printf -- "${MSG[backup.list.cron_settings]}\n" "$GREEN$new_objects_remote$WHITE"
 }
 
+# Единственный результат в stdout — имя полностью записанного архива.
+backup_local_export() (
+    local SITE_USER="$1" SITE_NAME="$2" db="$3" SITE_GID
+    local DOWNLOADS="/var/www/$SITE_USER/backups/$SITE_NAME/downloads"
+    local site_base="/var/www/$SITE_USER" site_path="/var/www/$SITE_USER/www/$SITE_NAME"
+    local temporary archive_id archive blocks tar_status=0
+    umask 077
+    if ! SITE_GID="$(id -g -- "$SITE_USER")" ||
+       [[ ! -d "$DOWNLOADS" || "$(realpath -e -- "$DOWNLOADS")" != "$DOWNLOADS" ||
+          "$(stat -c '%u:%g:%a' -- "$DOWNLOADS")" != "0:$SITE_GID:750" ]] ||
+       ! backup_root_managed_path "$DOWNLOADS"; then
+        printf '%s\n' "${MSG[joomla_backup.job_permissions]}" >&2
+        return 1
+    fi
+    (backup_source_enter_user "$site_base" "$site_path") || return 21
+    backup_cleanup_exports "$DOWNLOADS" || return 1
+    temporary="$(mktemp -d -- "$DOWNLOADS/.export.XXXXXXXX")" || return 1
+    trap 'rm -rf -- "$temporary"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' HUP TERM
+    archive_id="$(date +%Y-%m-%d_%H-%M-%S)" && [[ "$archive_id" =~ ^${BACKUP_SNAPSHOT_TIME_PATTERN}$ ]] || return 1
+    archive="${SITE_NAME}_$archive_id.tar.gz"
+
+    blocks="$(backup_export_blocks "$DOWNLOADS")" || return 1
+    if ! (ulimit -f "$blocks" && backup_dump_gzip "$db") > "$temporary/$SITE_NAME.sql.gz"; then
+        return 20
+    fi
+    blocks="$(backup_export_blocks "$DOWNLOADS")" || return 1
+    (
+        ulimit -f "$blocks" || exit 2
+        backup_source_tar_gzip "$site_base" "$site_path" "$SITE_NAME" admin "$temporary" \
+            {backup_lock_fd}>&- </dev/null
+    ) > "$temporary/archive" || tar_status=$?
+    if ((tar_status != 0)); then
+        ((tar_status != 1)) || return 22
+        return 21
+    fi
+    [[ -s "$temporary/archive" ]] || return 21
+    if ! chgrp -- "$SITE_GID" "$temporary/archive" || ! chmod 0640 -- "$temporary/archive" ||
+       ! mv -nT -- "$temporary/archive" "$DOWNLOADS/$archive" || [[ -e "$temporary/archive" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$archive"
+)
+
 # Подоболочка закрывает дескриптор блокировки при выходе, включая ранний return.
 backupall() (
-    local overall_status=0
     local backup_scope="${1:-all}"
-    local backup_list_file="${2:-$backupall2}"
-    local remote_override="${3:-}"
     local backup_lock_file="/run/lock/rish-backup.lock"
     local backup_lock_fd backup_lock_status=0 backup_lock_umask
-    local DATE_DIR DATE_TS site_date_ts
-    local age_suffix backup_dir backup_parent archive_name archive_status source_path
-    local publish_site_origin
-    local part_size part_unit size_mode queue_slots reserve_bytes stale_spool
-    local USER TARGET TYPE DB REMOTE ARCHIVE_FLAG EXCLUDE_LIST
-    local dir key OLD_DIR date_year date_month date_rest date_month_index remote_dirs_output
-    local remote_files_output remote_file remote_date remote_list_error failed_removals_text first_remove_error
-    local retention_file retention_object retention_group retained_dates
-    local BACKUP_REMOVE_ERROR
-    local current_year current_month current_month_index oldest_month_index
-    local keep_last_count keep_monthly_count retention_limit=10000 failed_count failed_limit failed_more
-    local valid_remotes requested_remote
-    local -a EXCLUDE_OPTS EXCLUDE_DIRS REMOTE_DIRS DATE_DIRS FAILED_REMOVALS
-    local -A KEEP_DIRS MONTHLY_MONTHS DATE_DIR_HAS_FILES RETENTION_GROUPS GROUP_DATES
+    local -a lock_options=(-n)
 
     backup_log() {
         if command -v logger >/dev/null 2>&1; then
@@ -920,11 +977,11 @@ backupall() (
     }
 
     if ! command -v flock >/dev/null 2>&1; then
-        printf -- "${MSG[common.command_missing]}\n" "${LRED}flock$WHITE"
+        printf -- "${MSG[common.command_missing]}\n" "${LRED}flock$WHITE" >&2
         return 1
     fi
     if [[ -L "$backup_lock_file" || ( -e "$backup_lock_file" && ! -f "$backup_lock_file" ) ]]; then
-        printf -- "${MSG[backup.run.lock_unsafe]}\n" "$LRED$backup_lock_file$WHITE"
+        printf -- "${MSG[backup.run.lock_unsafe]}\n" "$LRED$backup_lock_file$WHITE" >&2
         return 1
     fi
 
@@ -933,29 +990,59 @@ backupall() (
     umask 077
     if ! exec {backup_lock_fd}>> "$backup_lock_file"; then
         umask "$backup_lock_umask"
-        printf -- "${MSG[backup.run.lock_open_failed]}\n" "$LRED$backup_lock_file$WHITE"
+        printf -- "${MSG[backup.run.lock_open_failed]}\n" "$LRED$backup_lock_file$WHITE" >&2
         return 1
     fi
     umask "$backup_lock_umask"
 
-    flock -n -E 75 "$backup_lock_fd" || backup_lock_status=$?
+    if [[ "$backup_scope" == local ]]; then
+        lock_options=(-w 300)
+    fi
+    flock "${lock_options[@]}" -E 75 "$backup_lock_fd" || backup_lock_status=$?
     if [[ "$backup_lock_status" -eq 75 ]]; then
-        printf '%s\n' "${MSG[backup.run.busy]}"
+        printf '%s\n' "${MSG[backup.run.busy]}" >&2
         backup_log "${MSG[backup.run.busy]}"
         return 75
     fi
     if [[ "$backup_lock_status" -ne 0 ]]; then
-        printf -- "${MSG[backup.run.lock_failed]}\n" "$LRED$backup_lock_file$WHITE"
+        printf -- "${MSG[backup.run.lock_failed]}\n" "$LRED$backup_lock_file$WHITE" >&2
         return 1
     fi
 
+    # За время ожидания могли измениться сайт и привязка БД.
+    # Для обеих заявок из админки определяем их под общей блокировкой.
+    case "$backup_scope" in
+        local|storage) backup_admin_site "$@" ;;
+        selected) backup_single_record "$2" selected ;;
+        *) backup_from_list "$@" ;;
+    esac
+)
+
+backup_from_list() {
+    local overall_status=0
+    local backup_scope="${1:-all}" backup_list_file="${2:-$backupall2}" remote_override="${3:-}"
+    local DATE_DIR DATE_TS site_date_ts
+    local age_suffix backup_dir backup_parent archive_name archive_status source_path
+    local publish_site_origin
+    local part_size part_unit size_mode queue_slots reserve_bytes stale_spool
+    local USER TARGET TYPE DB REMOTE ARCHIVE_FLAG EXCLUDE_LIST
+    local dir key OLD_DIR date_year date_month date_rest date_month_index remote_dirs_output
+    local remote_files_output remote_file remote_date remote_list_error failed_removals_text first_remove_error
+    local retention_file retention_object retention_group retained_dates
+    local BACKUP_REMOVE_ERROR
+    local current_year current_month current_month_index oldest_month_index
+    local keep_last_count keep_monthly_count retention_limit=10000 failed_count failed_limit failed_more
+    local valid_remotes requested_remote
+    local -a EXCLUDE_OPTS EXCLUDE_DIRS REMOTE_DIRS DATE_DIRS FAILED_REMOVALS
+    local -A KEEP_DIRS MONTHLY_MONTHS DATE_DIR_HAS_FILES RETENTION_GROUPS GROUP_DATES
+
     if ! valid_remotes="$(rclone listremotes 2>/dev/null)"; then
         backup_error_detail "${MSG[backup.list_failed]}"
-        [[ "$backup_scope" != joomla ]] || return 23
+        [[ "$backup_scope" != admin ]] || return 23
         return 1
     elif [[ -z "$valid_remotes" ]]; then
         backup_error_detail "${MSG[backup.no_remotes]}"
-        [[ "$backup_scope" != joomla ]] || return 23
+        [[ "$backup_scope" != admin ]] || return 23
         return 1
     fi
     if [[ -n "$remote_override" ]] && ! is_remote_configured "$remote_override" "$valid_remotes"; then
@@ -979,7 +1066,7 @@ backupall() (
     fi
     DIR_BACKUP="$backup_dir"
 
-    if [[ "$backup_scope" == joomla ]]; then
+    if [[ "$backup_scope" == admin ]]; then
         backup_parent="$DIR_BACKUP"
         while [[ ! -e "$backup_parent" ]]; do
             backup_parent="${backup_parent%/*}"
@@ -1120,15 +1207,6 @@ backupall() (
         return 0
     }
 
-    backup_free_bytes() {
-        local available
-        available="$(LC_ALL=C df -B1 --output=avail -- "$1")" || return 1
-        available="${available##*$'\n'}"
-        available="${available//[[:space:]]/}"
-        [[ "$available" =~ ^[0-9]{1,18}$ ]] || return 1
-        printf '%s\n' "$available"
-    }
-
     # GNU split ждёт завершения фильтра. Пока очередь занята, запись
     # следующей части и чтение источника приостанавливаются.
     # shellcheck disable=SC2329
@@ -1181,7 +1259,7 @@ backupall() (
 
     report_storage_progress() {
         # Статусы для админки Joomla не зависят от языка панели RISH.
-        if [[ "$backup_scope" == joomla ]] && declare -F report_joomla_backup_progress >/dev/null; then
+        if [[ "$backup_scope" == admin ]] && declare -F report_joomla_backup_progress >/dev/null; then
             report_joomla_backup_progress "$1" || true
         fi
     }
@@ -1251,7 +1329,7 @@ backupall() (
             done
             if ! wait "$transfer_pid"; then
                 transfer_pid=""
-                if [[ "$backup_scope" == joomla ]]; then
+                if [[ "$backup_scope" == admin ]]; then
                     : > "$spool/storage-error"
                 fi
                 exit 1
@@ -1286,7 +1364,7 @@ backupall() (
             elif [[ $? == 2 ]]; then
                 backup_clear_stage
                 backup_error_detail "${MSG[common.db_check_failed]}" "$DB"
-                [[ "$backup_scope" != joomla ]] || return 24
+                [[ "$backup_scope" != admin ]] || return 24
                 return 1
             fi
         fi
@@ -1302,7 +1380,7 @@ backupall() (
             return 1
         fi
         snapshot_remote="${REMOTE}:${server}/${USER}/${DATE_DIR}"
-        if [[ "$backup_scope" == joomla ]] || ((publish_site_origin)); then
+        if [[ "$backup_scope" == admin ]] || ((publish_site_origin)); then
             existing_parts="$(rclone lsf --files-only --max-depth 1 --include "${name}.*" \
                 --contimeout 30s --timeout 2m --retries 3 --low-level-retries 3 \
                 "$snapshot_remote/" </dev/null 2>/dev/null)" || listing_status=$?
@@ -1323,7 +1401,7 @@ backupall() (
                 kill "$uploader_pid" 2>/dev/null || true
                 wait "$uploader_pid" 2>/dev/null || true
             fi
-            if ((archive_file_status == 1)) && [[ "$backup_scope" != joomla ]]; then
+            if ((archive_file_status == 1)) && [[ "$backup_scope" != admin ]]; then
                 # После остановки загрузчика предупреждение не смешается с прогрессом.
                 backup_clear_stage
                 backup_cleanup_warning "${MSG[archive.files_changed]}" "$TARGET"
@@ -1374,7 +1452,7 @@ backupall() (
                 backup_show_stage "${MSG[archive.creating_dump]}" "$GREEN$DB$WHITE"
                 report_storage_progress 'Создаётся дамп базы данных.'
                 if ! create_database_parts "$DB" "${name}.sql.gz${age_suffix}-part-"; then
-                    if [[ "$backup_scope" == joomla ]]; then
+                    if [[ "$backup_scope" == admin ]]; then
                         [[ ! -e "$spool/storage-error" ]] || return 23
                         return 20
                     fi
@@ -1383,7 +1461,7 @@ backupall() (
                 if ((publish_site_origin)); then
                     IFS= read -r sql_next_part < "$spool/part-number" || return 1
                 fi
-            elif [[ "$backup_scope" == joomla ]]; then
+            elif [[ "$backup_scope" == admin ]]; then
                 backup_error_detail "${MSG[backup.run.db_unavailable]}" "$TARGET"
                 return 24
             elif [[ -n "$DB" ]]; then
@@ -1395,7 +1473,7 @@ backupall() (
             else
                 report_storage_progress 'Создаётся архив файлов сайта.'
                 create_file_parts "${name}.tar.gz${age_suffix}-part-" "$spool/progress.lock" || archive_file_status=$?
-                if [[ "$backup_scope" == joomla && "$archive_file_status" -ne 0 ]]; then
+                if [[ "$backup_scope" == admin && "$archive_file_status" -ne 0 ]]; then
                     backup_error_detail "${MSG[archive.tar_failed]}" "$TARGET" "$archive_file_status"
                     [[ ! -e "$spool/storage-error" ]] || return 23
                     ((archive_file_status != 1)) || return 22
@@ -1428,10 +1506,10 @@ backupall() (
                    ! rclone copyto --immutable --contimeout 30s --timeout 2m --retries 3 --low-level-retries 3 \
                         "$spool/origin" "$snapshot_remote/$tar_name.rish-origin.txt" </dev/null >&2; then
                     backup_error_detail "${MSG[backup.run.origin_failed]}" "$TARGET"
-                    [[ "$backup_scope" != joomla ]] || return 23
+                    [[ "$backup_scope" != admin ]] || return 23
                 fi
             fi
-        elif [[ "$backup_scope" == joomla && -e "$spool/storage-error" ]]; then
+        elif [[ "$backup_scope" == admin && -e "$spool/storage-error" ]]; then
             return 23
         fi
         return "$uploader_status"
@@ -1452,14 +1530,13 @@ backupall() (
 
     create_file_parts() (
         local output_prefix="$1" progress_lock="$2"
-        local transform
         local -a pipeline_status=() progress_opts=()
-        local -a tar_command=(/usr/bin/env -u TAR_OPTIONS /usr/bin/tar -czf -)
+        local -a tar_command
         local tar_status
         local age_status=0
         local split_status
 
-        if [[ "$backup_scope" != joomla && -t 2 ]]; then
+        if [[ "$backup_scope" != admin && -t 2 ]]; then
             local -x RISH_ARCHIVE_PROGRESS_LABEL="${MSG[archive.progress]}" RISH_BACKUP_MIB="${MSG[common.mib]}"
             # GNU tar считает записи по TAR_BLOCKING_FACTOR блоков размером 512 байт.
             # Пропускаем кадр, пока строку терминала обновляет rclone.
@@ -1471,13 +1548,11 @@ backupall() (
             printf '%s\n' "${MSG[archive.creating_files]}"
         fi
 
-        if [[ "$backup_scope" == joomla ]]; then
+        if [[ "$backup_scope" == admin ]]; then
             exec {backup_lock_fd}>&- </dev/null
-            tar_command=(/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/tar -czf -)
         fi
-        backup_source_enter_user "/var/www/$USER" "$source_path" || return 2
-        transform="$(backup_source_tar_transform "$TARGET")" || return 2
-        tar_command+=(--transform="$transform" --record-size="$recordsize" "${progress_opts[@]}" "${EXCLUDE_OPTS[@]}" -- .)
+        tar_command=(backup_source_tar_gzip "/var/www/$USER" "$source_path" "$TARGET" "$backup_scope" ""
+            --record-size="$recordsize" "${progress_opts[@]}" "${EXCLUDE_OPTS[@]}")
 
         if [[ "$BACKUP_ARCHIVE_MODE" == "crypto" ]]; then
             "${tar_command[@]}" \
@@ -1594,7 +1669,7 @@ backupall() (
             REMOTE="${REMOTE%"${REMOTE##*[![:space:]]}"}"
             REMOTE="${REMOTE:-$rclone_remote}"
             requested_remote="$REMOTE"
-            if [[ "$backup_scope" == joomla ]]; then
+            if [[ "$backup_scope" == admin ]]; then
                 # Из админки разрешена отправка только в назначенное хранилище.
                 if ! backup_joomla_storage_valid "$REMOTE"; then
                     backup_object_error "${MSG[common.storage_settings]}"
@@ -1608,7 +1683,7 @@ backupall() (
             fi
             if ! is_remote_configured "$REMOTE" "$valid_remotes"; then
                 backup_object_error "${MSG[backup.run.remote_missing]}" "$requested_remote" "$TARGET"
-                [[ "$backup_scope" != joomla ]] || return 23
+                [[ "$backup_scope" != admin ]] || return 23
                 continue
             fi
             if [[ "$REMOTE" != "$requested_remote" ]]; then
@@ -1694,8 +1769,8 @@ backupall() (
             return "$archive_status"
         else
             backup_object_error "${MSG[backup.run.failed]}" "$TARGET" "$REMOTE"
-            # В этом режиме список состоит из одной записи, а код нужен обработчику Joomla.
-            [[ "$backup_scope" != joomla ]] || return "$archive_status"
+            # В этом режиме список состоит из одной записи, а код нужен обработчику заявки.
+            [[ "$backup_scope" != admin ]] || return "$archive_status"
         fi
     done < "$backup_list_file" || return 1
 
@@ -1867,7 +1942,7 @@ backupall() (
     done
 
     return "$overall_status"
-)
+}
 
 # Файл готовим рядом с целевым, чтобы заменить его одним переименованием.
 save_backup_list() {
@@ -2127,8 +2202,11 @@ updatelist() (
     echo
 )
 
-if [[ "$BACKUP_JOOMLA_MODE" == 1 ]]; then
-    backup_joomla_site "$2" "$3" "$4"
+if [[ "$1" == --site-backup ]]; then
+    backupall "$BACKUP_SITE_MODE" "$2" "$3"
+    exit $?
+elif [[ "$1" == --joomla-site ]]; then
+    backupall storage "$2" "$3" "$4"
     exit $?
 fi
 
@@ -2170,6 +2248,8 @@ edit_backup_config() {
             return 1
         fi
 
+        # Заменяем текущий процесс, чтобы перечитать настройки без возврата в старое меню.
+        # shellcheck disable=SC2093
         exec /bin/bash "${SCRIPT_DIR}/backup2.sh" "${BACKUP_MENU_ARGS[@]}"
     done
 }
@@ -4451,14 +4531,14 @@ while true; do
         local_has_list=1
     fi
     if ! backup_remotes="$(rclone listremotes 2>/dev/null)"; then
-        printf '%s\n' "${MSG[backup.list_failed]}" >&2
+        printf '%s. %s\n' "$LYELLOW${MSG[backup.remote_unavailable]}$WHITE" "${MSG[backup.list_failed]}" >&2
     elif [[ -n "$backup_remotes" ]]; then
         local_has_remote=1
         if is_remote_configured "$rclone_remote" "$backup_remotes"; then
             local_remote_ready=1
         fi
     elif ((show_overview)); then
-        printf '%s\n' "${MSG[backup.no_remotes]}"
+        printf '%s. %s\n' "$LYELLOW${MSG[backup.remote_unavailable]}$WHITE" "${MSG[backup.no_remotes]}"
     fi
     if ((show_overview)); then
         show_backup_overview

@@ -183,7 +183,7 @@ cloud_refresh() (
 
 cloud_staged_blocks() {
     local blocks part_size
-    blocks="$(free_export_blocks)" || return 1
+    blocks="$(backup_export_blocks "$DOWNLOADS")" || return 1
     part_size="$(awk -F';' '$1 + 0 > max + 0 { max = $1 } END { print max }' "$1")" || return 1
     [[ "$part_size" =~ ^[1-9][0-9]{0,17}$ ]] || return 1
     # The reader holds one downloaded part on disk while the combined file grows.
@@ -200,7 +200,7 @@ cloud_read_archive() (
     local source="$1" scratch="$2" tar_name="$3" sql_name="$4" blocks
     # The reader inherits this limit in the current import only.
     # shellcheck disable=SC2030
-    local RISH_RESTORE_RESERVE_BYTES="$DISK_RESERVE"
+    local RISH_RESTORE_RESERVE_BYTES="$BACKUP_EXPORT_RESERVE_BYTES"
     local -a tar_cmd=(/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/tar)
 
     if [[ "$tar_name" == *.age ]]; then
@@ -211,7 +211,7 @@ cloud_read_archive() (
         blocks="$(cloud_staged_blocks "$scratch/sql.parts")" || return 1
         rish_restore_read_parts "$scratch/sql.parts" "$source" "$scratch" |
             (ulimit -f "$blocks" && cat) > "$scratch/$sql_name" || return 1
-        blocks="$(free_export_blocks)" || return 1
+        blocks="$(backup_export_blocks "$DOWNLOADS")" || return 1
         (ulimit -f "$blocks" && "${tar_cmd[@]}" -czf "$scratch/archive" -C "$scratch" \
             -- "$tar_name" "$sql_name")
         return "$?"
@@ -244,14 +244,14 @@ cloud_read_archive() (
     gzip -t -- "$scratch/$SITE_NAME.sql.gz" || return 1
     local sql_size
     sql_size="$(stat -c %s -- "$scratch/$SITE_NAME.sql.gz")" || return 1
-    blocks="$(free_export_blocks)" || return 1
+    blocks="$(backup_export_blocks "$DOWNLOADS")" || return 1
     if ((sql_size + 1048576 > blocks * 1024)); then
         printf '%s\n' "${MSG[common.archive_db_space]}" >&2
         return 1
     fi
     "${tar_cmd[@]}" -rf "$scratch/site.tar" -C "$scratch" -- "$SITE_NAME.sql.gz" || return 1
     rm -f -- "$scratch/$SITE_NAME.sql.gz" || return 1
-    blocks="$(free_export_blocks)" || return 1
+    blocks="$(backup_export_blocks "$DOWNLOADS")" || return 1
     (ulimit -f "$blocks" && gzip -c -- "$scratch/site.tar") > "$scratch/archive"
 )
 
@@ -271,12 +271,13 @@ cloud_import() (
         return 1
     fi
     IFS=';' read -r day timestamp tar_name sql_name <<< "$record"
-    scratch="$(mktemp -d -- "$DOWNLOADS/.export.XXXXXXXX")" || return 1
-    trap 'rm -rf -- "$scratch"' EXIT
-    trap 'exit 1' HUP INT TERM
     [[ ! -L "$BACKUP_LOCK" && ( ! -e "$BACKUP_LOCK" || -f "$BACKUP_LOCK" ) ]] || return 1
     exec {lock_fd}>>"$BACKUP_LOCK" || return 1
     flock -w 300 -E 75 "$lock_fd" || return "$?"
+    backup_cleanup_exports "$DOWNLOADS" || return 1
+    scratch="$(mktemp -d -- "$DOWNLOADS/.export.XXXXXXXX")" || return 1
+    trap 'rm -rf -- "$scratch"' EXIT
+    trap 'exit 1' HUP INT TERM
     if ! cloud_list_remote 12 1 "$base/$day" "$scratch/parts" '' ||
        ! cloud_manifests "$scratch/parts" "$scratch" "$tar_name" "$sql_name" ||
        ! cloud_verify_origin 8 "$base/$day" "$scratch" "$scratch/parts" "$tar_name" "$sql_name" ||
