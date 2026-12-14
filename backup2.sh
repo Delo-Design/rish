@@ -50,33 +50,13 @@ require_cmd() {
   fi
 }
 
-lookup_backup_database() {
-    local db_name_sql="${1//\'/\'\'}" schema_column=SCHEMA_NAME
-    if [[ "${2:-}" == exact ]]; then
-        schema_column='BINARY SCHEMA_NAME'
-    fi
-    mariadb --batch --raw --skip-column-names --binary-mode --skip-reconnect --execute="
-        SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
-        SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE ${schema_column}='${db_name_sql}';
-    " 2>/dev/null
-}
+# shellcheck source=scripts/joomla_backup_config.sh
+source "$SCRIPT_DIR/scripts/joomla_backup_config.sh" || exit 1
 
 db_exists() {
     local found
     found="$(lookup_backup_database "$@")" || return 2
     [[ -n "$found" ]]
-}
-
-valid_backup_database_name() {
-    [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_\$.-]{0,63}$ ]]
-}
-
-is_site() {
-    local site_name="$1" suffix
-    for suffix in "" -ssl -le-ssl -selectel-ssl; do
-        [[ -f "/etc/httpd/conf.d/${site_name}${suffix}.conf" ]] && return 0
-    done
-    return 1
 }
 
 object_type_for_target() {
@@ -263,7 +243,7 @@ fi
 source "${SCRIPT_DIR}/scripts/backup_source.sh" || exit 1
 # shellcheck source=scripts/mariadb_grants.sh
 source "${SCRIPT_DIR}/scripts/mariadb_grants.sh" || exit 1
-if [[ "$BACKUP_NEW_SITE_MODE" == 0 ]]; then
+if [[ "$BACKUP_JOOMLA_MODE" == 1 || -n "$BACKUP_REMOTE_MENU_MODE" || "$1" == auto ]]; then
     require_cmd rclone
 fi
 
@@ -337,48 +317,6 @@ backup_selected_object() {
     backup_single_record "$selected_record" selected
 }
 
-backup_root_managed_path() {
-    local path="$1" mode
-
-    # Проверяем канонический путь и родителей. Sticky-каталог root защищает
-    # вложенный объект root от переименования другими пользователями.
-    while [[ "$path" != / ]]; do
-        if [[ ! -O "$path" || -L "$path" ]] || ! mode="$(stat -c '%a' -- "$path")" ||
-           [[ ! "$mode" =~ ^[0-7]{1,4}$ ]]; then
-            return 1
-        fi
-        if ((8#$mode & 022)) && { [[ ! -d "$path" ]] || ! ((8#$mode & 01000)); }; then
-            return 1
-        fi
-        path="${path%/*}"
-        path="${path:-/}"
-    done
-}
-
-backup_joomla_site_records() {
-    local list_path site_user="${1:-}" site_name="${2:-}" site_db="${3:-}"
-    if [[ ! -f "$backupall2" || -L "$backupall2" ]] ||
-       ! list_path="$(realpath -e -- "$backupall2")" || ! backup_root_managed_path "$list_path"; then
-        printf '%s\n' "${MSG[common.backup_list_owner]}" >&2
-        return 1
-    fi
-    awk -F';' -v user="$site_user" -v site="$site_name" -v db="$site_db" '
-        $1 != "" && $2 != "" && $1 !~ /^#/ &&
-        (user == "" || ($1 "") == (user "")) && (site == "" || ($2 "") == (site "")) {
-            key = $1 SUBSEP $2
-            count[key]++
-            if ((NF == 6 || NF == 7) && $3 == "site" && $4 != "" && (db == "" || ($4 "") == (db ""))) {
-                order[++size] = key
-                record[key] = $0
-            }
-        }
-        END {
-            for (i = 1; i <= size; i++)
-                if (count[order[i]] == 1) print record[order[i]]
-        }
-    ' "$list_path"
-}
-
 backup_joomla_site() {
     local site_user="$1" site_name="$2" site_db="$3" site_uid selected_record row_policy
 
@@ -400,112 +338,90 @@ backup_joomla_site() {
     backup_single_record "$selected_record" joomla
 }
 
-backup_joomla_site_name_valid() {
-    [[ "$1" =~ ^[a-z_][a-z0-9_-]*$ &&
-       "$2" =~ ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]]
-}
+# Список для подключения строится по сайтам, а не по настройкам хранилища.
+# Оставшиеся задания добавляем в конец, чтобы их можно было отключить.
+backup_joomla_menu_rows() {
+    local path user site key db current gid state unit
+    local -A connected=() cloud=()
+    local -a jobs=()
 
-backup_joomla_connected_sites() {
-    local user_dir backups_dir job_dir site_user site_name site_uid site_gid backup_gid inbox_mode unit
+    backup_joomla_cloud_index cloud "$SCRIPT_DIR" || :
+    while IFS=';' read -r user site gid; do
+        connected["$user/$site"]="$gid"
+        jobs+=("$user/$site")
+    done < <(backup_joomla_connected_sites)
 
-    for backups_dir in /var/www/*/backups; do
-        [[ -d "$backups_dir" ]] || continue
-        user_dir=${backups_dir%/backups}
-        site_user=${user_dir##*/}
-        [[ "$site_user" =~ ^[a-z_][a-z0-9_-]*$ ]] || continue
-        if ! backup_root_managed_path "$backups_dir" ||
-           ! site_uid="$(id -u -- "$site_user")" || [[ "$site_uid" == 0 ]] ||
-           ! site_gid="$(id -g -- "$site_user")" ||
-           ! backup_gid="$(site_backup_group_gid "$site_user" "$site_uid" "$site_gid")" ||
-           [[ "$(stat -c '%u:%g:%a' -- "$backups_dir")" != "0:$backup_gid:750" ]]; then
+    for path in /var/www/*/www/*; do
+        [[ -d "$path" ]] || continue
+        site=${path##*/}
+        user=${path%/www/*}
+        user=${user##*/}
+        backup_joomla_site_name_valid "$user" "$site" && is_site "$site" "$path" || continue
+        key="$user/$site"
+        gid=${connected[$key]:-}
+        if [[ -z "$gid" ]]; then
+            db="$(backup_joomla_activation_database "$user" "$site" 2>/dev/null)" || db=""
+            if valid_backup_database_name "$db"; then
+                printf '%s;%s;%s;enable;off\n' "$user" "$site" "$db"
+            else
+                printf '%s;%s;;unavailable;no_db\n' "$user" "$site"
+            fi
             continue
         fi
 
-        for job_dir in "$backups_dir"/*; do
-            site_name=${job_dir##*/}
-            [[ -d "$job_dir" && ! -L "$job_dir" ]] || continue
-            backup_joomla_site_name_valid "$site_user" "$site_name" || continue
-            [[ "$(stat -c '%u:%g:%a' -- "$job_dir")" == "0:$site_gid:750" ]] || continue
-
-            inbox_mode=""
-            if [[ -d "$job_dir/inbox" && ! -L "$job_dir/inbox" ]]; then
-                inbox_mode="$(stat -c '%u:%g:%a' -- "$job_dir/inbox")"
-            fi
-            # Даже при закрытом приёме заявок служба может ещё работать.
-            if [[ "$inbox_mode" != "0:$site_gid:730" ]]; then
-                unit="$(systemd-escape --path -- "$job_dir")" || continue
-                unit="rish-joomla-backup@$unit"
-                if ! systemctl is-active --quiet "$unit.path" 2>/dev/null &&
-                   ! systemctl is-enabled --quiet "$unit.path" 2>/dev/null &&
-                   [[ ! "$(systemctl show --property=ActiveState --value "$unit.service" 2>/dev/null)" =~ ^(active|activating|reloading)$ ]]; then
-                    continue
-                fi
-            fi
-            printf '%s;%s\n' "$site_user" "$site_name"
-        done
+        unset 'connected[$key]'
+        state=local
+        if [[ "$(stat -c '%u:%g:%a' -- "/var/www/$user/backups/$site/inbox" 2>/dev/null)" != "0:$gid:730" ]]; then
+            state=closed
+        elif ! unit="$(systemd-escape --path -- "/var/www/$user/backups/$site")" ||
+             ! systemctl is-active --quiet "rish-joomla-backup@$unit.path" 2>/dev/null; then
+            state=stopped
+        elif ! db="$(backup_joomla_saved_database "$user" "$site")" ||
+             ! current="$(current_backup_site_database "$user" "$site" "$db" 2>/dev/null)" ||
+             [[ "$current" != "$db" ]]; then
+            state=no_db
+        elif [[ "${cloud[$key]:-}" == "$db" ]]; then
+            state=cloud
+        fi
+        printf '%s;%s;;disable;%s\n' "$user" "$site" "$state"
+    done
+    for key in "${jobs[@]}"; do
+        [[ -n "${connected[$key]:-}" ]] || continue
+        printf '%s;%s;;disable;missing\n' "${key%/*}" "${key##*/}"
     done
 }
 
 backup_joomla_setup_menu() (
-    local rows="" row site_user site_name site_db policy verified_record site_key site_marker action
-    local _user _site _type _db _remote _rest
+    local site_user site_name site_db verified_db state marker detail action
     local page_size=250 page_start page_end default_index=0
-    local previous_index next_index choice status=0 list_status=0
+    local previous_index next_index choice status=0
     local terminal_size terminal_lines terminal_columns list_height
     local menu_y menu_x menu_height menu_width menu_right_x selected_row action_y action_x
     local action_label action_width
     local -a records=() labels=() page_labels=()
-    local -A site_actions=()
 
     RISH_HOME="$SCRIPT_DIR" rish_load_messages joomla_backup || return 1
-    if [[ -f "$backupall2" || -L "$backupall2" ]]; then
-        rows="$(backup_joomla_site_records)" || { list_status=$?; rows=""; }
-    fi
-
-    while IFS= read -r row; do
-        IFS=';' read -r site_user site_name _type site_db _remote policy _rest <<< "$row"
-        backup_joomla_site_name_valid "$site_user" "$site_name" || continue
-        [[ "$site_db" =~ ^[A-Za-z0-9_][A-Za-z0-9_\$.-]{0,63}$ ]] || continue
-        if ! backup_parse_archive_policy "$policy" || [[ "$BACKUP_ARCHIVE_MODE" == disabled ]]; then
-            continue
-        fi
-        site_actions["$site_user/$site_name"]=enable
-        records+=("$site_user;$site_name;$site_db")
-    done <<< "$rows"
-
-    while IFS=';' read -r site_user site_name; do
-        site_key="$site_user/$site_name"
-        if [[ -z "${site_actions[$site_key]:-}" ]]; then
-            records+=("$site_user;$site_name;")
-        fi
-        site_actions["$site_key"]=disable
-    done < <(backup_joomla_connected_sites)
-
-    for row in "${records[@]}"; do
-        IFS=';' read -r site_user site_name site_db <<< "$row"
+    while IFS=';' read -r site_user site_name site_db action state; do
         if [[ "${BACKUP_MC_DIRECTORY%/}" == "/var/www/$site_user/www" && "$BACKUP_MC_NAME" == "$site_name" ]]; then
             default_index=${#labels[@]}
         fi
-        site_key="$site_user/$site_name"
-        site_marker='[-]'
-        if [[ "${site_actions[$site_key]}" == disable ]]; then
-            site_marker='[+]'
-        fi
-        labels+=("$site_marker $site_name ($site_user)")
-    done
+        case "$state" in
+            off) marker='[-]'; detail="" ;;
+            local|cloud) marker='[+]'; detail=" — ${MSG[backup.joomla.$state]}" ;;
+            *) marker='[!]'; detail=" — ${MSG[backup.joomla.$state]}" ;;
+        esac
+        records+=("$site_user;$site_name;$site_db;$action")
+        labels+=("$marker $site_name ($site_user)$detail")
+    done < <(backup_joomla_menu_rows)
 
     if ((${#records[@]} == 0)); then
-        if [[ ! -f "$backupall2" && ! -L "$backupall2" ]]; then
-            printf '%s\n' "${MSG[backup.joomla.create_list]}"
-        elif ((list_status == 0)); then
-            printf '%s\n' "${MSG[backup.joomla.no_sites]}"
-        fi
+        printf '%s\n' "${MSG[backup.joomla.no_sites]}"
         vertical_menu "current" 2 0 5 "${MSG[common.back]}"
-        return "$list_status"
+        return 0
     fi
 
     printf '%s\n' "${MSG[backup.joomla.choose]}"
-    printf -- "${MSG[backup.joomla.legend]}\n" '[+]' '[-]'
+    printf -- "${MSG[backup.joomla.legend]}\n" '[+]' '[-]' '[!]'
     page_start=$((default_index / page_size * page_size))
     while true; do
         page_end=$((page_start + page_size))
@@ -546,9 +462,14 @@ backup_joomla_setup_menu() (
         fi
 
         default_index=$((page_start + choice))
-        IFS=';' read -r site_user site_name site_db <<< "${records[default_index]}"
-        site_key="$site_user/$site_name"
-        action=${site_actions[$site_key]}
+        IFS=';' read -r site_user site_name site_db action <<< "${records[default_index]}"
+        if [[ "$action" == unavailable ]]; then
+            clear_last_vertical_menu
+            cursor_to "$menu_y" 1
+            printf '%s\n' "${MSG[backup.joomla.db_required]}"
+            vertical_menu current 2 0 5 "${MSG[common.back]}"
+            return 0
+        fi
         if [[ "$action" == disable ]]; then
             action_label="${MSG[common.disable]}"
         else
@@ -598,29 +519,15 @@ backup_joomla_setup_menu() (
 
         printf -- "${MSG[backup.joomla.enabling]}\n" "$GREEN$site_name$WHITE" "$GREEN$site_db$WHITE"
 
-        if ! verified_record="$(backup_joomla_site_records "$site_user" "$site_name" "$site_db")" ||
-           [[ -z "$verified_record" ]]; then
+        if [[ ! -d "/var/www/$site_user/www/$site_name" ]] || ! is_site "$site_name" "/var/www/$site_user/www/$site_name" ||
+           ! verified_db="$(backup_joomla_activation_database "$site_user" "$site_name")" ||
+           [[ "$verified_db" != "$site_db" ]]; then
             printf '%s\n' "${MSG[backup.joomla.changed]}" >&2
             status=1
+        elif /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" enable "$site_user" "$site_name" "$site_db"; then
+            printf -- "${MSG[backup.joomla.enabled]}\n" "$GREEN$site_name$WHITE"
         else
-            IFS=';' read -r _user _site _type _db _remote policy _rest <<< "$verified_record"
-            if ! backup_parse_archive_policy "$policy" || [[ "$BACKUP_ARCHIVE_MODE" == disabled ]]; then
-                printf -- "${MSG[joomla_backup.policy_invalid]}\n" "$site_name" >&2
-                status=1
-            elif db_exists "$site_db" exact; then
-                if /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" enable "$site_user" "$site_name" "$site_db"; then
-                    printf -- "${MSG[backup.joomla.enabled]}\n" "$GREEN$site_name$WHITE"
-                else
-                    status=$?
-                fi
-            else
-                if [[ $? == 2 ]]; then
-                    printf -- "${MSG[common.db_check_failed]}\n" "$site_db" >&2
-                else
-                    printf -- "${MSG[common.db_missing]}\n" "$site_db" >&2
-                fi
-                status=1
-            fi
+            status=$?
         fi
         if ((status != 0)); then
             vertical_menu "current" 2 0 5 "${MSG[common.press_enter]}"
@@ -663,42 +570,6 @@ addable_current_backup_site() {
         done < "$list_file"
     fi
     printf '%s;%s\n' "$site_user" "$site_name"
-}
-
-current_backup_site_database() {
-    local site_user="$1" site_name="$2" mapped_db="" db_name db
-    local site_path="/var/www/${site_user}/www/${site_name}"
-    local mapping_file="/root/rish/site_databases"
-    if [[ -e "$mapping_file" || -L "$mapping_file" ]]; then
-        if [[ ! -f "$mapping_file" || ! -r "$mapping_file" ]] ||
-           ! mapped_db="$(awk -F';' -v site_path="${site_path//\\/\\\\}" '
-               $1 == site_path {
-                   if (NF != 2 || $2 == "" || (found && (db "") != ($2 ""))) {
-                       invalid = 1
-                   }
-                   db = $2
-                   found = 1
-               }
-               END {
-                   if (invalid) exit 1
-                   if (found) print db
-               }
-           ' "$mapping_file")" ||
-           { [[ -n "$mapped_db" ]] && ! valid_backup_database_name "$mapped_db"; }; then
-            printf -- "${MSG[common.db_mapping_failed]}\n" "$YELLOW$site_name$WHITE" "$YELLOW$mapping_file$WHITE" >&2
-            return 1
-        fi
-    fi
-    db_name="${mapped_db:-$site_name}"
-    if ! db="$(lookup_backup_database "$db_name" exact)"; then
-        printf -- "${MSG[common.db_check_failed]}\n" "$YELLOW$db_name$WHITE" >&2
-        return 1
-    fi
-    if [[ -n "$mapped_db" && -z "$db" ]]; then
-        printf -- "${MSG[common.db_mapped_missing]}\n" "$YELLOW$mapped_db$WHITE" >&2
-        return 1
-    fi
-    printf '%s\n' "$db"
 }
 
 new_site_backup_list_ready() {
@@ -1723,7 +1594,13 @@ backupall() (
             REMOTE="${REMOTE%"${REMOTE##*[![:space:]]}"}"
             REMOTE="${REMOTE:-$rclone_remote}"
             requested_remote="$REMOTE"
-            if [[ "$backup_scope" != auto ]] && ! is_remote_configured "$REMOTE" "$valid_remotes"; then
+            if [[ "$backup_scope" == joomla ]]; then
+                # Из админки разрешена отправка только в назначенное хранилище.
+                if ! backup_joomla_storage_valid "$REMOTE"; then
+                    backup_object_error "${MSG[common.storage_settings]}"
+                    return 23
+                fi
+            elif [[ "$backup_scope" != auto ]] && ! is_remote_configured "$REMOTE" "$valid_remotes"; then
                 REMOTE="${REMOTE%%[[:space:]]*}"
                 if ! is_remote_configured "$REMOTE" "$valid_remotes"; then
                     REMOTE="$rclone_remote"

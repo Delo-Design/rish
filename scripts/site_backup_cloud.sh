@@ -1,90 +1,18 @@
 #!/bin/bash
 
 # Загружается обработчиком заявок RISH после проверки каталогов сайта.
-# shellcheck source=scripts/i18n.sh
-source "$RISH_DIR/scripts/i18n.sh" || return 1
 # shellcheck source=scripts/backup_restore.sh
 source "$RISH_DIR/scripts/backup_restore.sh" || return 1
 
-cloud_root_file() {
-    local path="$1" mode
-    [[ -f "$path" && ! -L "$path" ]] || return 1
-    path="$(realpath -e -- "$path")" || return 1
-    local canonical="$path"
-    while [[ "$path" != / ]]; do
-        if [[ ! -O "$path" ]] || ! mode="$(stat -c %a -- "$path")" ||
-           [[ ! "$mode" =~ ^[0-7]{1,4}$ ]]; then
-            return 1
-        fi
-        if ((8#$mode & 022)) && { [[ ! -d "$path" ]] || ! ((8#$mode & 01000)); }; then
-            return 1
-        fi
-        path="${path%/*}"
-        path="${path:-/}"
-    done
-    printf '%s\n' "$canonical"
-}
-
 cloud_storage_path() {
-    local result_var="$1" RISH_HOME="$RISH_DIR" RISH_LANG=ru
-    local backupall2="$RISH_DIR/backup_list_all" server=backup_server rclone_remote=ydisk
-    local config="$RISH_DIR/rish_config.sh" row remote available
-
-    if [[ -e "$config" || -L "$config" ]]; then
-        config="$(cloud_root_file "$config")" || return 1
-        # shellcheck disable=SC1090
-        source "$config" >&2 || return 1
-    fi
-    # Возвращаем путь через переменную, чтобы каталог остался доступен читателю частей.
-    rish_load_messages common && rish_load_messages backup || return 1
-    backupall2="${backupall2:-$RISH_DIR/backup_list_all}"
-    server="${server:-backup_server}"
-    rclone_remote="${rclone_remote:-ydisk}"
-    if ! backupall2="$(cloud_root_file "$backupall2")"; then
-        printf '%s\n' "${MSG[common.backup_list_owner]}" >&2
-        return 1
-    fi
-
-    # SITE_NAME and the other site settings are set by scripts/joomla_backup.sh.
-    # shellcheck disable=SC2153
-    if ! row="$(awk -F';' -v user="$SITE_USER" -v site="$SITE_NAME" -v db="$DATABASE" '
-        ($1 "") == (user "") && ($2 "") == (site "") {
-            count++
-            if ((NF == 6 || NF == 7) && $3 == "site" && ($4 "") == (db "")) {
-                found = 1
-                remote = $5
-            }
-        }
-        END {
-            if (count != 1 || !found) exit 1
-            print remote
-        }
-    ' "$backupall2")"; then
-        printf -- "${MSG[common.backup_list_entry]}\n" "$SITE_NAME" "$DATABASE" >&2
-        return 1
-    fi
-
-    remote="${row#"${row%%[![:space:]]*}"}"
-    remote="${remote%"${remote##*[![:space:]]}"}"
-    remote="${remote:-$rclone_remote}"
-    if ! available="$(timeout -k 2s 5s rclone listremotes </dev/null)"; then
-        printf '%s\n' "${MSG[backup.list_failed]}" >&2
-        return 1
-    fi
-    if ! grep -Fxq -- "$remote:" <<< "$available"; then
-        remote="${remote%%[[:space:]]*}"
-        if ! grep -Fxq -- "$remote:" <<< "$available"; then
-            remote="$rclone_remote"
-        fi
-    fi
-    if [[ -z "$remote" || "$remote" == *[:/]* || "$remote" == *[$'\n\r']* ||
-          "$server" == /* || "$server" == *[$'\n\r']* ||
-          "/$server/" == */../* || "/$server/" == */./* ]] ||
-       ! grep -Fxq -- "$remote:" <<< "$available"; then
+    local result_var="$1" row remote_path
+    if ! row="$(backup_joomla_cloud_sites "$RISH_DIR" "$SITE_USER" "$SITE_NAME" "$DATABASE")" ||
+       [[ -z "$row" ]]; then
         printf '%s\n' "${MSG[common.storage_settings]}" >&2
         return 1
     fi
-    printf -v "$result_var" '%s' "$remote:$server/$SITE_USER"
+    IFS=';' read -r _ _ _ remote_path <<< "$row"
+    printf -v "$result_var" '%s' "$remote_path"
 }
 
 cloud_list_remote() {
