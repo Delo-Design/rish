@@ -43,12 +43,15 @@ wait_or_cancel() {
   fi
 
   while IFS= read -rsn1 -t "$timeout" key; do
-    # У стрелок после Esc есть продолжение.
-    if [[ "$key" == $'\e' ]] && ! IFS= read -rsn1 -t 0.05 suffix; then
-      cancel_setup
+    if [[ "$key" == $'\e' ]]; then
+      # У стрелок и функциональных клавиш после Esc идёт [ или O.
+      IFS= read -rsn1 -t 0.05 suffix || cancel_setup
+      [[ "$suffix" == '[' || "$suffix" == O ]] || cancel_setup
     fi
-    timeout=$((deadline - SECONDS))
-    ((timeout > 0)) || break
+    if (($#)); then
+      timeout=$((deadline - SECONDS))
+      ((timeout > 0)) || break
+    fi
   done
 }
 

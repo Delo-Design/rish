@@ -710,8 +710,10 @@ if ! check_step "$STEP"; then
   printf '\n%s\n\n' "${MSG[postupdate.cron.title]}"
   printf -- "${MSG[postupdate.cron.users]}\n\n" "${YELLOW}root$WHITE"
   printf -- "${MSG[postupdate.cron.open]}\n" "${MSG[mc.backups]}"
-  printf -- "${MSG[postupdate.cron.choose]}\n" "${MSG[backup.menu.update_list]}"
-  printf -- "${MSG[postupdate.cron.create]}\n\n" "${MSG[backup.menu.create_list]}"
+  printf -- "${MSG[postupdate.cron.choose]}\n\n" "${MSG[backup.menu.update_list]}"
+  printf '%s\n' "${MSG[postupdate.cron.setup]}"
+  printf -- "${MSG[backup.setup_remote]}\n\n" "${MSG[backup.menu.select_remote]}"
+  printf -- "${MSG[backup.setup_list]}\n\n" "${MSG[backup.menu.create_list]}"
   mark_step_completed "$STEP"
 fi
 

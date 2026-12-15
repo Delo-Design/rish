@@ -15,7 +15,7 @@ MSG[postupdate.cron.title]='Резервное копирование задан
 MSG[postupdate.cron.users]='Теперь можно сохранять задания CRON пользователей, включая %s.'
 MSG[postupdate.cron.open]='В меню F2 откройте «%s».'
 MSG[postupdate.cron.choose]='Если список уже есть, выберите «%s».'
-MSG[postupdate.cron.create]='Если списка ещё нет, выберите «%s».'
+MSG[postupdate.cron.setup]='Если списка ещё нет, выполните два шага.'
 
 MSG[postupdate.legacy.title]='В CRON используется старый скрипт резервного копирования.'
 MSG[postupdate.legacy.unsupported]='Скрипт зависит от утилиты %s, которую автор больше не поддерживает.'

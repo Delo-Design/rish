@@ -15,7 +15,7 @@ MSG[postupdate.cron.title]='Cron job backups'
 MSG[postupdate.cron.users]='You can now back up user cron jobs, including those for %s.'
 MSG[postupdate.cron.open]='Open “%s” in the F2 menu.'
 MSG[postupdate.cron.choose]='If you already have a list, select “%s”.'
-MSG[postupdate.cron.create]='If you do not have a list yet, select “%s”.'
+MSG[postupdate.cron.setup]='If you do not have a list yet, follow these two steps.'
 
 MSG[postupdate.legacy.title]='A cron job still uses the old backup script.'
 MSG[postupdate.legacy.unsupported]='The script depends on %s, which is no longer maintained.'
