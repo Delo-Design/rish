@@ -19,6 +19,7 @@ MSG[ydisk.device_invalid]='Yandex returned invalid authorization data. Request a
 MSG[ydisk.open]='Open this link in a browser signed in to the Yandex account you want to use.'
 MSG[ydisk.enter_code]='Enter this code on the Yandex page.'
 MSG[ydisk.wait]='Waiting up to %s seconds for confirmation.'
+MSG[ydisk.cancel_hint]='Press Esc to cancel.'
 MSG[ydisk.expired]='The code has expired. Start setup again.'
 MSG[ydisk.denied]='Authorization failed. Yandex response — %s'
 MSG[ydisk.token_failed]='Could not obtain a token. Yandex response — %s'

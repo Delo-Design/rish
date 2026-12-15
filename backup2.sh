@@ -2418,7 +2418,7 @@ select_default_remote() {
 
     while true; do
         remotes=()
-        menu_items=("${MSG[backup.remote.manage]}")
+        menu_items=("${MSG[backup.menu.config_yandex]}" "${MSG[backup.remote.manage]}")
         echo
         if ! remotes_output="$(rclone listremotes 2>/dev/null)"; then
             printf '%s\n' "${MSG[backup.list_failed]}" >&2
@@ -2432,7 +2432,7 @@ select_default_remote() {
             fi
             while IFS= read -r selected_remote; do
                 selected_remote="${selected_remote%:}"
-                remotes+=("$selected_remote")
+                remotes[${#menu_items[@]}]="$selected_remote"
                 printf -v remote_label -- "${MSG[backup.remote.select]}" "$selected_remote"
                 menu_items+=("$remote_label")
             done <<< "$remotes_output"
@@ -2446,6 +2446,10 @@ select_default_remote() {
             return 0
         fi
         if ((choice == 0)); then
+            configcnf
+            continue
+        fi
+        if ((choice == 1)); then
             printf '%s\n' "${MSG[backup.remote.start]}"
             if ! rclone config; then
                 printf -- "${MSG[common.command_failed]}\n" "rclone config" >&2
@@ -2453,7 +2457,7 @@ select_default_remote() {
             continue
         fi
 
-        selected_remote="${remotes[choice - 1]}"
+        selected_remote="${remotes[choice]:-}"
         if [[ -z "$selected_remote" || "$selected_remote" == *';'* ]]; then
             printf '%s\n' "${MSG[common.invalid_choice]}" >&2
             continue
@@ -2465,7 +2469,9 @@ select_default_remote() {
         rclone_remote="$selected_remote"
         printf -- "${MSG[backup.remote.changed]}\n" "$GREEN$rclone_remote$WHITE"
         printf '%s\n' "${MSG[backup.remote.inherited]}"
-        offer_backup_list_remote_update "$backupall2" "$rclone_remote"
+        if ((${#backup_lists[@]} > 0)); then
+            offer_backup_list_remote_update "$backupall2" "$rclone_remote"
+        fi
     done
 }
 
@@ -4493,9 +4499,8 @@ show_backup_overview() {
     else
         printf -- "${MSG[common.file_missing]}\n" "$YELLOW$backupall2$WHITE"
         printf '\n%s\n' "${MSG[backup.setup]}"
+        printf -- "${MSG[backup.setup_remote]}\n\n" "${MSG[backup.menu.select_remote]}"
         printf -- "${MSG[backup.setup_list]}\n" "${MSG[backup.menu.create_list]}"
-        printf -- "${MSG[backup.setup_yandex]}\n" "${MSG[backup.menu.config_yandex]}"
-        printf -- "${MSG[backup.setup_other]}\n" "${MSG[backup.menu.select_remote]}"
     fi
 
     echo
@@ -4508,11 +4513,19 @@ show_backup_overview() {
         if [[ -z "$suggested_cron_time" ]]; then
             printf -v suggested_cron_time '%02d %s' "$(shuf -i 0-59 -n 1)" "$(shuf -i 1-5 -n 1)"
         fi
+        if ((${#backup_lists[@]} == 0)); then
+            printf '3. '
+        fi
         printf '%s\n' "${MSG[backup.cron_setup]}"
         printf '  %s * * * %s >/dev/null 2>&1\n' "$suggested_cron_time" "$cron_command"
     fi
     show_enabled_backup_objects
     echo
+}
+
+append_backup_remote_menu_item() {
+    menu_items+=("${MSG[backup.menu.select_remote]}")
+    menu_actions+=("select_remote")
 }
 
 show_overview=1
@@ -4549,14 +4562,18 @@ while true; do
         show_overview=0
     fi
 
-    if current_site_record="$(addable_current_backup_site)"; then
+    if ((${#backup_lists[@]} == 0)); then
+        append_backup_remote_menu_item
+        if ((local_remote_ready)); then
+            menu_items+=("${MSG[backup.menu.create_list]}")
+            menu_actions+=("create_list")
+        fi
+    fi
+    # Добавление текущего сайта тоже может создать первый список.
+    if ((${#backup_lists[@]} > 0 || local_remote_ready)) && current_site_record="$(addable_current_backup_site)"; then
         printf -v menu_label -- "${MSG[backup.menu.add_current_site]}" "${current_site_record#*;}"
         menu_items+=("$menu_label")
         menu_actions+=("add_current_site")
-    fi
-    if ((${#backup_lists[@]} == 0)); then
-        menu_items+=("${MSG[backup.menu.create_list]}")
-        menu_actions+=("create_list")
     fi
     if ((local_has_remote)) && selected_backup_record >/dev/null; then
         printf -v menu_label -- "${MSG[backup.menu.backup_selected]}" "$BACKUP_MC_NAME"
@@ -4586,9 +4603,8 @@ while true; do
         fi
         menu_items+=("${MSG[backup.menu.create_list]}")
         menu_actions+=("create_list")
+        append_backup_remote_menu_item
     fi
-    menu_items+=("${MSG[backup.menu.config_yandex]}" "${MSG[backup.menu.select_remote]}")
-    menu_actions+=("config_yandex" "select_remote")
     if ((local_remote_ready)); then
         printf -v menu_label -- "${MSG[backup.menu.remote_info]}" "$rclone_remote"
         menu_items+=("$menu_label")
@@ -4633,7 +4649,6 @@ while true; do
             ;;
         assign_list_remote) assign_backup_list_remote_from_menu ;;
         create_list) createlist ;;
-        config_yandex) configcnf ;;
         select_remote) select_default_remote ;;
         remote_info) remote_info ;;
         edit_config) edit_backup_config ;;

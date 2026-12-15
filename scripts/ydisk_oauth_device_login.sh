@@ -34,6 +34,24 @@ cancel_setup() {
   exit 0
 }
 
+# Без аргумента проверяем, не нажали ли Esc во время запроса.
+wait_or_cancel() {
+  local key suffix timeout=${1:-0.01} deadline=$((SECONDS + ${1:-0}))
+  if [[ ! -t 0 ]]; then
+    if (($#)); then sleep "$1"; fi
+    return
+  fi
+
+  while IFS= read -rsn1 -t "$timeout" key; do
+    # У стрелок после Esc есть продолжение.
+    if [[ "$key" == $'\e' ]] && ! IFS= read -rsn1 -t 0.05 suffix; then
+      cancel_setup
+    fi
+    timeout=$((deadline - SECONDS))
+    ((timeout > 0)) || break
+  done
+}
+
 require_cmd() {
   local cmd="$1"
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -93,7 +111,7 @@ if [[ -z "$YANDEX_CLIENT_ID" || -z "$YANDEX_CLIENT_SECRET" ]]; then
   exit 1
 fi
 
-printf '%s\n\n%s\n' "${MSG[ydisk.intro]}" "${MSG[ydisk.options]}"
+printf '%s\n\n' "${MSG[ydisk.intro]}"
 
 load_remote_names || exit 1
 if ! YANDEX_REMOTE_NAMES="$(rclone config dump 2>/dev/null | jq -er \
@@ -110,12 +128,16 @@ while IFS= read -r rem; do
   printf -v label -- "${MSG[ydisk.edit]}" "$rem"
   REMOTE_ITEMS+=("$label")
 done <<< "$YANDEX_REMOTE_NAMES"
-REMOTE_ITEMS+=("${MSG[common.exit]}")
 
-vertical_menu "current" 1 0 0 "${REMOTE_ITEMS[@]}"
-MENU_CHOICE=$?
-if ((MENU_CHOICE == 255 || MENU_CHOICE > ${#REMOTE_NAMES[@]})); then
-  cancel_setup
+MENU_CHOICE=0
+if ((${#REMOTE_NAMES[@]} > 0)); then
+  printf '%s\n' "${MSG[ydisk.options]}"
+  REMOTE_ITEMS+=("${MSG[common.exit]}")
+  vertical_menu "current" 1 0 0 "${REMOTE_ITEMS[@]}"
+  MENU_CHOICE=$?
+  if ((MENU_CHOICE == 255 || MENU_CHOICE > ${#REMOTE_NAMES[@]})); then
+    cancel_setup
+  fi
 fi
 
 if ((MENU_CHOICE == 0)); then
@@ -179,6 +201,9 @@ fi
 
 printf '\n%s\n  %s\n%s\n  %s\n\n' "${MSG[ydisk.open]}" "$VERIFY_URL" "${MSG[ydisk.enter_code]}" "$USER_CODE"
 printf -- "${MSG[ydisk.wait]}\n" "$EXPIRES_IN"
+if [[ -t 0 ]]; then
+  printf '%s\n' "${MSG[ydisk.cancel_hint]}"
+fi
 START_TS="$(date +%s)"
 
 while true; do
@@ -188,10 +213,13 @@ while true; do
     exit 1
   fi
 
-  if ! TOKEN_RAW="$(curl -sS --max-time 30 -u "${YANDEX_CLIENT_ID}:${YANDEX_CLIENT_SECRET}" \
+  token_status=0
+  TOKEN_RAW="$(curl -sS --max-time 30 -u "${YANDEX_CLIENT_ID}:${YANDEX_CLIENT_SECRET}" \
     -X POST 'https://oauth.yandex.com/token' \
     --data-urlencode 'grant_type=device_code' \
-    --data-urlencode "code=${DEVICE_CODE}")"; then
+    --data-urlencode "code=${DEVICE_CODE}")" || token_status=$?
+  wait_or_cancel
+  if ((token_status != 0)); then
     printf '%s\n' "${MSG[ydisk.network]}" >&2
     exit 1
   fi
@@ -202,12 +230,9 @@ while true; do
 
   ERR="$(jq -r '.error // empty' <<< "$TOKEN_RAW" 2>/dev/null)"
   case "$ERR" in
-    authorization_pending)
-      sleep "$INTERVAL"
-      ;;
+    authorization_pending) ;;
     slow_down)
       INTERVAL="$((INTERVAL + 5))"
-      sleep "$INTERVAL"
       ;;
     "")
       printf '%s\n' "${MSG[ydisk.token_invalid]}" >&2
@@ -224,6 +249,7 @@ while true; do
       exit 1
       ;;
   esac
+  wait_or_cancel "$INTERVAL"
 done
 
 TOKEN_TYPE="$(printf '%s' "$TOKEN_RAW" | jq -r '.token_type // "OAuth"')"
