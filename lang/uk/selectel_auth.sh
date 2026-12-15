@@ -1,0 +1,12 @@
+# shellcheck shell=bash disable=SC2034,SC2154
+MSG[selectel_auth.provider_not_found]='DNS-провайдера %s не знайдено.'
+MSG[selectel_auth.unset]='Не задано параметр %s.'
+MSG[selectel_auth.request_failed]='Не вдалося виконати запит до %s.'
+MSG[selectel_auth.account_denied]='Не вдалося отримати токен рівня облікового запису Selectel. Переконайтеся, що службовий користувач має роль %s з областю доступу «Обліковий запис» (Account).'
+MSG[selectel_auth.auth_failed]='Selectel відхилив облікові дані. Перевірте ім’я службового користувача, пароль і Account ID.'
+MSG[selectel_auth.http]='%s повернув HTTP %s.'
+MSG[selectel_auth.no_token]='У відповіді %s немає заголовка %s.'
+MSG[selectel_auth.error]='Помилка: %s'
+MSG[selectel_auth.description]='Опис: %s'
+MSG[selectel_auth.field]='Поле: %s'
+MSG[selectel_auth.unknown_response]='У відповіді API немає опису помилки.'
