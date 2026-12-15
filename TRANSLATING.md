@@ -17,8 +17,11 @@ keys and files** so users see the Russian text until a translation is ready.
    Start with `common.sh`, `mc_menu.sh` or the section you use most.
 
 RISH discovers languages from `name.txt`. You only need to contribute files
-inside your language directory. The standalone downloader offers Russian and
-English before the RISH archive is available.
+inside your language directory. The standalone RC downloader embeds the same
+language names and the messages from [bootstrap.sh](lang/ru/bootstrap.sh)
+when it is built. Translate that file for the steps before RISH is unpacked.
+If you omit it or translate only part of it, the downloader uses Russian for
+missing messages and saves the selected language for the installer.
 
 ## Translate a message
 
