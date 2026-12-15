@@ -1021,7 +1021,7 @@ backupall() (
 backup_from_list() {
     local overall_status=0
     local backup_scope="${1:-all}" backup_list_file="${2:-$backupall2}" remote_override="${3:-}"
-    local DATE_DIR DATE_TS site_date_ts
+    local DATE_DIR DATE_TS
     local age_suffix backup_dir backup_parent archive_name archive_status source_path
     local publish_site_origin
     local part_size part_unit size_mode queue_slots reserve_bytes stale_spool
@@ -1050,13 +1050,12 @@ backup_from_list() {
         return 1
     fi
 
-    # Время относится к запуску архивации, а не к моменту открытия меню.
-    if ! site_date_ts="$(/bin/date '+%Y-%m-%d_%H-%M-%S')" ||
-       [[ ! "$site_date_ts" =~ ^${BACKUP_SNAPSHOT_TIME_PATTERN}$ ]]; then
+    # Все облачные архивы одного запуска получают общую метку с точностью до минуты.
+    if ! DATE_TS="$(/bin/date '+%Y-%m-%d_%H-%M')" ||
+       [[ ! "$DATE_TS" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}$ ]]; then
         printf '%s\n' "${MSG[backup.run.date_failed]}"
         return 1
     fi
-    DATE_TS="${site_date_ts:0:16}"
     DATE_DIR="${DATE_TS%%_*}"
     DATE_DIR="${DATE_DIR//-/.}"
 
@@ -1720,8 +1719,6 @@ backup_from_list() {
         fi
         if [[ "$TYPE" == "cron" ]]; then
             archive_name="cron_${USER}_${DATE_TS}"
-        elif ((publish_site_origin)); then
-            archive_name="${TARGET}_${site_date_ts}"
         else
             archive_name="${TARGET}_${DATE_TS}"
         fi
