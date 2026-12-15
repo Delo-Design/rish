@@ -59,7 +59,7 @@ if [[ -f /root/rish/templates/mc.menu.local ]]; then
 fi
 for legacy_script in phpmyadmin_install.sh create_swapfile.sh checkip.sh php_restart.sh \
   certs.sh mariadb_install.sh mariadb_repo_setup.sh apache_restart.sh cron_users.sh \
-  mariadb_restart.sh local_router.sh clonesite.sh; do
+  mariadb_restart.sh local_router.sh clonesite.sh ydisk_oauth_device_login.sh; do
   [[ -f "/root/rish/$legacy_script" ]] || continue
   if [[ ! -f "/root/rish/scripts/$legacy_script" ]]; then
     printf '%s\n' "${MSG[postupdate.incomplete]}" >&2

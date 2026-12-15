@@ -9,23 +9,23 @@ SCOPES="${YANDEX_SCOPES:-cloud_api:disk.read cloud_api:disk.write cloud_api:disk
 DEFAULT_YANDEX_CLIENT_ID="df3690bb894848c18fc25a4be575ee13"
 DEFAULT_YANDEX_CLIENT_SECRET="310862a82b4c44b79032eed57d0eb27c"
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || exit 1
+RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || exit 1
 RISH_LANG=ru
-config_file=/root/rish/rish_config.sh
+config_file="$RISH_HOME/rish_config.sh"
 # shellcheck source=scripts/i18n.sh
-source "$SCRIPT_DIR/scripts/i18n.sh" || exit 1
+source "$RISH_HOME/scripts/i18n.sh" || exit 1
 # shellcheck disable=SC1090
 if [[ -f "$config_file" ]] && ! source "$config_file"; then
-  RISH_HOME="$SCRIPT_DIR" rish_load_messages common || exit 1
+  rish_load_messages common || exit 1
   printf -- "${MSG[common.config_read_failed]}\n" "$config_file" >&2
   exit 1
 fi
-RISH_HOME="$SCRIPT_DIR" rish_load_messages common || exit 1
-RISH_HOME="$SCRIPT_DIR" rish_load_messages backup || exit 1
-RISH_HOME="$SCRIPT_DIR" rish_load_messages ydisk || exit 1
+rish_load_messages common || exit 1
+rish_load_messages backup || exit 1
+rish_load_messages ydisk || exit 1
 # shellcheck source=windows.sh
-if ! source "$SCRIPT_DIR/windows.sh"; then
-  printf -- "${MSG[common.load_failed]}\n" "$SCRIPT_DIR/windows.sh" >&2
+if ! source "$RISH_HOME/windows.sh"; then
+  printf -- "${MSG[common.load_failed]}\n" "$RISH_HOME/windows.sh" >&2
   exit 1
 fi
 

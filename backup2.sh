@@ -2256,7 +2256,7 @@ edit_backup_config() {
 
 configcnf() {
     printf '%s\n\n' "${MSG[backup.remote.yandex]}"
-    bash /root/rish/ydisk_oauth_device_login.sh ydisk
+    bash "$SCRIPT_DIR/scripts/ydisk_oauth_device_login.sh" ydisk
 }
 
 remote_info() {
