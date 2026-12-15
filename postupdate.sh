@@ -95,6 +95,58 @@ if ! check_step "$RISH_DNS_MANAGEMENT_MIGRATION_STEP"; then
   esac
 fi
 
+update_joomla_backup_path() {
+  local unit=rish-joomla-backup@.path watchers='rish-joomla-backup@*.path'
+  local template="/root/rish/templates/systemd/$unit" installed="/etc/systemd/system/$unit"
+  local checksum packaged temporary
+  # Штатный шаблон 2.10.0–2.10.6 не отслеживает cloud-check.request.
+  local old_hash=df8ba452338de9a0bc1902aaee4b09f335cc17af6655198e87a1e38dcd104742
+
+  [[ -e "$installed" || -L "$installed" ]] || return 0
+  if [[ -L "$installed" || ! -f "$installed" ]]; then
+    printf -- "${MSG[postupdate.joomla.custom]}\n" "$YELLOW$installed$WHITE"
+    return 0
+  fi
+  if ! checksum="$(sha256sum <"$installed")"; then
+    printf -- "${MSG[common.file_read_failed]}\n" "$RED$installed$WHITE" >&2
+    return 1
+  fi
+  if ! grep -Fxq 'PathExists=%f/inbox/cloud-check.request' "$template" ||
+     ! packaged="$(sha256sum <"$template")"; then
+    printf '%s\n' "${MSG[postupdate.incomplete]}" "${MSG[postupdate.reinstall]}" >&2
+    return 1
+  fi
+  if [[ "${checksum%% *}" == "$old_hash" ]]; then
+    if ! temporary="$(mktemp -- "$installed.XXXXXXXX")" ||
+       ! install -o root -g root -m 0644 -- "$template" "$temporary" ||
+       ! mv -fT -- "$temporary" "$installed"; then
+      [[ -z "$temporary" ]] || rm -f -- "$temporary"
+      printf -- "${MSG[common.update_failed]}\n" "$RED$installed$WHITE" >&2
+      return 1
+    fi
+  elif [[ "$checksum" != "$packaged" ]]; then
+    printf -- "${MSG[postupdate.joomla.custom]}\n" "$YELLOW$installed$WHITE"
+    return 0
+  fi
+
+  # После сбоя systemctl шаблон уже мог обновиться. Повторяем только применение.
+  if ! systemctl daemon-reload || ! systemctl try-restart "$watchers"; then
+    printf -- "${MSG[postupdate.joomla.apply_failed]}\n" "$RED$unit$WHITE" >&2
+    return 1
+  fi
+  # После неудачного перезапуска try-restart пропускает экземпляры в состоянии failed.
+  if [[ "$checksum" == "$packaged" ]] && systemctl is-failed --quiet "$watchers"; then
+    printf -- "${MSG[postupdate.joomla.watcher_failed]}\n" "$YELLOW$watchers$WHITE" >&2
+    return 1
+  fi
+}
+
+STEP=5700
+if ! check_step "$STEP"; then
+  update_joomla_backup_path || exit 1
+  mark_step_completed "$STEP" || exit 1
+fi
+
 # Обновление меню Midnight Commander
 bash /root/rish/scripts/mc_menu.sh || exit 1
 

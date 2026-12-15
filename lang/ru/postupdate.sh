@@ -3,6 +3,10 @@
 MSG[postupdate.incomplete]='Установка RISH неполная.'
 MSG[postupdate.reinstall]='Откройте меню F2 → 7 и переустановите RISH.'
 
+MSG[postupdate.joomla.custom]='Файл %s отличается от штатного. RISH сохранил его без изменений. Проверьте, что он отслеживает cloud-check.request.'
+MSG[postupdate.joomla.apply_failed]='Не удалось применить шаблон %s для бэкапов Joomla. Устраните ошибку systemd и повторите обновление RISH.'
+MSG[postupdate.joomla.watcher_failed]='Среди %s есть службы наблюдения с ошибкой. Проверьте их через systemctl --failed, восстановите приём заявок и повторите обновление RISH.'
+
 MSG[postupdate.monthly.title]='Месячные резервные копии'
 MSG[postupdate.monthly.summary]='В дополнение к обычным копиям RISH сохранит последнюю доступную копию за прошлый месяц.'
 MSG[postupdate.monthly.added]='В файл %s добавлена настройка %s.'

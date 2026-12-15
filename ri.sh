@@ -1499,6 +1499,12 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     mark_step_completed "$STEP"
   fi
 
+  STEP=5700
+  if ! check_step "$STEP"; then
+    # При первом подключении сайта RISH установит актуальный шаблон systemd.
+    mark_step_completed "$STEP"
+  fi
+
   STEP=5500
   if ! check_step "$STEP"; then
     printf -- "${MSG[installer.finish.setup]}\n" "$GREEN" "$WHITE"
