@@ -1495,7 +1495,7 @@ backup_from_list() {
         uploader_pid=""
         if ((uploader_status == 0)); then
             upload_complete=1
-            if ((publish_site_origin && sql_next_part > 1 && archive_file_status == 0)); then
+            if ((publish_site_origin && sql_next_part > 1)); then
                 tar_name="${name}.tar.gz${age_suffix}"
                 sql_name="${name}.sql.gz${age_suffix}"
                 if ! IFS= read -r tar_next_part < "$spool/part-number" ||
