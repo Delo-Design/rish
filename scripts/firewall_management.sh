@@ -6357,7 +6357,9 @@ rish_fw_access_menu() (
 rish_fw_menu() {
   local LC_ALL=C.UTF-8
   local choice columns width menu_width site_label i server_lock_state
+  local tcp_module="${RISH_FIREWALL_HOME}/scripts/tcp_diagnostics.sh"
   local -a labels=() actions=()
+  rish_load_messages server_management || return 1
   if ! declare -F vertical_menu >/dev/null 2>&1; then
     source "${RISH_FIREWALL_HOME}/windows.sh" || return 1
   fi
@@ -6372,9 +6374,9 @@ rish_fw_menu() {
     labels=(
       "${MSG[firewall.menu.block]}" "${MSG[firewall.menu.lists]}" "${MSG[firewall.menu.import]}"
       "${MSG[firewall.menu.whitelist]}" "${MSG[firewall.menu.whitelist_peer]}"
-      "${MSG[firewall.menu.ports]}" "${MSG[firewall.menu.lookup]}"
+      "${MSG[firewall.menu.ports]}" "${MSG[server.menu.tcp]}" "${MSG[firewall.menu.lookup]}"
     )
-    actions=(block lists import whitelist whitelist-peer ports lookup)
+    actions=(block lists import whitelist whitelist-peer ports tcp lookup)
     case "$RISH_FW_SERVER_LOCK_STATE" in
       off) labels+=("${MSG[firewall.menu.lock]}") ;;
       active) labels+=("${MSG[firewall.menu.unlock]}") ;;
@@ -6399,6 +6401,14 @@ rish_fw_menu() {
       whitelist) rish_fw_whitelist_edit ;;
       whitelist-peer) rish_fw_whitelist_add_peer ;;
       ports) rish_fw_ports_menu; continue ;;
+      tcp)
+        clear
+        if [[ ! -r "$tcp_module" ]]; then
+          rish_fw_error "${MSG[server.module_missing]}" "$tcp_module"
+        elif bash "$tcp_module"; then
+          continue
+        fi
+        ;;
       server-lock)
         rish_fw_server_lock_menu "$server_lock_state"
         rish_fw_pause nomouse
