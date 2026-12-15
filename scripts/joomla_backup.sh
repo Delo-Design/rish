@@ -523,7 +523,8 @@ process_request() {
         run_site_backup storage || result=$?
     else
         archive="$(run_site_backup local)" || result=$?
-        if ((result == 0)); then
+        # Код 25 выдаётся после сохранения копии, старый код 22 — до него.
+        if ((result == 0 || result == 25)); then
             archive_id="${archive#"$SITE_NAME"_}"
             archive_id="${archive_id%.tar.gz}"
             if ! valid_archive_id "$archive_id" ||
@@ -542,7 +543,10 @@ process_request() {
         next_at=$((now + REQUEST_COOLDOWN))
         touch -d "@$now" -- "$stamp" || return 1
     fi
-    if [[ "$result" == 75 ]]; then
+    if ((result == 25)); then
+        message='Резервная копия создана. Некоторые файлы изменились во время архивации. Их содержимое в копии может быть неточным.'
+        write_status "$action" ready "$message" "$archive" "" "$next_at" || return 1
+    elif [[ "$result" == 75 ]]; then
         write_status "$action" failed 'Система занята другим бэкапом. Повторите позже.' "" "" "$next_at" || return 1
     elif ((result != 0)); then
         case "$result" in

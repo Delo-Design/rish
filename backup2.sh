@@ -944,16 +944,17 @@ backup_local_export() (
         backup_source_tar_gzip "$site_base" "$site_path" "$SITE_NAME" admin "$temporary" \
             {backup_lock_fd}>&- </dev/null
     ) > "$temporary/archive" || tar_status=$?
-    if ((tar_status != 0)); then
-        ((tar_status != 1)) || return 22
-        return 21
-    fi
+    ((tar_status == 0 || tar_status == 1)) || return 21
     [[ -s "$temporary/archive" ]] || return 21
+    if ((tar_status == 1)); then
+        gzip -t -- "$temporary/archive" || return 21
+    fi
     if ! chgrp -- "$SITE_GID" "$temporary/archive" || ! chmod 0640 -- "$temporary/archive" ||
        ! mv -nT -- "$temporary/archive" "$DOWNLOADS/$archive" || [[ -e "$temporary/archive" ]]; then
         return 1
     fi
-    printf '%s\n' "$archive"
+    printf '%s\n' "$archive" || return 1
+    ((tar_status == 0)) || return 25
 )
 
 # Подоболочка закрывает дескриптор блокировки при выходе, включая ранний return.
@@ -1012,7 +1013,14 @@ backupall() (
     # За время ожидания могли измениться сайт и привязка БД.
     # Для обеих заявок из админки определяем их под общей блокировкой.
     case "$backup_scope" in
-        local|storage) backup_admin_site "$@" ;;
+        local|storage)
+            local site_status=0
+            backup_admin_site "$@" || site_status=$?
+            if ((site_status == 25)); then
+                backup_error_detail "${MSG[archive.files_changed]}" "$3"
+            fi
+            return "$site_status"
+            ;;
         selected) backup_single_record "$2" selected ;;
         *) backup_from_list "$@" ;;
     esac
@@ -1472,13 +1480,15 @@ backup_from_list() {
             else
                 report_storage_progress 'Создаётся архив файлов сайта.'
                 create_file_parts "${name}.tar.gz${age_suffix}-part-" "$spool/progress.lock" || archive_file_status=$?
-                if [[ "$backup_scope" == admin && "$archive_file_status" -ne 0 ]]; then
+                # Прежний обработчик --joomla-site не знает о готовой копии с предупреждением.
+                if ((archive_file_status >= 2)) ||
+                   [[ "$archive_file_status" == 1 && "${BACKUP_MENU_ARGS[0]:-}" == --joomla-site ]]; then
+                    [[ "$backup_scope" == admin ]] || return 1
                     backup_error_detail "${MSG[archive.tar_failed]}" "$TARGET" "$archive_file_status"
                     [[ ! -e "$spool/storage-error" ]] || return 23
                     ((archive_file_status != 1)) || return 22
                     return 21
                 fi
-                ((archive_file_status < 2)) || return 1
             fi
         fi
 
@@ -1507,6 +1517,9 @@ backup_from_list() {
                     backup_error_detail "${MSG[backup.run.origin_failed]}" "$TARGET"
                     [[ "$backup_scope" != admin ]] || return 23
                 fi
+            fi
+            if [[ "$backup_scope" == admin && "$archive_file_status" -eq 1 ]]; then
+                return 25
             fi
         elif [[ "$backup_scope" == admin && -e "$spool/storage-error" ]]; then
             return 23
@@ -1756,7 +1769,9 @@ backup_from_list() {
         archive_status=0
         backup_stream_object "$archive_name" || archive_status=$?
         backup_clear_stage
-        if ((archive_status == 0)); then
+        if [[ "$backup_scope" == admin && "$archive_status" -eq 25 ]]; then
+            return 25
+        elif ((archive_status == 0)); then
             printf -- "${MSG[backup.run.uploaded]}\n" "$GREEN$TARGET$WHITE" "$GREEN$REMOTE$WHITE"
             CLEANUP_TARGETS["$REMOTE|$USER"]=1
             CLEANUP_REMOTES["$REMOTE"]=1
