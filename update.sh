@@ -350,13 +350,13 @@ Update() {
         bash "${RISH_HOME}/rish_check.sh" fix
         ;;
       2)
-        bash "${RISH_HOME}/scripts/package_updates.sh" php
+        bash "${RISH_HOME}/scripts/package_updates.sh" php --from-summary
         ;;
       3)
-        bash "${RISH_HOME}/scripts/package_updates.sh" apache
+        bash "${RISH_HOME}/scripts/package_updates.sh" apache --from-summary
         ;;
       4)
-        bash "${RISH_HOME}/scripts/package_updates.sh" mariadb
+        bash "${RISH_HOME}/scripts/package_updates.sh" mariadb --from-summary
         ;;
       5)
         bash "${RISH_HOME}/scripts/package_updates.sh" critical
@@ -383,6 +383,10 @@ Update() {
       settings_status="$action_status"
     fi
     def=$choice
+    # При коде 10 возврат в сводку уже выбран в меню проверки пакетов.
+    if ((choice >= 2 && choice <= 4 && action_status == 10)); then
+      continue
+    fi
     echo
     [[ -t 0 && -t 1 ]] || exit 1
     vertical_menu "current" 2 0 5 nomouse "${MSG[common.return_to_summary]}"

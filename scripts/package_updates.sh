@@ -26,6 +26,8 @@ printf -v PHP_TITLE -- "${MSG[update.check_package]}" PHP
 printf -v APACHE_TITLE -- "${MSG[update.check_package]}" Apache
 printf -v MARIADB_TITLE -- "${MSG[update.check_package]}" MariaDB
 
+PACKAGE_UPDATES_FROM_SUMMARY=0
+[[ "${2:-}" == --from-summary ]] && PACKAGE_UPDATES_FROM_SUMMARY=1
 PACKAGE_UPDATES_INSTALLED=0
 PACKAGE_UPDATES=()
 APACHE_UPDATE_PACKAGES=("httpd*" "mod_ssl" "mod_http2" "openssl" "openssl-libs")
@@ -229,9 +231,6 @@ FindPackageUpdates() {
   local title="$1"
   shift
   local -a packages=("$@")
-  local check_output
-  local check_output_file
-  local -a statuses
 
   PACKAGE_UPDATES=()
 
@@ -242,12 +241,35 @@ FindPackageUpdates() {
   fi
 
   PrintMessage packages.checking
+  QueryPackageUpdates check-update "${packages[@]}" || return 1
+  if ((!PACKAGE_UPDATES_FROM_SUMMARY || ${#PACKAGE_UPDATES[@]})) || [[ ! -t 0 || ! -t 1 ]]; then
+    return 0
+  fi
+
+  echo
+  vertical_menu current 2 0 5 default=0 "${MSG[common.return_to_summary]}" "${MSG[packages.refresh]}"
+  case $? in
+    1)
+      PrintMessage packages.refreshing
+      QueryPackageUpdates --refresh check-update "${packages[@]}"
+      ;;
+    *)
+      # Пользователь уже выбрал возврат к сводке или нажал Esc.
+      return 10
+      ;;
+  esac
+}
+
+QueryPackageUpdates() {
+  local check_output
+  local check_output_file
+  local -a statuses
 
   if ! check_output_file="$(mktemp /tmp/rish-package-update.XXXXXX)"; then
     PrintMessage common.temp_file_failed
     return 1
   fi
-  dnf check-update "${packages[@]}" 2>&1 \
+  dnf "$@" 2>&1 \
     | tee "$check_output_file" \
     | awk 'NF == 0 || ! /^[[:alnum:]_.:+-]+\.[[:alnum:]_]+[[:space:]]/ {print}'
   statuses=("${PIPESTATUS[@]}")
@@ -280,7 +302,7 @@ CheckPackageUpdates() {
   local -a packages=("$@")
 
   PACKAGE_UPDATES_INSTALLED=0
-  FindPackageUpdates "$title" "${packages[@]}" || return 1
+  FindPackageUpdates "$title" "${packages[@]}" || return "$?"
   [[ "${#PACKAGE_UPDATES[@]}" -gt 0 ]] || return 0
 
   echo
@@ -366,7 +388,7 @@ CheckPhpUpdates() {
 CheckApacheUpdates() {
   local restart_status=0
 
-  CheckPackageUpdates "$APACHE_TITLE" "${APACHE_UPDATE_PACKAGES[@]}" || return 1
+  CheckPackageUpdates "$APACHE_TITLE" "${APACHE_UPDATE_PACKAGES[@]}" || return "$?"
   if [[ "$PACKAGE_UPDATES_INSTALLED" -eq 1 ]]; then
     if ! PromptApacheRestart; then
       restart_status=1
@@ -596,7 +618,7 @@ CheckMariaDbUpdates() (
   installed_branch="${BASH_REMATCH[1]}"
   PrintMessage packages.db.installed "${GREEN}${installed_version}${WHITE}" "${GREEN}${installed_branch}${WHITE}"
 
-  FindPackageUpdates "$MARIADB_TITLE" "${packages[@]}" || return 1
+  FindPackageUpdates "$MARIADB_TITLE" "${packages[@]}" || return "$?"
   [[ "${#PACKAGE_UPDATES[@]}" -gt 0 ]] || return 0
 
   for update_line in "${PACKAGE_UPDATES[@]}"; do
