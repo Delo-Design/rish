@@ -870,7 +870,7 @@ install_joomla_extensions() {
     fi
 
     printf -- "${MSG[cms_joomla.extension_confirm]}\n" "$GREEN$name$WHITE" "$YELLOW$site_name$WHITE"
-    if ! vertical_menu current 2 0 5 default=1 "${MSG[common.continue]}" "${MSG[common.cancel]}"; then
+    if ! vertical_menu current 2 0 5 default=0 "${MSG[common.continue]}" "${MSG[common.cancel]}"; then
       printf '%s\n' "${MSG[common.action_cancelled]}"
       wait_for_enter
       return 0

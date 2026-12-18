@@ -86,21 +86,21 @@ site_manager_choose_user() {
 }
 
 site_manager_create_site() {
-  local directory="$SM_SITE_DIRECTORY" created RISH_LANG
+  local site_directory="$SM_SITE_DIRECTORY" created RISH_LANG
   if ((SM_CREATE_NEEDS_USER)); then
     site_manager_choose_user || return 1
     if ! site_manager_user_is_available "$SM_SELECTED_USER"; then
       site_manager_message "${MSG[site.user_changed]}"
       return 1
     fi
-    directory="$SM_CREATE_DIRECTORY"
+    site_directory="$SM_CREATE_DIRECTORY"
   fi
 
   # Каталоги сообщений мастера загружаются в области видимости этой функции.
   # shellcheck source=create_site.sh
   source "$RISH_HOME/create_site.sh" || return 1
-  create_site_interactive "$SM_CREATE_NAME" "$directory" created || return 1
-  SM_DIRECTORY="$directory"
+  create_site_interactive "$SM_CREATE_NAME" "$site_directory" created || return 1
+  SM_DIRECTORY="$site_directory"
   SM_FILE_NAME="$created"
 }
 
