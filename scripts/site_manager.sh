@@ -830,7 +830,7 @@ site_manager_clear_site() {
 
 site_manager_is_cms_action() {
   case "$1" in
-    install_joomla|install_wordpress|install_opencart|install_phpmyadmin|audit_joomla_extensions|update_joomla|manage_joomla_users|run_manual_joomla_cli_command|fix_joomla_site_configuration) return 0 ;;
+    install_joomla|install_wordpress|install_opencart|install_phpmyadmin|audit_joomla_extensions|install_joomla_extensions|update_joomla|manage_joomla_users|run_manual_joomla_cli_command|fix_joomla_site_configuration) return 0 ;;
     *) return 1 ;;
   esac
 }

@@ -49,6 +49,7 @@ MSG[site.ssl]='SSL certificates'
 MSG[site.clear]='Clear site folder %s'
 
 MSG[site.cms.audit_joomla_extensions]='Check Joomla extensions'
+MSG[site.cms.install_joomla_extensions]='Install Joomla extensions'
 MSG[site.cms.update_joomla]='Update Joomla'
 MSG[site.cms.manage_joomla_users]='Manage Joomla users'
 MSG[site.cms.run_manual_joomla_cli_command]='Run a Joomla CLI command'

@@ -727,6 +727,179 @@ update_joomla() {
   return 1
 }
 
+choose_joomla_extension_archive() {
+  local dir="$RISH_HOME/joomla/extensions" item path label rows columns height width
+  local offset=0 page_size=250 count choice scan_complete=0
+  local -a files=() labels=() items
+
+  printf -- "${MSG[cms_joomla.extensions_folder]}\n\n" "$YELLOW$dir$WHITE"
+  if [[ -L "$RISH_HOME/joomla" || -L "$dir" ]] || ! (umask 077 && mkdir -p -- "$dir"); then
+    printf -- "${MSG[common.directory_unavailable]}\n" "$RED$dir$WHITE"
+    return 1
+  fi
+
+  read -r rows columns < <(stty size 2>/dev/null) || :
+  [[ "$rows" =~ ^[1-9][0-9]*$ ]] || rows=24
+  [[ "$columns" =~ ^[1-9][0-9]*$ ]] || columns=80
+  height=$((rows > 10 ? rows - 10 : 1))
+  width=$((columns > 20 ? columns - 10 : 10))
+  while IFS= read -r -d '' item; do
+    # Пустая запись завершает только успешно отсортированный список, в том числе пустой.
+    if [[ -z "$item" ]]; then
+      scan_complete=1
+      break
+    fi
+    path="${item#* }"
+    label="${path##*/}"
+    label="${label//[[:cntrl:]]/ }"
+    # vertical_menu распознаёт default= даже среди имён файлов.
+    if [[ "$label" == default=* ]]; then label=" $label"; fi
+    if ((${#label} > width)); then label="${label:0:width-1}…"; fi
+    files+=("$path")
+    labels+=("$label")
+  done < <(
+    set -o pipefail
+    find "$dir" -maxdepth 1 -type f -iname '*.zip' -printf '%T@ %p\0' | LC_ALL=C sort -z -nr &&
+      printf '\0'
+  )
+
+  if ((!scan_complete)); then
+    printf -- "${MSG[cms_joomla.extensions_scan_failed]}\n" "$YELLOW$dir$WHITE"
+    return 1
+  fi
+  if ((${#files[@]} == 0)); then
+    printf '%s\n' "${MSG[cms_joomla.extensions_empty]}"
+    wait_for_enter
+    return 0
+  fi
+  printf '%s\n' "${MSG[cms_joomla.extensions_choose]}"
+  # Индекс 255 зарезервирован для Esc. Остальные архивы доступны на следующих страницах.
+  while true; do
+    items=("${labels[@]:offset:page_size}")
+    count=${#items[@]}
+    if ((offset > 0)); then items+=("${MSG[common.previous_page]}"); fi
+    if ((offset + count < ${#files[@]})); then items+=("${MSG[common.next_page]}"); fi
+    choice=0
+    vertical_menu current 2 "$height" 32 "${items[@]}" "${MSG[common.back]}" || choice=$?
+    if ((choice < count)); then
+      printf -v "$1" '%s' "${files[offset + choice]}"
+      return 0
+    elif ((choice >= ${#items[@]})); then
+      return 0
+    elif ((offset > 0 && choice == count)); then
+      ((offset -= page_size))
+    else
+      ((offset += page_size))
+    fi
+  done
+}
+
+install_joomla_extension_package() (
+  local user="$1" archive="$2" name="$3" checksum="$4" package_dir package_path copy_checksum
+  local cli_output cli_status=0
+  local success_pattern='\[OK\][[:space:]]+Extension[[:space:]]+installed[[:space:]]+successfully\.'
+
+  if ! package_dir="$(mktemp -d -- /tmp/rish-joomla-ext.XXXXXX)"; then
+    printf '%s\n' "${MSG[common.temp_dir_failed]}"
+    exit 1
+  fi
+  trap 'rm -rf -- "$package_dir"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+
+  # Joomla распаковывает ZIP рядом с ним и может удалить архив. Для каждого сайта своя копия.
+  package_path="$package_dir/${package_dir##*/}.zip"
+  if [[ -L "$RISH_HOME/joomla" || -L "${archive%/*}" || -L "$archive" || ! -f "$archive" ]]; then
+    printf -- "${MSG[cms_joomla.extension_changed]}\n" "$YELLOW$name$WHITE"
+    exit 1
+  fi
+  if ! install -m 0600 -o "$user" -- "$archive" "$package_path" ||
+    ! copy_checksum="$(sha256sum < "$package_path")"; then
+    printf -- "${MSG[cms_joomla.extension_prepare_failed]}\n" "$RED$name$WHITE"
+    exit 1
+  fi
+  if [[ "$copy_checksum" != "$checksum" ]]; then
+    printf -- "${MSG[cms_joomla.extension_changed]}\n" "$YELLOW$name$WHITE"
+    exit 1
+  fi
+  # В группу сайта входит и apache. Оставляем доступ к каталогу 0700 только владельцу.
+  if ! chown -- "$user" "$package_dir"; then
+    printf -- "${MSG[cms_joomla.extension_prepare_failed]}\n" "$RED$name$WHITE"
+    exit 1
+  fi
+  printf -- "${MSG[cms.installing]}\n" "$GREEN$name$WHITE"
+  cli_output="$(run_joomla_cli "$user" extension:install --path="$package_path" --no-ansi 2>&1)" || cli_status=$?
+  if [[ -n "$cli_output" ]]; then printf '%s\n' "$cli_output"; fi
+  if ((cli_status != 0)); then
+    printf -- "${MSG[cms.install_failed]}\n" "$RED$name$WHITE"
+    exit 1
+  fi
+  # Joomla CLI может завершиться с кодом 0 до запуска команды, например при несовместимой версии PHP.
+  if [[ ! "$cli_output" =~ $success_pattern ]]; then
+    printf -- "${MSG[cms_joomla.extension_unconfirmed]}\n" "$YELLOW$name$WHITE"
+    exit 1
+  fi
+)
+
+install_joomla_extensions() {
+  local archive="" name checksum user php_branch next_site next_label choice
+  local -a actions
+
+  rish_load_messages cms_joomla || return 1
+  while true; do
+    if ! user="$(get_site_user "$directory")" || [[ ! "$(id -u "$user")" =~ ^[1-9][0-9]*$ ]]; then
+      printf '%s\n' "${MSG[cms.invalid_directory]}"
+      break
+    fi
+    clear
+    php_branch="${php_bin##*/php}"
+    printf -- "${MSG[cms_joomla.extensions_title]}\n" "$GREEN$site_name$WHITE"
+    printf -- "${MSG[cms_joomla.joomla_version]}\n" "$GREEN${joomla_version:-${MSG[site.unknown_version]}}$WHITE"
+    printf -- "${MSG[cms_joomla.php_version]}\n\n" "$GREEN${php_branch:0:1}.${php_branch:1}$WHITE"
+    if [[ -z "$archive" ]]; then
+      choose_joomla_extension_archive archive || break
+      [[ -n "$archive" ]] || return 0
+      name="${archive##*/}"
+      name="${name//[[:cntrl:]]/ }"
+      if [[ -L "$archive" || ! -f "$archive" ]] || ! checksum="$(sha256sum < "$archive")"; then
+        printf -- "${MSG[cms_joomla.extension_changed]}\n" "$YELLOW$name$WHITE"
+        break
+      fi
+      echo
+    fi
+
+    printf -- "${MSG[cms_joomla.extension_confirm]}\n" "$GREEN$name$WHITE" "$YELLOW$site_name$WHITE"
+    if ! vertical_menu current 2 0 5 default=1 "${MSG[common.continue]}" "${MSG[common.cancel]}"; then
+      printf '%s\n' "${MSG[common.action_cancelled]}"
+      wait_for_enter
+      return 0
+    fi
+    install_joomla_extension_package "$user" "$archive" "$name" "$checksum" || break
+    printf -- "\n${MSG[cms_joomla.extension_installed]}\n" "$GREEN$name$WHITE" "$GREEN$site_name$WHITE"
+
+    actions=("${MSG[common.finish]}" "${MSG[cms_joomla.extension_another]}")
+    if next_site="$(cms_next_joomla_site)"; then
+      printf -v next_label -- "${MSG[cms_joomla.next_site]}" "${next_site##*/}"
+      actions+=("$next_label")
+    fi
+    choice=0
+    vertical_menu current 2 0 5 "${actions[@]}" || choice=$?
+    case "$choice" in
+      1) archive="" ;;
+      2)
+        if ! cms_prepare_joomla_update_context "$next_site" 2>/dev/null; then
+          printf -- "${MSG[cms_joomla.extension_unavailable]}\n" "$YELLOW${next_site##*/}$WHITE"
+          break
+        fi
+        ;;
+      *) return 0 ;;
+    esac
+  done
+  wait_for_enter
+  return 1
+}
+
 joomla_config_value() {
   local name="$1"
   local config_file="${joomla_path}/configuration.php"
@@ -1482,7 +1655,7 @@ cms_build_actions() {
   if ((site_is_joomla == 1)); then
     CMS_ACTION_TOKENS+=(audit_joomla_extensions)
     if ((site_has_joomla_cli == 1)); then
-      CMS_ACTION_TOKENS+=(update_joomla)
+      CMS_ACTION_TOKENS+=(install_joomla_extensions update_joomla)
       if ((site_supports_joomla_user_cli == 1)); then
         CMS_ACTION_TOKENS+=(manage_joomla_users)
       fi
@@ -1533,6 +1706,7 @@ cms_dispatch_action() {
   fi
   case "$action" in
     audit_joomla_extensions) audit_joomla_extensions ;;
+    install_joomla_extensions) install_joomla_extensions ;;
     update_joomla) update_joomla ;;
     manage_joomla_users) manage_joomla_users ;;
     run_manual_joomla_cli_command) run_manual_joomla_cli_command ;;
