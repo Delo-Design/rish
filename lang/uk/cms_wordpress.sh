@@ -1,0 +1,10 @@
+# shellcheck shell=bash disable=SC2034,SC2154
+MSG[cms_wordpress.cli_download]='WP-CLI не знайдено. Завантажуємо його з офіційного сайту…'
+MSG[cms_wordpress.cli_invalid]='Завантажений файл WP-CLI не пройшов перевірку.'
+MSG[cms_wordpress.cli_install_failed]='Не вдалося встановити WP-CLI у %s.'
+MSG[cms_wordpress.cli_installed]='WP-CLI встановлено.'
+MSG[cms_wordpress.cli_incompatible]='Установлений WP-CLI не працює з %s.'
+MSG[cms_wordpress.prepare_failed]='Не вдалося підготувати тимчасовий каталог для WordPress.'
+MSG[cms_wordpress.incomplete]='У завантаженій копії WordPress немає обов’язкових файлів. Базу даних не змінено.'
+MSG[cms_wordpress.config_failed]='Не вдалося створити wp-config.php.'
+MSG[cms_wordpress.language_failed]='Не вдалося ввімкнути російську мову у WordPress.'
