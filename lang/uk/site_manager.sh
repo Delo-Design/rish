@@ -49,6 +49,7 @@ MSG[site.ssl]='SSL-сертифікати'
 MSG[site.clear]='Очистити каталог сайту %s'
 
 MSG[site.cms.audit_joomla_extensions]='Перевірити розширення Joomla'
+MSG[site.cms.install_joomla_extensions]='Установити розширення Joomla'
 MSG[site.cms.update_joomla]='Оновлення Joomla'
 MSG[site.cms.manage_joomla_users]='Керування користувачами Joomla'
 MSG[site.cms.run_manual_joomla_cli_command]='Виконати команду CLI Joomla'
