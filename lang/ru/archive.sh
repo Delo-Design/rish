@@ -3,6 +3,7 @@ MSG[archive.usage]='Использование: bash %s [--no-dereference] <им
 MSG[archive.invalid_selection]='Выберите файл или папку вместо %s.'
 MSG[archive.site]='Найден сайт %s.'
 MSG[archive.not_site]='Выбранная папка не является сайтом.'
+MSG[archive.db_found]='Найдена база данных %s.'
 MSG[archive.file]='Создать архив файла %s'
 MSG[archive.folder]='Создать архив папки %s'
 MSG[archive.db]='Создать архив базы данных %s'

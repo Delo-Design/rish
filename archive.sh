@@ -17,8 +17,6 @@ GREEN=$'\033[0;32m'
 RED=$'\033[0;31m'
 WHITE=$'\033[0m'
 YELLOW=$'\033[0;33m'
-CURSORUP='\033[1A'
-ERASEUNTILLENDOFLINE='\033[K'
 
 ARCHIVE_USE_CRYPTO=0
 ARCHIVE_CRYPTO_RECIPIENTS=()
@@ -297,7 +295,7 @@ function archive() {
   fi
   if rish_database_exists "$folder"; then
     has_db=1
-    printf -- "${MSG[common.db_exists]}\n" "$GREEN$folder$WHITE"
+    printf -- "${MSG[archive.db_found]}\n" "$GREEN$folder$WHITE"
   elif [[ $? == 2 ]]; then
     printf -- "${MSG[common.db_check_failed]}\n" "$YELLOW$folder$WHITE" >&2
   fi
@@ -426,7 +424,7 @@ function archive_site() (
   local -x RISH_ARCHIVE_PROGRESS_LABEL="${MSG[archive.progress]}"
   local -a tar_options=(--transform="$transform" "${extra_args[@]}"
     --record-size="$recordsize" --checkpoint="$checkpoint"
-    --checkpoint-action=exec='printf "\033[1A%s %s MB\033[K\r" "$RISH_ARCHIVE_PROGRESS_LABEL" "$((TAR_CHECKPOINT / 1000))" >&3'
+    --checkpoint-action=exec='printf "\r%s %s MB\033[K\r" "$RISH_ARCHIVE_PROGRESS_LABEL" "$((TAR_CHECKPOINT / 1000))" >&3'
     -- .)
 
   printf -- "${MSG[archive.creating]}\n" "$GREEN$folder$WHITE"
@@ -471,7 +469,7 @@ function archive_site() (
     archive_tar "$archive_tmp" 4>&1
     tar_rc=$?
   fi
-  printf '%b\n' "$CURSORUP$ERASEUNTILLENDOFLINE"
+  printf '\r\033[K' >&2
   if ((age_rc != 0)); then
     printf -- "${MSG[archive.encrypt_failed]}\n" "$RED$archive_name$WHITE"
     printf -v tar_reason -- "${MSG[archive.age_error]}" "$age_rc"
