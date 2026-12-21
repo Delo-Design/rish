@@ -794,6 +794,78 @@ choose_joomla_extension_archive() {
   done
 }
 
+joomla_extension_version_key() {
+  local version="${1,,}" rank
+  local pattern='^v?([0-9]+([.][0-9]+)*)([._-]?(dev|alpha|a|beta|b|rc|pl|p)[._-]?([0-9]*))?$'
+  [[ "$version" =~ $pattern ]] || return 1
+  # У sort -V релиз без суффикса предшествует RC. Указываем стадию явно.
+  case "${BASH_REMATCH[4]}" in
+    dev) rank=0 ;;
+    a|alpha) rank=1 ;;
+    b|beta) rank=2 ;;
+    rc) rank=3 ;;
+    "") rank=4 ;;
+    p|pl) rank=5 ;;
+  esac
+  # Убираем ведущие нули только в ключе сравнения, оставляя хотя бы одну цифру.
+  printf '%s %s.%s\n' "${BASH_REMATCH[1]}" "$rank" "${BASH_REMATCH[5]:-0}" |
+    sed -E 's/(^|\.)0+([0-9])/\1\2/g'
+}
+
+show_joomla_extension_info() (
+  local archive="$1" audit="$RISH_HOME/scripts/joomla_extensions_audit.sh"
+  local metadata type element folder client result message current candidate first
+  local title="" version="" installed="" status=unknown color="$WHITE"
+  local number='[vV]?[0-9][a-zA-Z0-9._+-]{0,63}'
+
+  # shellcheck source=scripts/joomla_extensions_audit.sh
+  if [[ -f "$audit" && ! -L "$RISH_HOME/joomla" && ! -L "${archive%/*}" && ! -L "$archive" && -f "$archive" ]] &&
+    source "$audit" && metadata="$(joomla_extension_archive "$archive" 2>/dev/null)"; then
+    IFS=$'\037' read -r title version type element folder client <<< "$metadata"
+    # До подстановки заменяем NUL и LF на недопустимый CR, иначе Bash может их отбросить.
+    if [[ -n "$type" ]] && result="$(
+      set -o pipefail
+      joomla_installed_extension_version "$joomla_path/configuration.php" "$type" "$element" "$folder" "$client" 2>/dev/null |
+        head -c 128 | LC_ALL=C tr '\000\012' '\015'
+    )"; then
+      if [[ "$result" == missing ]]; then
+        status=missing
+      elif [[ "$result" =~ ^$number$ ]]; then
+        installed="$result"
+        if [[ "$installed" == "$version" ]]; then
+          status=same
+        elif current="$(joomla_extension_version_key "$installed")" &&
+          candidate="$(joomla_extension_version_key "$version")" &&
+          first="$(printf '%s\n' "$current" "$candidate" | LC_ALL=C sort -k1,1V -k2,2V | head -n 1)"; then
+          case "$first" in
+            "$current") [[ "$candidate" == "$current" ]] && status=same || status=update ;;
+            "$candidate") status=downgrade ;;
+          esac
+        fi
+      fi
+    fi
+  fi
+
+  case "$status" in
+    update) color="$GREEN"; message="${MSG[cms_joomla.extension_version_update]}" ;;
+    same) color="$YELLOW"; message="${MSG[cms_joomla.extension_version_same]}" ;;
+    downgrade) color="$RED"; message="${MSG[cms_joomla.extension_version_downgrade]}" ;;
+    missing) message="${MSG[cms_joomla.extension_version_missing]}" ;;
+    *) message="${MSG[cms_joomla.extension_version_unknown]}" ;;
+  esac
+
+  if [[ -n "$title" ]]; then
+    printf -- "${MSG[cms_joomla.extension_name]}\n" "$GREEN$title$WHITE"
+  fi
+  if [[ -n "$installed" ]]; then
+    printf -- "${MSG[cms_joomla.extension_current]}\n" "$installed"
+  fi
+  if [[ -n "$version" ]]; then
+    printf -- "${MSG[cms_joomla.extension_archive]}\n" "$color$version$WHITE"
+  fi
+  printf '%s\n\n' "$message"
+)
+
 install_joomla_extension_package() (
   local user="$1" archive="$2" name="$3" checksum="$4" package_dir package_path copy_checksum
   local cli_output cli_status=0
@@ -869,6 +941,7 @@ install_joomla_extensions() {
       echo
     fi
 
+    show_joomla_extension_info "$archive"
     printf -- "${MSG[cms_joomla.extension_confirm]}\n" "$GREEN$name$WHITE" "$YELLOW$site_name$WHITE"
     if ! vertical_menu current 2 0 5 default=0 "${MSG[common.continue]}" "${MSG[common.cancel]}"; then
       printf '%s\n' "${MSG[common.action_cancelled]}"

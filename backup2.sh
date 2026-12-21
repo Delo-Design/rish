@@ -1176,6 +1176,7 @@ backup_from_list() {
         local remote_name="$1"
         local remote_user="$2"
         local remote_dir="$3"
+        local has_files="${4:-0}"
         local remote_path="${remote_name}:${server}/${remote_user}/${remote_dir}"
         local parent_path="${remote_name}:${server}/${remote_user}/"
         local remaining_dirs listed_dir purge_error delete_error rmdir_error verify_error
@@ -1183,11 +1184,15 @@ backup_from_list() {
 
         BACKUP_REMOVE_ERROR=""
 
-        if purge_error="$(rclone purge "$remote_path" 2>&1)"; then
-            return 0
-        fi
-        if ! delete_error="$(rclone delete --rmdirs "$remote_path" 2>&1)"; then
-            delete_failed=1
+        # Если при обходе файлов не видно, пробуем только rmdir.
+        # В каталоге могут быть подкаталоги или уже появиться новые файлы.
+        if [[ "$has_files" == 1 ]]; then
+            if purge_error="$(rclone purge "$remote_path" 2>&1)"; then
+                return 0
+            fi
+            if ! delete_error="$(rclone delete --rmdirs "$remote_path" 2>&1)"; then
+                delete_failed=1
+            fi
         fi
         if rmdir_error="$(rclone rmdir "$remote_path" 2>&1)"; then
             return 0
@@ -1203,7 +1208,7 @@ backup_from_list() {
             if [[ "$listed_dir" == "$remote_dir" ]]; then
                 if ((delete_failed)); then
                     BACKUP_REMOVE_ERROR="delete: $(backup_cleanup_error_summary "$delete_error")"
-                elif [[ -n "$rmdir_error" ]]; then
+                elif [[ "$has_files" != 1 || -n "$rmdir_error" ]]; then
                     BACKUP_REMOVE_ERROR="rmdir: $(backup_cleanup_error_summary "$rmdir_error")"
                 else
                     BACKUP_REMOVE_ERROR="purge: $(backup_cleanup_error_summary "$purge_error")"
@@ -1878,7 +1883,7 @@ backup_from_list() {
             done <<< "$remote_files_output"
         fi
         for OLD_DIR in "${REMOTE_DIRS[@]}"; do
-            if [[ "$OLD_DIR" =~ ^[0-9]{4}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])$ && -n "${DATE_DIR_HAS_FILES[$OLD_DIR]+x}" ]]; then
+            if [[ "$OLD_DIR" =~ ^[0-9]{4}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])$ ]]; then
                 DATE_DIRS+=("$OLD_DIR")
             fi
         done
@@ -1915,7 +1920,7 @@ backup_from_list() {
         first_remove_error=""
         for OLD_DIR in "${DATE_DIRS[@]}"; do
             if [[ -z "${KEEP_DIRS[$OLD_DIR]+x}" ]]; then
-                if ! remove_remote_backup_dir "$REMOTE" "$USER" "$OLD_DIR"; then
+                if ! remove_remote_backup_dir "$REMOTE" "$USER" "$OLD_DIR" "${DATE_DIR_HAS_FILES[$OLD_DIR]:-0}"; then
                     FAILED_REMOVALS+=("$OLD_DIR")
                     if [[ -z "$first_remove_error" ]]; then
                         first_remove_error="$BACKUP_REMOVE_ERROR"

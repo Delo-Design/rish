@@ -6,10 +6,9 @@ MSG[installer.cpu.required]='Для встановлення RISH на %s пот
 MSG[installer.cpu.arch_failed]='Не вдалося визначити архітектуру CPU. Встановлення RISH зупинено.'
 MSG[installer.cpu.check_failed]='Не вдалося перевірити підтримку %s за допомогою завантажувача %s.'
 MSG[installer.cpu.unsupported]='Процесор не підтримує %s.'
-MSG[installer.cpu.packages]='Для %s пакети PHP з Remi та MariaDB із зовнішнього репозиторію потребують %s.'
-MSG[installer.cpu.mariadb]='Збірка MariaDB для %s з репозиторію AlmaLinux не усуває проблеми сумісності PHP з Remi.'
-MSG[installer.cpu.advice]='Скористайтеся %s або VPS із підтримкою %s.'
-MSG[installer.cpu.stopped]='Встановлення RISH зупинено. Налаштування не змінено, пакети не встановлено.'
+MSG[installer.cpu.packages]='Для старих серверів існує спеціальна збірка %s (%s). Однак пакети PHP з репозиторію Remi та MariaDB з офіційного репозиторію MariaDB для %s потребують підтримки %s.'
+MSG[installer.cpu.advice]='Щоб установити RISH на цьому сервері, використовуйте %s.'
+MSG[installer.cpu.stopped]='Встановлення RISH зупинено. Налаштування системи не змінено.'
 
 MSG[installer.os.release_failed]='Не вдалося визначити ідентифікатор і основну версію Linux за файлом %s. Встановлення RISH зупинено.'
 MSG[installer.os.unknown]='Не вдалося визначити версію Linux.'

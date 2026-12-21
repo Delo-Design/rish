@@ -1,5 +1,221 @@
 #!/usr/bin/env bash
 
+# Общие функции аудита и проверки перед установкой. configuration.php
+# читаем как текст, принимаем только литералы из настроек Joomla.
+joomla_read_db_config() {
+  local config="$1" content line key literal value
+  local property="^[[:blank:]]*((public|var)[[:blank:]]+)?((string|int|bool)[[:blank:]]+)?[$](db|user|password|host|dbprefix|dbencryption)[[:blank:]]*=[[:blank:]]*(.*)$"
+  local scalar="^('([^'\\\\]|\\\\.)*'|\"([^\"\\\\]|\\\\.)*\"|[0-9]+|false|true)[[:blank:]]*;[[:blank:]]*((//|#).*)?$"
+  local -A values=()
+
+  [[ -f "$config" && -r "$config" && ! -L "$config" ]] || return 1
+  # Отбрасываем бинарные файлы и конфигурации размером больше 1 МиБ.
+  if IFS= read -r -d '' -n 1048577 content < "$config"; then return 1; fi
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ $property ]] || continue
+    key="${BASH_REMATCH[5]}"
+    literal="${BASH_REMATCH[6]}"
+    [[ ! -v "values[$key]" && "$literal" =~ $scalar ]] || return 1
+    value="${BASH_REMATCH[1]}"
+    case "$value" in
+      \'*)
+        value="${value:1:${#value}-2}"
+        value="${value//\\\'/\'}"
+        value="${value//\\\\/\\}"
+        ;;
+      \"*)
+        value="${value:1:${#value}-2}"
+        [[ "$value" != *\\* && "$value" != *'$'* ]] || return 1
+        ;;
+    esac
+    [[ "$value" != *[[:cntrl:]]* ]] || return 1
+    values[$key]="$value"
+  done <<< "$content"
+  DB_NAME="${values[db]:-}"
+  DB_USER="${values[user]:-}"
+  DB_PASS="${values[password]-}"
+  DB_HOST="${values[host]:-}"
+  DB_PREFIX="${values[dbprefix]:-}"
+  DB_ENCRYPTION="${values[dbencryption]:-0}"
+  [[ -v 'values[password]' ]]
+}
+
+joomla_write_db_defaults() {
+  local option value
+  local -A options=([host]="$DB_HOST" [user]="$DB_USER" [password]="$DB_PASS")
+  if [[ "$DB_HOST" =~ ^(unix|localhost):(/.+)$ ]]; then
+    options[socket]="${BASH_REMATCH[2]}"
+    options[host]=localhost
+  elif [[ "$DB_HOST" =~ ^([^:]+):([0-9]+)$ ]]; then
+    options[host]="${BASH_REMATCH[1]}"
+    options[port]="${BASH_REMATCH[2]}"
+  fi
+  {
+    printf '[client]\n' || return 1
+    for option in "${!options[@]}"; do
+      value="${options[$option]//\\/\\\\}"
+      printf '%s="%s"\n' "$option" "${value//\"/\\\"}" || return 1
+    done
+  } > "$1"
+}
+
+manifest_field() {
+  local manifest="$1" field="$2" value
+  value="$(jq -rs --arg field "$field" '
+    select(length == 1) | .[0] | objects | .[$field] | strings
+    | select(test("[[:cntrl:]]") | not)
+    | if $field == "version" then gsub("^ +| +$"; "") else . end
+  ' <<< "$manifest" 2>/dev/null)" || value=""
+  if [[ -z "$value" || "$value" == "null" ]]; then
+    printf '%s' "-"
+  else
+    printf '%s' "$value"
+  fi
+}
+
+sql_escape_identifier() {
+  local value="$1"
+
+  value="${value//\`/\`\`}"
+  printf '%s' "$value"
+}
+
+joomla_installed_extension_version() (
+  local config="$1" type="$2" element="$3" folder="$4" client="$5"
+  local DB_NAME DB_USER DB_PASS DB_HOST DB_PREFIX DB_ENCRYPTION
+  local defaults table query rows installed LC_ALL=C
+  set -o pipefail
+
+  [[ "$type" =~ ^(module|plugin|component|package|language|template|library|file)$ &&
+    "$element" =~ ^[A-Za-z0-9_./-]{1,255}$ && "$folder" =~ ^[A-Za-z0-9_.-]{0,255}$ ]] || return 1
+  joomla_read_db_config "$config" || return 1
+  [[ -n "$DB_NAME" && -n "$DB_USER" && -n "$DB_HOST" && "$DB_PREFIX" =~ ^[A-Za-z0-9_]+$ &&
+    ( "$DB_ENCRYPTION" == 0 || "$DB_ENCRYPTION" == false ) ]] || return 1
+
+  table="$(sql_escape_identifier "${DB_PREFIX}extensions")"
+  # Количество совпадений отличает отсутствие расширения от пустого кэша
+  # и дубликатов. Значение MAX используем только при единственной записи.
+  query="SELECT COUNT(*), COALESCE(MAX(manifest_cache), '{}') FROM \`$table\`
+    WHERE state = 0 AND type = '$type' AND element = '$element'"
+  # Discover может зарегистрировать компонент для сайта, админки или API.
+  if [[ "$type" != component ]]; then
+    [[ "$client" =~ ^[0-4]$ ]] || return 1
+    query+=" AND folder = '$folder' AND client_id = $client"
+  fi
+
+  defaults="$(mktemp /tmp/rish-joomla-audit.XXXXXX)" || return 1
+  trap 'rm -f -- "$defaults"' EXIT
+  joomla_write_db_defaults "$defaults" || return 1
+  rows="$(timeout 10s mariadb --defaults-file="$defaults" --local-infile=0 --connect-timeout=4 \
+    --batch --raw --skip-column-names --database="$DB_NAME" -e "$query" 2>/dev/null |
+    head -c 65537 | LC_ALL=C tr '\000' '\015')" || return 1
+
+  if [[ "$rows" == $'0\t{}' ]]; then
+    printf '%s' missing
+    return 0
+  fi
+  [[ "$rows" == $'1\t'* && ${#rows} -le 65536 && "$rows" != *$'\r'* ]] || return 1
+  installed="$(manifest_field "${rows#*$'\t'}" version)"
+  [[ "$installed" =~ ^[vV]?[0-9][a-zA-Z0-9._+-]{0,63}$ ]] || return 1
+  printf '%s' "$installed"
+)
+
+# Строка для меню: название, версия и ключ из таблицы extensions.
+joomla_extension_archive() (
+  local zip_path="$1" depth entries entry xml field xpath fields manifest="" filename
+  local type name version element package library tag group target module plugin
+  local tab=$'\t' client=0 folder="" LC_ALL=C
+  set -o pipefail
+  [[ -f "$zip_path" && ! -L "$zip_path" ]] || return 1
+
+  # normalize-space исключает табуляцию внутри поля. Пустые поля сохраняем
+  # тем же разделителем, что и в строках аудита.
+  xpath="concat(name(/*)"
+  for field in @type name version element packagename libraryname tag @group @client \
+    'files/*/@module[.!=""]' 'files/*/@plugin[.!=""]'; do
+    xpath+=", '$tab', normalize-space(/extension/$field)"
+  done
+  xpath+=")"
+
+  # Как и установщик Joomla, сначала ищем манифест в корне ZIP.
+  # Вложенные расширения не должны подменять версию самого пакета.
+  for depth in 1 2; do
+    entries="$(timeout 5s unzip -Z1 "$zip_path" 2>/dev/null |
+      awk -F / -v depth="$depth" 'NF == depth && tolower($0) ~ /[.]xml$/ {
+        if (++count > 32 || length($0) > 1024) exit 1
+        print
+      }')" || return 1
+    [[ -n "$entries" ]] || continue
+    while IFS= read -r entry; do
+      # unzip трактует имена как шаблоны. Нужен ровно один файл.
+      [[ "$entry" != -* && "$entry" != /* && "$entry" != ../* &&
+        "$entry" != *'*'* && "$entry" != *'?'* && "$entry" != *'['* && "$entry" != *']'* &&
+        "$entry" != *\\* && "$entry" != *[[:cntrl:]]* ]] || return 1
+      xml="$(timeout 5s unzip -p "$zip_path" "$entry" </dev/null 2>/dev/null |
+        head -c 1048577 | LC_ALL=C tr '\000' '\037' && printf .)" || return 1
+      xml="${xml%.}"
+      [[ ${#xml} -le 1048576 && "$xml" != *$'\037'* && "$xml" != *'<!DOCTYPE'* ]] || return 1
+      fields="$(timeout 5s xmllint --nonet --xpath "$xpath" - <<< "$xml" 2>/dev/null)" || return 1
+      [[ "$fields" == extension$'\t'* ]] || continue
+      [[ -z "$manifest" ]] || return 1
+      manifest="${fields//$'\t'/$'\037'}"
+      filename="${entry##*/}"
+    done <<< "$entries"
+    [[ -z "$manifest" ]] || break
+  done
+  [[ -n "$manifest" ]] || return 1
+  IFS=$'\037' read -r _ type name version element package library tag group target module plugin <<< "$manifest"
+  [[ "$version" =~ ^[vV]?[0-9][a-zA-Z0-9._+-]{0,63}$ ]] || version=""
+
+  if [[ "$type" == module || "$type" == template || "$type" == language ]]; then
+    case "${target,,}" in
+      ""|site) client=0 ;;
+      administrator) client=1 ;;
+      installation) client=2 ;;
+      api) client=3 ;;
+      cli) client=4 ;;
+      *) type="" ;;
+    esac
+  fi
+  case "$type" in
+    package)
+      package="${package//[^a-zA-Z0-9_.-]/}"
+      package="${package#"${package%%[!.]*}"}"
+      element="${package:+pkg_$package}"
+      ;;
+    component|template)
+      element="${element:-$name}"
+      element="${element//[^a-zA-Z0-9_.-]/}"
+      element="${element#"${element%%[!.]*}"}"
+      element="${element,,}"
+      if [[ "$type" == component ]]; then
+        client=""
+        if [[ -n "$element" && "$element" != com_* ]]; then element="com_$element"; fi
+      fi
+      ;;
+    plugin)
+      folder="$group"
+      element="$plugin"
+      [[ -n "$folder" ]] || type=""
+      ;;
+    module) element="${element:-${module,,}}" ;;
+    library) element="$library" ;;
+    file) element="${filename%.*}" ;;
+    language) element="$tag" ;;
+    *) type="" ;;
+  esac
+  if [[ -z "$type" || -z "$element" || ${#element} -gt 255 || ${#folder} -gt 255 ]]; then
+    type="" element="" folder="" client=""
+  fi
+  if [[ -z "$name" || ${#name} -gt 256 ]]; then name="$element"; fi
+  name="$(jq -Rr 'gsub("\\p{C}"; " ")' <<< "$name")" || name=""
+  printf '%s\037%s\037%s\037%s\037%s\037%s' "$name" "$version" "$type" "$element" "$folder" "$client"
+)
+
+# При source из cms_install.sh меню и проверку всех расширений не запускаем.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 RISH_HOME="${RISH_HOME:-/root/rish}"
 RISH_LANG=ru
 if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
@@ -46,14 +262,6 @@ fail() {
 print_site_info() {
   printf -- "${MSG[common.site]}\n" "$GREEN${SITE_NAME:-$SITE_PATH}$WHITE"
   printf 'Joomla: %s\n' "$GREEN$JOOMLA_VERSION$WHITE"
-}
-
-php_config_value() {
-  local name="$1"
-  local config_file="$2"
-
-  sed -nE "s/^[[:space:]]*(public[[:space:]]+)?\\\$${name}[[:space:]]*=[[:space:]]*'([^']*)'.*/\\2/p" "$config_file" |
-    head -n 1
 }
 
 joomla_major_to_baseline() {
@@ -584,28 +792,6 @@ audit_action_menu() {
   done
 }
 
-manifest_field() {
-  local manifest="$1"
-  local field="$2"
-  local value
-
-  value="$(
-    jq -r --arg field "$field" 'if type == "object" then (.[$field] // "-") else "-" end' <<< "$manifest" 2>/dev/null
-  )"
-  if [[ -z "$value" || "$value" == "null" ]]; then
-    printf '%s' "-"
-  else
-    printf '%s' "$value"
-  fi
-}
-
-sql_escape_identifier() {
-  local value="$1"
-
-  value="${value//\`/\`\`}"
-  printf '%s' "$value"
-}
-
 [[ -n "$SITE_PATH" ]] || fail "${MSG[joomla_extensions.path_required]}"
 [[ -d "$SITE_PATH" ]] || fail "${MSG[joomla_extensions.path_missing]}" "$RED$SITE_PATH$WHITE"
 
@@ -640,15 +826,10 @@ UNWANTED_FILE="${RISH_HOME}/templates/extensions-joomla-unwanted.json"
 command -v jq >/dev/null 2>&1 || fail "${MSG[common.command_missing]}" "${RED}jq$WHITE"
 command -v mariadb >/dev/null 2>&1 || fail "${MSG[common.command_missing]}" "${RED}mariadb$WHITE"
 
-DB_NAME="$(php_config_value "db" "$CONFIG_FILE")"
-DB_USER="$(php_config_value "user" "$CONFIG_FILE")"
-DB_PASS="$(php_config_value "password" "$CONFIG_FILE")"
-DB_HOST="$(php_config_value "host" "$CONFIG_FILE")"
-DB_PREFIX="$(php_config_value "dbprefix" "$CONFIG_FILE")"
-
+joomla_read_db_config "$CONFIG_FILE" || fail "${MSG[joomla_extensions.db_unknown]}"
 [[ -n "$DB_NAME" ]] || fail "${MSG[joomla_extensions.db_unknown]}"
 [[ -n "$DB_USER" ]] || fail "${MSG[joomla_extensions.user_unknown]}"
-[[ -n "$DB_HOST" ]] || DB_HOST="localhost"
+[[ -n "$DB_HOST" ]] || DB_HOST=localhost
 [[ "$DB_PREFIX" =~ ^[A-Za-z0-9_]+$ ]] || fail "${MSG[joomla_extensions.invalid_prefix]}" "$RED$DB_PREFIX$WHITE"
 
 # При ошибке jq нельзя считать все штатные расширения сторонними.
@@ -713,12 +894,7 @@ CLI_OUTPUT_FILE="$(mktemp /tmp/rish-joomla-update.XXXXXX)" || {
 }
 trap 'rm -f "$TMP_DEFAULTS" "$CLI_OUTPUT_FILE"' EXIT
 chmod 600 "$TMP_DEFAULTS" "$CLI_OUTPUT_FILE"
-{
-  echo "[client]"
-  echo "user=${DB_USER}"
-  echo "password=${DB_PASS}"
-  echo "host=${DB_HOST}"
-} > "$TMP_DEFAULTS" || fail "${MSG[joomla_extensions.defaults_failed]}"
+joomla_write_db_defaults "$TMP_DEFAULTS" || fail "${MSG[joomla_extensions.defaults_failed]}"
 
 EXTENSIONS_TABLE="$(sql_escape_identifier "${DB_PREFIX}extensions")"
 QUERY="

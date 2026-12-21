@@ -73,9 +73,6 @@ rish_print_cpu_info() {
       printf -v level -- "${MSG[installer.cpu.baseline]}" "$RISH_CPU_ISA_LEVEL"
     fi
     printf -- "${MSG[installer.cpu.level]}\n" "$level_color$level$WHITE"
-    if ((RISH_CPU_REQUIRES_V3)); then
-      printf -- "${MSG[installer.cpu.required]}\n" EL10 "${GREEN}x86-64-v3${WHITE}"
-    fi
   fi
 }
 
@@ -120,13 +117,13 @@ rish_check_cpu_compatibility() {
     echo
     if [[ -z "$RISH_CPU_ISA_LEVEL" ]]; then
       printf -- "${MSG[installer.cpu.check_failed]}\n" x86-64-v3 glibc
+      printf -- "${MSG[installer.cpu.required]}\n" EL10 x86-64-v3
     else
-      printf -- "${MSG[installer.cpu.unsupported]}\n" "${RED}x86-64-v3${WHITE}"
+      printf -- "${MSG[installer.cpu.unsupported]}\n\n" "${RED}x86-64-v3${WHITE}"
+      printf -- "${MSG[installer.cpu.packages]}\n\n" 'AlmaLinux 10' x86_64_v2 EL10 x86-64-v3
+      printf -- "${MSG[installer.cpu.advice]}\n" 'AlmaLinux 9'
     fi
-    printf -- "${MSG[installer.cpu.packages]}\n" EL10 x86-64-v3
-    printf -- "${MSG[installer.cpu.mariadb]}\n" x86-64-v2
     echo
-    printf -- "${MSG[installer.cpu.advice]}\n" 'AlmaLinux 9' x86-64-v3
     printf '%s\n' "${MSG[installer.cpu.stopped]}"
     return 1
   fi
