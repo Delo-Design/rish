@@ -5,7 +5,7 @@ MSG[tcp.decimal]=','
 MSG[tcp.state]='Состояние'
 MSG[tcp.usage]='Использование: bash %s [--once] [порт]'
 MSG[tcp.invalid_port]='Укажите TCP-порт от 1 до 65535.'
-MSG[tcp.dependencies]='Для диагностики требуются ss (iproute) и python3.'
+MSG[tcp.dependencies]='Для диагностики нужны ss (iproute), awk (gawk), timeout и sleep (coreutils).'
 MSG[tcp.terminal_required]='Для наблюдения нужен терминал. Для одного замера используйте --once.'
 
 MSG[tcp.ss.failed]='Не удалось получить список TCP-сокетов через ss.'
