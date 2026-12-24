@@ -83,25 +83,30 @@ CheckApacheConfig() {
   fi
 }
 
-ReportServicesNeedingRestart() {
+ReadServicesNeedingRestart() {
+  local -n services_ref="$1"
   local services_output
   local service_name
   local diagnostics_output
   local diagnostics_file
   local status
+  local -A seen_services=()
+  local -a unrecognized_lines=()
+
+  services_ref=()
 
   if ! command -v needs-restarting >/dev/null 2>&1; then
     echo
     PrintMessage common.command_missing "${YELLOW}needs-restarting$WHITE"
     PrintMessage packages.services.failed
-    return 0
+    return 1
   fi
 
   if ! diagnostics_file="$(mktemp /tmp/rish-needs-restarting.XXXXXX)"; then
     echo
     PrintMessage common.temp_file_failed
     PrintMessage packages.services.failed
-    return 0
+    return 1
   fi
 
   services_output="$(needs-restarting -s 2>"$diagnostics_file")"
@@ -124,7 +129,7 @@ ReportServicesNeedingRestart() {
     if [[ -n "$services_output" ]]; then
       printf '%s\n' "$services_output"
     fi
-    return 0
+    return 1
   fi
 
   if [[ -z "$services_output" ]]; then
@@ -134,15 +139,127 @@ ReportServicesNeedingRestart() {
     else
       PrintMessage packages.services.none
     fi
-    return 0
+    return 1
+  fi
+
+  while IFS= read -r service_name; do
+    [[ -n "$service_name" ]] || continue
+    # В systemctl передаём только точные имена служб, без шаблонов.
+    if [[ "$service_name" =~ ^[-A-Za-z0-9_.:@\\]+\.service$ ]]; then
+      if [[ -z "${seen_services[$service_name]:-}" ]]; then
+        services_ref+=("$service_name")
+        seen_services["$service_name"]=1
+      fi
+    else
+      unrecognized_lines+=("$service_name")
+    fi
+  done <<< "$services_output"
+
+  if ((${#unrecognized_lines[@]} > 0)); then
+    echo
+    PrintMessage packages.services.unrecognized
+    printf '%s\n' "${unrecognized_lines[@]}"
+    PrintMessage packages.services.incomplete "${YELLOW}needs-restarting -s$WHITE"
+  fi
+  if ((${#services_ref[@]} == 0)); then
+    echo
+    PrintMessage packages.services.empty needs-restarting
+    return 1
   fi
 
   echo
   PrintMessage packages.services.restart
-  while IFS= read -r service_name; do
-    [[ -n "$service_name" ]] && printf '  %s\n' "$YELLOW$service_name$WHITE"
-  done <<< "$services_output"
-  PrintMessage packages.services.later
+  for service_name in "${services_ref[@]}"; do
+    printf '  %s\n' "$YELLOW$service_name$WHITE"
+  done
+  return 0
+}
+
+RestartPendingService() {
+  local service_name="$1"
+
+  PrintMessage packages.services.restarting "${YELLOW}${service_name}${WHITE}"
+  if ! systemctl try-restart -- "$service_name"; then
+    PrintMessage packages.services.restart_failed "${RED}${service_name}${WHITE}"
+  elif systemctl is-active --quiet -- "$service_name"; then
+    PrintMessage packages.services.restarted "${GREEN}${service_name}${WHITE}"
+  else
+    PrintMessage packages.services.inactive "${YELLOW}${service_name}${WHITE}"
+  fi
+}
+
+SelectAndRestartService() {
+  local -a services=("$@")
+  local -a items=()
+  local page_start=0 page_end previous_index next_index back_index choice
+
+  while true; do
+    # vertical_menu возвращает индекс в коде завершения, 255 используется для Esc.
+    page_end=$((page_start + 250))
+    ((page_end <= ${#services[@]})) || page_end=${#services[@]}
+    items=("${services[@]:page_start:page_end-page_start}")
+    previous_index=-1
+    next_index=-1
+    if ((page_start > 0)); then
+      previous_index=${#items[@]}
+      items+=("${MSG[common.previous_page]}")
+    fi
+    if ((page_end < ${#services[@]})); then
+      next_index=${#items[@]}
+      items+=("${MSG[common.next_page]}")
+    fi
+    back_index=${#items[@]}
+    items+=("${MSG[common.back]}")
+
+    vertical_menu current 2 12 5 "default=$back_index" "${items[@]}"
+    choice=$?
+    if ((choice == 255 || choice == back_index || choice >= ${#items[@]})); then
+      return 1
+    elif ((choice == previous_index)); then
+      page_start=$((page_start - 250))
+    elif ((choice == next_index)); then
+      page_start=$page_end
+    else
+      RestartPendingService "${services[page_start+choice]}"
+      return 0
+    fi
+  done
+}
+
+PromptServicesRestart() {
+  local service_name
+
+  PrintMessage packages.services.warning
+  while true; do
+    vertical_menu current 2 0 5 default=2 "${MSG[packages.services.restart_all]}" \
+      "${MSG[packages.services.select]}" "${MSG[common.skip]}"
+    case $? in
+      0)
+        for service_name in "$@"; do
+          RestartPendingService "$service_name"
+        done
+        return 0
+        ;;
+      1)
+        SelectAndRestartService "$@" && return 0
+        ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+ReportServicesNeedingRestart() {
+  local -a services=()
+
+  while ReadServicesNeedingRestart services; do
+    if [[ -t 0 && -t 1 ]] && PromptServicesRestart "${services[@]}"; then
+      PrintMessage packages.services.recheck
+    else
+      PrintMessage packages.services.later
+      return 0
+    fi
+  done
+  return 0
 }
 
 ReportRebootRequired() {
@@ -194,7 +311,7 @@ ReportRebootRequired() {
       PrintMessage packages.reboot.no "$GREEN" "$WHITE"
       ;;
     required)
-      PrintMessage packages.reboot.yes "$YELLOW" "$WHITE"
+      PrintMessage packages.reboot.yes "$YELLOW" "$WHITE" "${YELLOW}reboot${WHITE}"
       ;;
     *)
       PrintMessage packages.reboot.diagnostics "${YELLOW}needs-restarting -r$WHITE" "$status"
@@ -382,7 +499,10 @@ CheckPhpUpdates() {
   local -a packages=()
 
   GetPhpUpdatePackages packages || return "$?"
-  CheckPackageUpdates "$PHP_TITLE" "${packages[@]}"
+  CheckPackageUpdates "$PHP_TITLE" "${packages[@]}" || return "$?"
+  if [[ "$PACKAGE_UPDATES_INSTALLED" -eq 1 ]]; then
+    ReportServicesNeedingRestart
+  fi
 }
 
 CheckApacheUpdates() {
@@ -778,6 +898,7 @@ CheckMariaDbUpdates() (
     apache_restart_required=0
   fi
   PrintMessage packages.db.complete "$GREEN" "$WHITE"
+  ReportServicesNeedingRestart
 )
 
 case "${1:-}" in

@@ -320,7 +320,7 @@ PromptInstallerReboot() {
     reboot
   else
     RemoveRim
-    printf '%s\n' "${MSG[common.reboot_manually]}" "${GREEN}reboot${WHITE}"
+    printf -- "${MSG[common.reboot_manually]}\n" "${GREEN}reboot${WHITE}"
     printf -- "${MSG[installer.reboot.resume]}\n" "$GREEN$installer$WHITE"
   fi
   exit 0

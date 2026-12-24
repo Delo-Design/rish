@@ -864,6 +864,9 @@ show_joomla_extension_info() (
     printf -- "${MSG[cms_joomla.extension_archive]}\n" "$color$version$WHITE"
   fi
   printf '%s\n\n' "$message"
+  # Код 2 означает, что версия в архиве уже установлена на сайте.
+  if [[ "$status" == same ]]; then return 2; fi
+  return 0
 )
 
 install_joomla_extension_package() (
@@ -915,7 +918,7 @@ install_joomla_extension_package() (
 )
 
 install_joomla_extensions() {
-  local archive="" name checksum user php_branch next_site next_label choice
+  local archive="" name checksum user php_branch next_site next_label choice default_index version_status
   local -a actions
 
   rish_load_messages cms_joomla || return 1
@@ -941,23 +944,40 @@ install_joomla_extensions() {
       echo
     fi
 
-    show_joomla_extension_info "$archive"
+    version_status=0
+    show_joomla_extension_info "$archive" || version_status=$?
     printf -- "${MSG[cms_joomla.extension_confirm]}\n" "$GREEN$name$WHITE" "$YELLOW$site_name$WHITE"
-    if ! vertical_menu current 2 0 5 default=0 "${MSG[common.continue]}" "${MSG[common.cancel]}"; then
+    actions=("${MSG[common.continue]}" "${MSG[common.cancel]}")
+    default_index=0
+    if ((version_status == 2)); then
+      actions=("${MSG[common.continue]}" "${MSG[common.skip]}" "${MSG[common.cancel]}")
+      default_index=1
+    fi
+    choice=0
+    vertical_menu current 2 0 5 "default=$default_index" "${actions[@]}" || choice=$?
+    if ((choice == 0)); then
+      install_joomla_extension_package "$user" "$archive" "$name" "$checksum" || break
+      printf -- "\n${MSG[cms_joomla.extension_installed]}\n" "$GREEN$name$WHITE" "$GREEN$site_name$WHITE"
+    elif ((version_status != 2 || choice != 1)); then
       printf '%s\n' "${MSG[common.action_cancelled]}"
       wait_for_enter
       return 0
     fi
-    install_joomla_extension_package "$user" "$archive" "$name" "$checksum" || break
-    printf -- "\n${MSG[cms_joomla.extension_installed]}\n" "$GREEN$name$WHITE" "$GREEN$site_name$WHITE"
 
     actions=("${MSG[common.finish]}" "${MSG[cms_joomla.extension_another]}")
+    default_index=0
     if next_site="$(cms_next_joomla_site)"; then
       printf -v next_label -- "${MSG[cms_joomla.next_site]}" "${next_site##*/}"
       actions+=("$next_label")
+      default_index=2
     fi
-    choice=0
-    vertical_menu current 2 0 5 "${actions[@]}" || choice=$?
+    if ((choice == 1)); then
+      # При пропуске сразу переходим к следующему сайту или завершаем.
+      choice=$default_index
+    else
+      choice=0
+      vertical_menu current 2 0 5 "default=$default_index" "${actions[@]}" || choice=$?
+    fi
     case "$choice" in
       1) archive="" ;;
       2)

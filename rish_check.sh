@@ -1440,8 +1440,7 @@ print_kernel_saved_entry_fix_hint() {
 print_kernel_selected() {
   log
   log_msg check.kernel.selected "$GREEN" "$WHITE"
-  log_msg common.reboot_manually
-  log "  ${YELLOW}reboot${WHITE}"
+  log_msg common.reboot_manually "${YELLOW}reboot${WHITE}"
 }
 
 confirm_kernel_change() {
@@ -1450,7 +1449,7 @@ confirm_kernel_change() {
   log_msg common.command_to_run
   log "  $YELLOW$3$WHITE"
   log
-  log_msg common.reboot_manually
+  log_msg common.reboot_manually "${YELLOW}reboot${WHITE}"
   vertical_menu current 2 0 13 "${MSG[common.yes]}" "${MSG[common.no]}"
 }
 
@@ -1495,8 +1494,7 @@ ensure_kernel_saved_entry() {
 
   if grub2-set-default "$latest_kernel_id"; then
     log_msg check.kernel.saved "${GREEN}saved_entry$WHITE"
-    log_msg common.reboot_manually
-    log "  ${YELLOW}reboot$WHITE"
+    log_msg common.reboot_manually "${YELLOW}reboot${WHITE}"
     return 0
   fi
 
@@ -1577,7 +1575,7 @@ check_reboot_required() {
 
   printf '%s: ' "${MSG[check.kernel.reboot_check]}"
   if [[ "$KERNEL_REBOOT_REQUIRED" -eq 1 ]]; then
-    log_msg check.kernel.reboot_latest "$YELLOW" "$WHITE"
+    log_msg check.kernel.reboot_latest "$YELLOW" "$WHITE" "${YELLOW}reboot${WHITE}"
     return 0
   fi
 
@@ -1586,7 +1584,10 @@ check_reboot_required() {
     reboot_status=$?
     case "$reboot_status" in
       0) log_msg check.kernel.no_reboot "$GREEN" "$WHITE" ;;
-      1) log "$YELLOW${MSG[common.reboot_required]}$WHITE" ;;
+      1)
+        log "$YELLOW${MSG[common.reboot_required]}$WHITE"
+        log_msg common.reboot_manually "${YELLOW}reboot${WHITE}"
+        ;;
       *) log_msg check.kernel.test_failed "${YELLOW}needs-restarting -r$WHITE" ;;
     esac
   else

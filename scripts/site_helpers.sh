@@ -231,72 +231,76 @@ function import_database_file() {
 }
 
 # Читаем configuration.php как текст. Пароль не попадает в аргументы процесса.
-function write_joomla_configuration() {
+function write_joomla_configuration() (
   local config_file="$1" user="$2" db_name="$3" database_pass="$4"
+  local root="${config_file%/*}" work temporary live_state rc=0
 
-  python3 -I - "$config_file" "$user" "$db_name" 3<<<"$database_pass" <<'PY'
-import os
-import re
-import stat
-import sys
-import tempfile
+  [[ ! -L "$config_file" ]] || return 2
+  [[ -r "$config_file" ]] || return 1
+  [[ -f "$config_file" && -n "$database_pass" ]] || return 2
+  work="$(mktemp -d -- "$root/.rish-config-XXXXXXXX")" || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  temporary="$work/configuration.php"
+  set -o pipefail -o noclobber
 
-path, user, database = sys.argv[1:]
-root = os.path.dirname(path)
-with os.fdopen(3, encoding="utf-8") as secret:
-    password = secret.readline().rstrip("\n")
+  # Дополнительный LF позволяет выводить разделитель между строками и сохранить
+  # исходные CRLF и отсутствие перевода строки в конце файла.
+  live_state="$(
+    { iconv -f UTF-8 -t UTF-8 <"$config_file" 2>/dev/null || exit 3; printf '\n'; } |
+      LC_ALL=C awk '
+        # iconv может пропустить коды выше U+10FFFF.
+        function check_range(text) {
+          if (text ~ /[\365-\377]|\364[\220-\277]/) exit 3
+        }
+        function quoted(text) {
+          check_range(text)
+          gsub(/[\\\047]/, "\\\\&", text)
+          return "\047" text "\047"
+        }
+        BEGIN {
+          value["user"] = ARGV[1]
+          value["db"] = ARGV[2]
+          value["host"] = "localhost"
+          value["log_path"] = ARGV[3] "/administrator/logs"
+          value["tmp_path"] = ARGV[3] "/tmp"
+          value["live_site"] = ""
+          ARGC = 1
+          if ((getline password < "/dev/fd/3") != 1 || !length(password)) exit 3
+          value["password"] = password
+          live = "missing"
+        }
+        { check_range($0) }
+        match($0, /^[ \t]*((public|var)[ \t]+)?\$[a-z_]+[ \t]*=[ \t]*/) {
+          prefix = substr($0, 1, RLENGTH)
+          rest = substr($0, RLENGTH + 1)
+          key = substr(prefix, index(prefix, "$") + 1)
+          sub(/[ \t]*=.*/, "", key)
+          if (key in value && match(rest, /^(\047([^\\\047\r]|\\.)*\047|"([^\\"\r]|\\.)*")/) &&
+              substr(rest, RLENGTH + 1) ~ /^[ \t]*;/) {
+            if (seen[key]++) exit 3
+            if (key == "live_site") live = (RLENGTH == 2 ? "empty" : "reset")
+            $0 = prefix quoted(value[key]) substr(rest, RLENGTH + 1)
+          }
+        }
+        { printf "%s%s", (NR > 1 ? "\n" : ""), $0 }
+        END {
+          for (key in value) if (key != "live_site" && !seen[key]) exit 3
+          # Дескриптор 4 возвращает состояние live_site отдельно от содержимого файла.
+          print live > "/dev/fd/4"
+        }
+      ' "$user" "$db_name" "$root" 3<<<"$database_pass" 4>&1 >"$temporary"
+  )" || rc=$?
+  # Код 3 отличает некорректную конфигурацию от ошибок самого awk.
+  if ((rc == 3)); then return 2; fi
+  if ((rc != 0)); then return 1; fi
 
-values = {
-    "user": user, "password": password, "db": database, "host": "localhost",
-    "log_path": root + "/administrator/logs", "tmp_path": root + "/tmp",
-    "live_site": "",
-}
-# Меняем только строковые значения указанных свойств, сохраняя остальные поля и комментарии.
-assignment = re.compile(
-    r"^([ \t]*(?:(?:public|var)[ \t]+)?\$(" + "|".join(values) + r")[ \t]*=[ \t]*)"
-    r"""('(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*")(?=[ \t]*;)""",
-    re.MULTILINE,
+  # Проверяем готовый файл вместе с подставленными паролем и путями.
+  iconv -f UTF-8 -t UTF-8 <"$temporary" >/dev/null 2>&1 || return 2
+  chown --reference="$config_file" -- "$temporary" &&
+    chmod --reference="$config_file" -- "$temporary" &&
+    mv -fT -- "$temporary" "$config_file" || return 1
+  printf '%s\n' "$live_state"
 )
-previous = {}
-
-def replace(match):
-    prefix, key, old = match.groups()
-    if key in previous:
-        sys.exit(2)
-    previous[key] = old
-    value = values[key].replace("\\", "\\\\").replace("'", "\\'")
-    return prefix + "'" + value + "'"
-
-try:
-    info = os.lstat(path)
-    if not stat.S_ISREG(info.st_mode):
-        sys.exit(2)
-    with open(path, encoding="utf-8", newline="") as src:
-        updated = assignment.sub(replace, src.read())
-    if not password or values.keys() - previous.keys() - {"live_site"}:
-        sys.exit(2)
-
-    # Закрытая папка на той же файловой системе. Исходный файл меняется одним rename.
-    with tempfile.TemporaryDirectory(dir=root, prefix=".rish-config-") as work:
-        new_file = os.path.join(work, "configuration.php")
-        with open(new_file, "x", encoding="utf-8", newline="") as out:
-            out.write(updated)
-        os.chown(new_file, info.st_uid, info.st_gid)
-        os.chmod(new_file, stat.S_IMODE(info.st_mode))
-        os.replace(new_file, path)
-except UnicodeError:
-    sys.exit(2)
-except OSError:
-    sys.exit(1)
-
-if "live_site" not in previous:
-    print("missing")
-elif previous["live_site"] in ("''", '""'):
-    print("empty")
-else:
-    print("reset")
-PY
-}
 
 function fix_joomla_configuration() {
   local site_path="$1" site_name="$2" db_name="${3:-$2}"

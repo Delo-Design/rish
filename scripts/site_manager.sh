@@ -230,122 +230,262 @@ site_manager_resolve_context() {
   return 0
 }
 
+# Для каждого подходящего VirtualHost возвращаем позиции путей в исходных
+# строках. Сначала DocumentRoot, затем его Directory, даже если он записан раньше.
+site_manager_document_root_plan() {
+  LC_ALL=C command -p awk -v site="$1" -v spaces="$2" '
+    # Кавычки и экранирование в именах и Include. Комментарий начинается вне кавычек.
+    function arguments(text, values,    i, c, quote, word, started, count) {
+      count = 0
+      for (i = 1; i <= length(text); i++) {
+        c = substr(text, i, 1)
+        if (c == quote) {
+          quote = ""
+        } else if (c == "\\" && quote != "\047") {
+          if (++i > length(text)) return -1
+          c = substr(text, i, 1)
+          if (quote == "\"" && c != "\"" && c != "\\") word = word "\\"
+          word = word c
+          started = 1
+        } else if (quote != "") {
+          word = word c
+        } else if (c == "\"" || c == "\047") {
+          quote = c
+          started = 1
+        } else if (c == "#") {
+          break
+        } else if (c == " " || c == "\t") {
+          if (started) values[++count] = word
+          word = ""
+          started = 0
+        } else {
+          word = word c
+          started = 1
+        }
+      }
+      if (quote != "") return -1
+      if (started) values[++count] = word
+      return count
+    }
+
+    # Сопоставление масок ServerAlias (*, ?, [a-z], [!a-z]) с буквальным
+    # именем. Символы регулярных выражений и расширенные шаблоны Bash не активны.
+    function covers(mask, name,    i, j, c, ch, star, retry, end, neg, hit, lo, hi) {
+      i = j = 1
+      while (j <= length(name)) {
+        c = substr(mask, i++, 1)
+        ch = substr(name, j, 1)
+        if (c == "*") {
+          star = i
+          retry = j
+          continue
+        }
+        hit = (c == "?" || c == ch)
+        if (c == "[") {
+          neg = (substr(mask, i, 1) == "!")
+          i += neg
+          end = i + (substr(mask, i, 1) == "]")
+          while (end <= length(mask) && substr(mask, end, 1) != "]") end++
+          if (end > length(mask)) return 0
+          while (i < end) {
+            lo = hi = substr(mask, i++, 1)
+            if (i + 1 < end && substr(mask, i, 1) == "-") {
+              hi = substr(mask, i + 1, 1)
+              i += 2
+            }
+            if (ch >= lo && ch <= hi) hit = 1
+          }
+          hit = (hit != neg)
+          i++
+        }
+        if (hit) j++
+        else if (star) { i = star; j = ++retry }
+        else return 0
+      }
+      return substr(mask, i) ~ /^\**$/
+    }
+
+    function hostname(value) {
+      sub(/^.*:\/\//, "", value)
+      sub(/:.*/, "", value)
+      sub(/\.+$/, "", value)
+      return tolower(value)
+    }
+
+    function fail(reason) { print "error", reason; exit }
+
+    function inspect(first, last,    n, line, logical, args, count, i, name, alias, exact, pattern,
+                                      includes, include_count, declared, root, dirs, dir_count) {
+      for (n = first; n <= last; n++) {
+        line = raw[n]
+        sub(/\r$/, "", line)
+        logical = logical line
+        if (sub(/\\$/, "", logical)) continue
+        line = logical
+        logical = ""
+        if (match(tolower(line), /^[ \t]*server(name|alias)[ \t]+/)) {
+          alias = (tolower(substr(line, 1, RLENGTH)) ~ /serveralias/)
+          count = arguments(substr(line, RLENGTH + 1), args)
+          if (count < 0) fail("directive")
+          for (i = 1; i <= count; i++) {
+            if (index(args[i], "${")) fail("variable")
+            name = hostname(args[i])
+            if (name == site || name == www) exact = 1
+            else if (alias && (covers(name, site) || covers(name, www))) pattern = 1
+          }
+        } else if (match(tolower(line), /^[ \t]*include(optional)?[ \t]/) && length(line) > RLENGTH) {
+          includes[++include_count] = substr(line, RLENGTH + 1)
+        }
+      }
+      if (!exact) {
+        if (pattern) fail("alias")
+        return
+      }
+      for (i = 1; i <= include_count; i++) {
+        count = arguments(includes[i], args)
+        if (count < 0) fail("directive")
+        if (count != 1 || args[1] != "/etc/letsencrypt/options-ssl-apache.conf") fail("include")
+      }
+
+      # Пути разбираем по физическим строкам, сохраняя исходные смещения.
+      for (n = first; n <= last; n++) {
+        line = tolower(raw[n])
+        if (line ~ /^[ \t]*documentroot([^[:alnum:]_]|$)/) {
+          declared++
+          if (read_path(n, 0)) root = n
+        } else if (line ~ /^[ \t]*<directory[ \t]/ && read_path(n, 1)) dirs[++dir_count] = n
+      }
+      if (declared != 1 || !root) fail("ambiguous")
+      print "root", root, start[root], width[root]
+      for (i = 1; i <= dir_count; i++) {
+        n = dirs[i]
+        if (path[n] == path[root]) print "directory", n, start[n], width[n]
+      }
+    }
+
+    function read_path(n, section,    text, size, rest, token) {
+      text = raw[n]
+      if (!match(tolower(text), /^[ \t]*(documentroot|<directory)[ \t]+/)) return 0
+      start[n] = RLENGTH
+      text = substr(text, RLENGTH + 1)
+      if (match(text, /^("[^"\r\n]*"|\047[^\047\r\n]*\047)/)) {
+        size = RLENGTH
+        token = substr(text, 2, size - 2)
+      } else {
+        if (section) {
+          if (!match(text, /^[^[:space:]"\047]+[ \t]*>/)) return 0
+          token = substr(text, 1, RLENGTH - 1)
+          sub(/[ \t]+$/, "", token)
+        } else {
+          if (!match(text, /^[^[:space:]"\047]+/)) return 0
+          token = substr(text, 1, RLENGTH)
+        }
+        if (token ~ spaces) return 0
+        size = length(token)
+      }
+      rest = substr(text, size + 1)
+      if (section && !sub(/^[ \t]*>/, "", rest)) return 0
+      if (rest !~ /^[ \t]*(#.*)?\r?$/) return 0
+      sub(/\/+$/, "", token)
+      path[n] = (token == "" ? "/" : token)
+      width[n] = size
+      return 1
+    }
+
+    BEGIN { www = "www." site }
+    # Bash не сможет сохранить строку с нулевым байтом.
+    index($0, "\0") { fail("directive") }
+    !first && tolower($0) ~ /^[ \t]*<virtualhost[ \t]+([^>]|$)/ {
+      first = NR
+      opened = 0
+    }
+    first {
+      raw[NR] = $0
+      # Список адресов открывающего тега может занимать несколько строк.
+      if (!opened) {
+        opened = index($0, ">")
+        next
+      }
+      if (tolower($0) ~ /^[ \t]*<\/virtualhost[ \t]*>/) {
+        inspect(first, NR)
+        delete raw
+        first = 0
+      }
+    }
+  '
+}
+
 site_manager_render_document_root() {
-  python3 - "$1" "$2" "$3" "${4:-}" "${5:-render}" \
-    directive "${MSG[site.root.parse.directive]}" \
-    variable "${MSG[site.root.parse.variable]}" \
-    alias "${MSG[site.root.parse.alias]}" \
-    include "${MSG[site.root.parse.include]}" \
-    ambiguous "${MSG[site.root.parse.ambiguous]}" \
-    path "${MSG[site.root.parse.path]}" \
-    outside "${MSG[site.root.parse.outside]}" \
-    mismatch "${MSG[site.root.parse.mismatch]}" \
-    missing "${MSG[site.root.parse.missing]}" <<'PY'
-from fnmatch import fnmatchcase
-import os
-import re
-import shlex
-import sys
+  local file="$1" site="$2" new_root="$3" site_path="${4:-}" mode="${5:-render}"
+  local LC_ALL=C plan kind row start width line token quote old_root old_real site_real="" target_real=""
+  local reason="" matched=0 change=0
+  local -a lines=()
 
-filename, site, new_root, site_path, mode, *messages = sys.argv[1:]
-msg = {key: os.fsencode(text).decode("utf-8") for key, text in zip(messages[::2], messages[1::2])}
-with open(filename, encoding="utf-8", errors="surrogateescape", newline="") as source:
-    config = source.read()
+  # Смещения считаем в байтах, но учитываем и пробельные символы Unicode в UTF-8.
+  local spaces=$'[[:space:]\034-\037]|\xc2[\x85\xa0]|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80'
+  plan="$(site_manager_document_root_plan "$site" "$spaces" <"$file")" || return 1
+  # mapfile без -t сохраняет CRLF и отсутствие последнего перевода строки.
+  mapfile lines <"$file" || return 1
+  while IFS=' ' read -r kind row start width; do
+    [[ -n "$kind" ]] || continue
+    if [[ "$kind" == error ]]; then
+      reason="$row"
+      break
+    fi
+    line="${lines[row-1]}"
+    token="${line:start:width}"
+    quote="${token:0:1}"
+    if [[ "$quote" == '"' || "$quote" == "'" ]]; then
+      token="${token:1:-1}"
+    else
+      quote=""
+    fi
+    if [[ "$kind" == root ]]; then
+      matched=1
+      old_root="$token"
+      while [[ "$old_root" == */ && "$old_root" != / ]]; do old_root="${old_root%/}"; done
+      old_root="${old_root:-/}"
+      if [[ "$old_root" != /* || "$old_root" == *'${'* || "$old_root" == *\\* ]]; then
+        reason=path
+        break
+      fi
+      old_real="$(realpath -m -- "$old_root")" || return 1
+      if [[ -n "$site_path" ]]; then
+        if [[ -z "$site_real" ]]; then site_real="$(realpath -m -- "$site_path")" || return 1; fi
+        if [[ "$old_real" != "$site_real" && "$old_real" != "${site_real%/}/"* ]]; then
+          reason=outside
+          break
+        fi
+      fi
+      if [[ "$mode" == check ]]; then
+        if [[ -z "$target_real" ]]; then target_real="$(realpath -m -- "$new_root")" || return 1; fi
+        if [[ "$old_real" != "$target_real" ]]; then
+          reason=mismatch
+          break
+        fi
+      fi
+      change=0
+      if [[ "$mode" == render && "$old_root" != "$new_root" ]]; then change=1; fi
+    fi
+    if ((change)); then
+      if [[ -z "$quote" && ( "$new_root" =~ $spaces || "$new_root" == *['<>#']* ) ]]; then
+        quote='"'
+      fi
+      lines[row-1]="${line:0:start}$quote$new_root$quote${line:start+width}"
+    fi
+  done <<<"$plan"
 
-vhost = re.compile(r"^[ \t]*<VirtualHost[ \t]+[^>]+>.*?^[ \t]*</VirtualHost[ \t]*>", re.I | re.M | re.S)
-server_host = re.compile(r"^[ \t]*(ServerName|ServerAlias)[ \t]+([^\r\n]+)", re.I | re.M)
-include = re.compile(r"^[ \t]*Include(?:Optional)?[ \t]+([^\r\n]+)", re.I | re.M)
-path_token = r"""("[^"\r\n]*"|'[^'\r\n]*'|[^\s"']+)"""
-document_root = re.compile(r"^([ \t]*DocumentRoot[ \t]+)" + path_token + r"(?=[ \t]*(?:#.*)?\r?$)", re.I | re.M)
-directory = re.compile(r"^([ \t]*<Directory[ \t]+)" + path_token + r"(?=[ \t]*>[ \t]*(?:#.*)?\r?$)", re.I | re.M)
-site_names = {site, f"www.{site}"}
-site_real = os.path.realpath(site_path) if site_path else None
-matched = False
-
-def fail(key, *args):
-    message = msg[key] % args
-    sys.stderr.buffer.write(f"{message} ({os.path.basename(filename)})\n".encode("utf-8", "surrogateescape"))
-    raise SystemExit(1)
-
-def hostname(value):
-    return value.rsplit("://", 1)[-1].split(":", 1)[0].rstrip(".").lower()
-
-def directive_values(line):
-    try:
-        return shlex.split(line, comments=True)
-    except ValueError:
-        fail("directive")
-
-def matches_site(block):
-    names = set()
-    aliases = set()
-    for directive, line in server_host.findall(block):
-        values = directive_values(line)
-        if any("${" in value for value in values):
-            fail("variable")
-        hosts = {hostname(value) for value in values}
-        if directive.lower() == "servername":
-            names.update(hosts)
-        else:
-            aliases.update(hosts)
-    if site_names & (names | aliases):
-        return True
-    if any(fnmatchcase(name, alias) for name in site_names for alias in aliases):
-        fail("alias", site)
-    return False
-
-def literal_path(token):
-    path = token[1:-1] if token[0] in ('"', "'") else token
-    return path.rstrip("/") or "/"
-
-def replace_path(match):
-    token = match[2]
-    if literal_path(token) == new_root:
-        return match[0]
-    quote = token[0] if token[0] in ('"', "'") else ""
-    if not quote and re.search(r"[\s<>#]", new_root):
-        quote = '"'
-    return match[1] + quote + new_root + quote
-
-def replace_vhost(match):
-    global matched
-    block = match[0]
-    directives = re.sub(r"\\\r?\n", "", block)
-    if not matches_site(directives):
-        return block
-    # Certbot inserts this include for TLS settings into its HTTPS vhost.
-    for argument in include.findall(directives):
-        if directive_values(argument) != ["/etc/letsencrypt/options-ssl-apache.conf"]:
-            fail("include", site)
-    declared = len(re.findall(r"^[ \t]*DocumentRoot\b", block, re.I | re.M))
-    roots = list(document_root.finditer(block))
-    if len(roots) != 1 or declared != 1:
-        fail("ambiguous", site)
-    old_root = literal_path(roots[0][2])
-    if not old_root.startswith("/") or "${" in old_root or "\\" in old_root:
-        fail("path", site)
-    old_real = os.path.realpath(old_root)
-    if site_real and os.path.commonpath((site_real, old_real)) != site_real:
-        fail("outside", site, old_root)
-    matched = True
-    if mode == "check":
-        if old_real != os.path.realpath(new_root):
-            fail("mismatch", site, old_root)
-        return block
-
-    def replace_directory(section):
-        if literal_path(section[2]) == old_root:
-            return replace_path(section)
-        return section[0]
-
-    return document_root.sub(replace_path, directory.sub(replace_directory, block))
-
-result = vhost.sub(replace_vhost, config)
-if not matched and os.path.basename(filename) == site + ".conf":
-    fail("missing", site)
-if mode == "render":
-    sys.stdout.buffer.write(result.encode("utf-8", "surrogateescape"))
-PY
+  if [[ -z "$reason" && "$matched" == 0 && "${file##*/}" == "$site.conf" ]]; then reason=missing; fi
+  if [[ -n "$reason" ]]; then
+    case "$reason" in
+      directive|variable) printf '%s' "${MSG[site.root.parse.$reason]}" >&2 ;;
+      outside|mismatch) printf -- "${MSG[site.root.parse.$reason]}" "$site" "$old_root" >&2 ;;
+      *) printf -- "${MSG[site.root.parse.$reason]}" "$site" >&2 ;;
+    esac
+    printf ' (%s)\n' "${file##*/}" >&2
+    return 1
+  fi
+  if [[ "$mode" == render ]]; then printf '%s' "${lines[@]}"; fi
 }
 
 site_manager_apply_document_root() {
