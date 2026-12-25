@@ -32,7 +32,7 @@ cursor_to() {
   printf "%s" "${ESC}[${row};${col}H"
 }
 
-print_option()        { printf "%s " "$1"; }
+print_option()        { printf '%s%*s' "$1" "${2:-1}" ""; }
 print_selected_on()   { printf "%s" "${ESC}[7m"; }
 print_selected_off()  { printf "%s" "${ESC}[27m"; }
 
@@ -245,8 +245,7 @@ function refresh_window {
 	for ((i=0;i<${height};i++))
 	do
 		cursor_to $(($top_y + ${i}  + 1)) $(($left_x))
-		print_option "│  ${menu_items[${i}+${shift_y}]}"
-		repl " " $(( ${MaxWindowWidth}-${#menu_items[${i}+${shift_y}]} - 1 ))
+        print_option "│  ${menu_items[i + shift_y]}" "$((MaxWindowWidth - ${#menu_items[i + shift_y]}))"
 		print_vertical_menu_right_border "$i" "$height" "$shift_y" "${#menu_items[@]}"
 	done
 
@@ -271,14 +270,13 @@ print_vertical_menu_right_border() {
   fi
 }
 
-# При смене выделения не затрагиваем столбец подсказок и рамку.
+# Первый пробел после клавиши уже нарисован в refresh_window и остаётся без инверсии.
 print_vertical_menu_label() {
   local y="$1" x="$2" width="$3" label="$4" highlight="$5"
 
   cursor_to "$y" "$x"
   if ((highlight)); then print_selected_on; fi
-  printf ' %s' "$label"
-  repl " " "$((width - ${#label}))"
+  print_option "${label:1}" "$((width - ${#label}))"
   if ((highlight)); then print_selected_off; fi
 }
 
@@ -401,19 +399,20 @@ function vertical_menu {
   fi
   item_index=$((default_selected_index))
 
-  #find the width of the window
   for el in "${menu_items[@]}"; do
     if ((${MaxWindowWidth} < ${#el})); then
       MaxWindowWidth=${#el}
     fi
   done
   ((MaxWindowWidth = ${MaxWindowWidth} + 2))
+  # Из двух пробелов после горячей клавиши в выделение входит только второй.
+  menu_items=("${menu_items[@]/#/  }")
 
   if [[ ${ms[1]} == "center" ]]; then
     ((left_x = (${columns} - ${MaxWindowWidth} - 6) / 2))
   fi
-  hotkey_x=$(((left_x > 0 ? left_x : 1) + 1))
-  label_x=$((hotkey_x + 1))
+  hotkey_x=$(((left_x > 0 ? left_x : 1) + 2))
+  label_x=$((hotkey_x + 2))
   if [[ ${ms[0]} == "center" ]]; then
     ((top_y = (${lines} - ${height} - 2) / 2))
   fi
