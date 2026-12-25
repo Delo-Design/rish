@@ -342,10 +342,10 @@ rish_fw_whitelist_filter() (
   work=$(mktemp -d) || return 1
   trap 'rm -rf -- "$work"' EXIT
   rish_fw_whitelist_read "$work/white" || return 1
-  python3 - "$input" "$output" "$work/white" "${MSG[firewall.allowlist.fragments]}" \
+  python3 - "$input" "$output" "$work/white" "${3:-}" "${MSG[firewall.allowlist.fragments]}" \
     "${MSG[firewall.allowlist.exclude_failed]}" <<'PY'
 import bisect, ipaddress, sys
-source, target, whitelist, too_many, failed = sys.argv[1:]
+source, target, whitelist, mode, too_many, failed = sys.argv[1:]
 try:
     with open(whitelist, encoding='utf-8') as handle:
         white = [ipaddress.ip_network(line.strip()) for line in handle if line.strip()]
@@ -356,8 +356,9 @@ try:
     ranges = {}
     for family in (4, 6):
         nets = list(ipaddress.collapse_addresses(n for n in white if n.version == family))
-        ranges[family] = ([int(n.network_address) for n in nets], [int(n.broadcast_address) for n in nets])
+        ranges[family] = ([int(n.network_address) for n in nets], [int(n.broadcast_address) for n in nets], nets)
     result, seen, additional = set(), set(), 0
+    excluded, count = [], 0
     with open(source, encoding='utf-8') as handle:
         for line in handle:
             value = line.split('#', 1)[0].strip()
@@ -368,11 +369,17 @@ try:
                 continue
             seen.add(net)
             fragments = []
-            starts, ends = ranges[net.version]
+            starts, ends, nets = ranges[net.version]
             first, last = int(net.network_address), int(net.broadcast_address)
             index = bisect.bisect_left(ends, first)
             address_type = ipaddress.IPv4Address if net.version == 4 else ipaddress.IPv6Address
             while index < len(starts) and starts[index] <= last:
+                if mode == 'preview':
+                    # При пересечении двух CIDR меньшая сеть целиком входит в большую.
+                    count += 1
+                    if len(excluded) < 5:
+                        match = net if net.prefixlen >= nets[index].prefixlen else nets[index]
+                        excluded.append(str(match.network_address if match.num_addresses == 1 else match))
                 if first < starts[index]:
                     fragments.extend(ipaddress.summarize_address_range(address_type(first), address_type(starts[index] - 1)))
                     if additional + max(0, len(fragments) - 1) > 8192:
@@ -391,6 +398,10 @@ try:
     with open(target, 'w', encoding='utf-8') as handle:
         for net in sorted(result, key=lambda n: (n.version, int(n.network_address), n.prefixlen)):
             handle.write(str(net) + '\n')
+    if excluded:
+        if count > len(excluded):
+            excluded.append('… (+%d)' % (count - len(excluded)))
+        print(', '.join(excluded))
 except (OSError, UnicodeError, ValueError) as error:
     print(failed % error, file=sys.stderr)
     sys.exit(1)
@@ -890,10 +901,14 @@ PY
 
 rish_fw_ip_lookups() {
   python3 - "$1" "$2" "$3" "${BASH_SOURCE[0]}" "${RISH_FIREWALL_TEST_MODE:-0}" \
-    "${RISH_FIREWALL_LOOKUP_BUDGET:-15}" "${MSG[firewall.lookup.save_failed]}" <<'PY'
-import ipaddress, json, math, os, signal, subprocess, sys, tempfile, time, unicodedata
+    "${RISH_FIREWALL_LOOKUP_BUDGET:-15}" "${MSG[firewall.lookup.save_failed]}" "${4:-}" \
+    "${MSG[firewall.access.processed]}" "${MSG[firewall.access.unique]}" \
+    "${MSG[firewall.access.network_progress]}" "${MSG[firewall.access.block_progress]}" \
+    "${MSG[common.done]}" "${MSG[common.check_failed]}" "$RISH_FW_GREEN" "$RISH_FW_YELLOW" "$RISH_FW_RESET" <<'PY'
+import fcntl, ipaddress, json, math, os, signal, subprocess, sys, tempfile, time, unicodedata
 
-stats_path, output_path, cache_path, script_path, test_mode, budget_value, save_failed = sys.argv[1:]
+(stats_path, output_path, cache_path, script_path, test_mode, budget_value, save_failed,
+ block_status, processed, unique, networks, blocks, done, failed, green, yellow, reset) = sys.argv[1:]
 budget = 15
 if test_mode == '1':
     try:
@@ -924,6 +939,49 @@ def read_json(path, fallback):
     except (OSError, ValueError, UnicodeError):
         return fallback
 
+def read_cache():
+    data = read_json(cache_path, {})
+    updated = data.pop('_updated', {}) if isinstance(data, dict) else {}
+    entries = {}
+    now = time.time()
+    if isinstance(updated, dict):
+        for ip, stamp in updated.items():
+            if not isinstance(stamp, (int, float)) or not 0 <= now - stamp < 3600:
+                continue
+            value = valid_summary(data.get(ip))
+            if value is not None:
+                entries[ip] = (stamp, value)
+    return entries
+
+def save_cache(updates):
+    # Не блокируем другие сеансы на время сетевых запросов. Под блокировкой
+    # объединяем свежие ответы, сохраняя исходное время записи для остальных IP.
+    directory = os.path.dirname(os.path.abspath(cache_path))
+    lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    temporary = None
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = read_cache()
+        for ip, entry in updates.items():
+            # Запоздавший неполный ответ не должен затирать полный из другого сеанса.
+            previous = entries.get(ip)
+            if previous is None or previous[1]['status'] == 'partial' and entry[1]['status'] == 'ok':
+                entries[ip] = entry
+            elif entry[0] > previous[0] and entry[1]['status'] == previous[1]['status']:
+                entries[ip] = entry
+        recent = sorted(entries, key=lambda ip: entries[ip][0], reverse=True)[:2048]
+        data = {ip: entries[ip][1] for ip in recent}
+        data['_updated'] = {ip: entries[ip][0] for ip in recent}
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory, delete=False) as handle:
+            temporary = handle.name
+            json.dump(data, handle, ensure_ascii=False)
+        os.replace(temporary, cache_path)
+        temporary = None
+    finally:
+        os.close(lock)
+        if temporary:
+            os.unlink(temporary)
+
 stats = read_json(stats_path, {})
 rows = stats.get('rows', []) if isinstance(stats, dict) else []
 addresses = []
@@ -937,16 +995,38 @@ for row in rows if isinstance(rows, list) else []:
         continue
     if value not in addresses:
         addresses.append(value)
-cached = read_json(cache_path, {})
-cache = {}
-if isinstance(cached, dict):
-    for key, value in cached.items():
-        sanitized = valid_summary(value)
-        if sanitized is not None:
-            cache[key] = sanitized
-output = {address: cache.get(address, dict(empty)) for address in addresses}
-pending = [address for address in addresses if address not in cache or cache[address]['status'] == 'partial']
+cache = read_cache()
+updates = {}
+output = {address: cache[address][1] if address in cache else dict(empty) for address in addresses}
+pending = [address for address in addresses if output[address]['status'] in ('unavailable', 'partial')]
 active = {}
+hits = len(addresses) - len(pending)
+show_progress = block_status and sys.stdout.isatty()
+last_progress = None
+checked = None
+
+def highlight(value, color=green):
+    return color + str(value) + reset
+
+def progress():
+    global last_progress, checked
+    if not show_progress:
+        return
+    if checked is None:
+        checked = read_json(block_status, None)
+    count = len(addresses) - len(pending) - len(active)
+    if last_progress == (count, checked):
+        return
+    if last_progress is None:
+        print(processed % highlight(stats['lines']))
+        print(unique % highlight(stats['unique']))
+    else:
+        sys.stdout.write('\033[2A')
+    state = highlight(done) if checked else highlight(failed, yellow) if checked is False else '…'
+    print('\r\033[K' + networks % (highlight(count), highlight(len(addresses)), highlight(hits)))
+    print('\r\033[K' + blocks % state, flush=True)
+    last_progress = (count, checked)
+
 script_path = os.path.abspath(script_path)
 worker_script = 'source "$1" && rish_fw_ip_lookup "$2" "" "$3" "$4"'
 
@@ -955,15 +1035,17 @@ def interrupted(signum, frame):
 
 signal.signal(signal.SIGTERM, interrupted)
 signal.signal(signal.SIGINT, interrupted)
+signal.signal(signal.SIGHUP, interrupted)
 
 def collect(process, address, path):
     process.wait()
     value = valid_summary(read_json(path, {}))
     if value is not None:
-        if value['status'] == 'partial' and cache.get(address, {}).get('status') == 'partial':
-            value = {key: value[key] or cache[address][key] for key in fields}
+        updates[address] = (time.time(), value)
+        if value['status'] == 'partial':
+            # Дополняем только текущий вывод, не продлевая срок старых полей в кеше.
+            value = {key: value[key] or output[address][key] for key in fields}
         output[address] = value
-        cache[address] = value
 
 def stop_workers():
     # Each worker has its own group, including its Python parser and curl children.
@@ -986,15 +1068,17 @@ exit_status = 0
 try:
     with tempfile.TemporaryDirectory(prefix='rish-ip-lookups-') as directory:
         try:
+            progress()
             while pending or active:
                 for process, (address, path) in list(active.items()):
                     if process.poll() is not None:
                         collect(process, address, path)
                         del active[process]
+                progress()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                while pending and len(active) < 4:
+                while pending and len(active) < 8:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
@@ -1017,12 +1101,14 @@ except KeyboardInterrupt:
 try:
     with open(output_path, 'w', encoding='utf-8') as handle:
         json.dump(output, handle, ensure_ascii=False)
-    if cache_path:
-        with open(cache_path, 'w', encoding='utf-8') as handle:
-            json.dump(cache, handle, ensure_ascii=False)
 except OSError as error:
     print(save_failed % error, file=sys.stderr)
     sys.exit(1)
+if cache_path and updates and not exit_status:
+    try:
+        save_cache(updates)
+    except OSError:
+        pass  # Кеш необязателен. Данные текущего просмотра уже записаны.
 sys.exit(exit_status)
 PY
 }
@@ -4519,8 +4605,22 @@ rish_fw_add_to_selected() (
   fi
 )
 
+rish_fw_block_preview() (
+  local net="$1" work excluded
+  work=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  printf '%s\n' "$net" >"$work/input" || return 1
+  excluded=$(rish_fw_whitelist_filter "$work/input" "$work/filtered" preview) || return 1
+  if [[ ! -s "$work/filtered" ]]; then
+    printf -- "${MSG[firewall.block.allowed]}\n" "$RISH_FW_GREEN$net$RISH_FW_RESET" >&2
+    return 1
+  fi
+  if [[ "${2:-}" == guard ]]; then rish_fw_ssh_guard_file "$work/filtered" || return 1; fi
+  if [[ -n "$excluded" ]]; then rish_fw_field "${MSG[firewall.block.exceptions]}" "$excluded"; fi
+)
+
 rish_fw_block_menu() (
-  local input="${1:-}" mode="${2:-}" net zones work
+  local input="${1:-}" mode="${2:-}" net zones notice
   if (($# == 0)); then
     read -r -p "${MSG[firewall.block.prompt]}" input || return 2
     [[ -n "$input" && "$input" != $'\e' ]] || return 2
@@ -4530,15 +4630,7 @@ rish_fw_block_menu() (
     rish_fw_active || return 1
   fi
   net=$(rish_fw_network "$input") || return 1
-  work=$(mktemp -d) || return 1
-  trap 'rm -rf -- "$work"' EXIT
-  printf '%s\n' "$net" >"$work/input" || return 1
-  rish_fw_whitelist_filter "$work/input" "$work/filtered" || return 1
-  if [[ ! -s "$work/filtered" ]]; then
-    printf -- "${MSG[firewall.block.allowed]}\n" "$RISH_FW_GREEN$net$RISH_FW_RESET"
-    return 1
-  fi
-  rish_fw_ssh_guard_file "$work/filtered" || return 1
+  notice=$(rish_fw_block_preview "$net" guard) || return 1
   if [[ "$mode" == monitor ]]; then
     rish_fw_monitor_check_existing "$net" || return 1
     printf '\n%s\n' "${MSG[firewall.block.choose_duration]}"
@@ -4559,7 +4651,7 @@ rish_fw_block_menu() (
     printf '%s\n' "${MSG[firewall.monitor.connections]}"
   else
     rish_fw_field "${MSG[firewall.block.address]}" "$net"
-    printf '%s\n' "${MSG[firewall.block.exceptions]}"
+    [[ -z "$notice" ]] || printf '%s\n' "$notice"
     rish_fw_field "${MSG[firewall.block.zones]}" "$zones"
   fi
   rish_fw_field "${MSG[common.duration]}" "$(rish_fw_duration_label "$RISH_FW_DURATION")" "$RISH_FW_YELLOW"
@@ -4630,7 +4722,6 @@ rish_fw_import_menu() (
   [[ "$mode" == 0 || "$mode" == 1 ]] || return 0
   rish_fw_field "${MSG[common.list]}" "$RISH_FW_SELECTED_NAME"
   rish_fw_field "${MSG[firewall.import.file]}" "$source_file" "$RISH_FW_YELLOW"
-  printf '%s\n' "${MSG[firewall.block.exceptions]}"
   if [[ "$mode" == 0 ]]; then mode=add; else mode=replace; fi
   if [[ "$mode" == replace && "$RISH_FW_SELECTED_NEW" == 0 ]]; then
     printf '%s\n' "${MSG[firewall.import.replace_hint]}"
@@ -4655,11 +4746,12 @@ rish_fw_import_menu() (
 )
 
 rish_fw_list_preview() (
-  local RISH_FW_LIST_ID="$1" file="$2" operation="$3" new_list="${4:-0}" work family
+  local RISH_FW_LIST_ID="$1" file="$2" operation="$3" new_list="${4:-0}" work family excluded
   work=$(mktemp -d) || { rish_fw_error "${MSG[common.temp_dir_failed]}"; return 1; }
   trap 'rm -rf -- "$work"' EXIT
-  rish_fw_normalize "$file" "$work/unfiltered" &&
-    rish_fw_whitelist_filter "$work/unfiltered" "$work/input" || return 1
+  rish_fw_normalize "$file" "$work/unfiltered" || return 1
+  excluded=$(rish_fw_whitelist_filter "$work/unfiltered" "$work/input" preview) || return 1
+  if [[ -n "$excluded" ]]; then rish_fw_field "${MSG[firewall.block.exceptions]}" "$excluded"; fi
   if [[ "$new_list" == 1 && ! -s "$work/input" ]]; then
     rish_fw_error "${MSG[firewall.import.empty]}"
     return 1
@@ -4808,7 +4900,7 @@ rish_fw_list_menu() {
       net=$(rish_fw_network "$input") || { rish_fw_pause; return 1; }
       RISH_FW_SELECTED_ID="$id"; RISH_FW_SELECTED_NAME="$name"; RISH_FW_SELECTED_NEW=0
       rish_fw_shared_notice "$name"
-      printf '%s\n' "${MSG[firewall.block.exceptions]}"
+      rish_fw_block_preview "$net" || { rish_fw_pause; return 1; }
       printf -v prompt -- "${MSG[firewall.manage.confirm_add]}" "$RISH_FW_GREEN$net$RISH_FW_RESET"
       rish_fw_confirm "$prompt" || return 0
       rish_fw_ui_changed || { rish_fw_pause; return 1; }
@@ -5860,7 +5952,7 @@ rish_fw_access_stats() (
   rish_fw_whitelist_read "$work/whitelist" || return 1
   python3 - "$@" "$work/whitelist" "${MSG[firewall.access.limits]}" "${MSG[firewall.access.regular_file]}" \
     "${MSG[firewall.access.log_changed]}" "${MSG[firewall.access.log_shrunk]}" "${MSG[firewall.access.read_failed]}" <<'PY'
-import bisect, collections, datetime, ipaddress, json, os, re, stat, sys, unicodedata
+import bisect, collections, datetime, ipaddress, json, os, re, stat, sys
 (path, site, lines, top, output, whitelist_path, limits, regular_file,
  log_changed, log_shrunk, read_failed) = sys.argv[1:]
 with open(whitelist_path, encoding='utf-8') as handle:
@@ -5876,8 +5968,14 @@ def excluded_address(value):
     starts, ends = protected[ip.version]
     index = bisect.bisect_right(starts, int(ip)) - 1
     return index >= 0 and int(ip) <= ends[index]
-def clean(value, limit=512):
-    return ' '.join(''.join(' ' if unicodedata.category(c).startswith('C') else c for c in value).split())[:limit]
+def clean(value):
+    # Отличаем байт FF от буквального текста «\xff». Управляющие символы
+    # также выводим по байтам, чтобы в терминал не попали управляющие коды.
+    value = value.replace('\\', '\\\\')
+    if value.isprintable():
+        return value or '-'
+    return ''.join(c if c.isprintable() else
+                   ''.join('\\x%02x' % b for b in c.encode('utf-8', 'surrogateescape')) for c in value)
 quoted = rb'"((?:[^"\\]|\\.)*)"'
 pattern = re.compile(rb'^(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+' + quoted + rb'\s+([1-5][0-9]{2})\s+(?:[0-9]+|-)\s+' + quoted + rb'\s+' + quoted + rb'\s*$')
 months = {name: number for number, name in enumerate(('Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'), 1)}
@@ -5892,12 +5990,14 @@ def timestamp(value):
     zone = datetime.timezone(offset if sign == '+' else -offset)
     return datetime.datetime(int(year), months[month], int(day), int(hour), int(minute), int(second), tzinfo=zone)
 def text(value):
+    if b'\\' not in value:
+        return value.decode('utf-8', 'surrogateescape')
     def replace(match):
         if match.group(1):
             return bytes([int(match.group(1), 16)])
         char = match.group(2)
         return {b'n': b'\n', b'r': b'\r', b't': b'\t', b'b': b'\b', b'v': b'\v'}.get(char, char)
-    return re.sub(rb'\\(?:x([0-9a-fA-F]{2})|(.))', replace, value).decode('utf-8', 'replace')
+    return re.sub(rb'\\(?:x([0-9a-fA-F]{2})|(.))', replace, value).decode('utf-8', 'surrogateescape')
 def parse(line):
     if len(line) > 65536:
         return None
@@ -5918,6 +6018,58 @@ def parse(line):
     except (ValueError, KeyError, UnicodeError):
         return None
     return address, label, moment, int(status), request, agent
+
+def request_parts(request):
+    # У ошибочных запросов встречаются лишние пробелы, в том числе внутри URL.
+    raw = text(request)
+    parts = raw.split(None, 1)
+    if len(parts) != 2:
+        return '-', clean(raw)
+    method, target = parts
+    fields = target.rsplit(None, 1)
+    if len(fields) == 2 and re.fullmatch(r'HTTP/[0-9]+(?:\.[0-9]+)?', fields[1]):
+        target = fields[0]
+    return clean(method), clean(target)
+
+def save_requests(handle, records):
+    # Apache может записать одновременно обслуженные запросы не по времени начала.
+    records.sort(key=lambda record: record[0])
+    zone = records[0][0].tzinfo
+    start = records[0][0].strftime('%d.%m.%Y %H:%M:%S')
+    groups = {key: collections.Counter() for key in ('errors', 'success', 'other3xx', 'info')}
+    last, agents = {}, collections.Counter()
+    indices = {'timeline': [], 'all_errors': []}
+    def write(data):
+        offset = handle.tell()
+        handle.write((json.dumps(data, ensure_ascii=False) + '\n').encode('utf-8'))
+        return offset
+    for i, (moment, status, request, agent) in enumerate(records):
+        records[i] = None  # Не держим исходные запросы в памяти вместе со сводкой.
+        method, target = request_parts(request)
+        agent = clean(text(agent))
+        stamp = moment.astimezone(zone).strftime('%d.%m.%Y %H:%M:%S')
+        group = 'errors' if status >= 400 else 'other3xx' if status >= 300 else 'success' if status >= 200 else 'info'
+        key = (status, method, target)
+        groups[group][key] += 1
+        last[key] = stamp
+        agents[agent] += 1
+        offset = write([stamp, status, method, target, agent])
+        indices['timeline'].append(offset)
+        if status >= 400:
+            indices['all_errors'].append(offset)
+    # В общей статистике оставляем только смещение карточки. В меню читаем одну
+    # страницу по индексу, даже если между двумя ошибками тысячи запросов.
+    detail = {'start': start, 'end': stamp, 'agents': agents.most_common(5), 'groups': {}, 'pages': {}}
+    for group, hits in groups.items():
+        if hits:
+            if group == 'other3xx' and all(key[0] in (301, 302, 303, 307, 308) for key in hits):
+                group = 'redirects'
+            detail['groups'][group] = [sum(hits.values()), len(hits),
+                                       [[*key, count, last[key]] for key, count in hits.most_common(30)]]
+    for mode, offsets in indices.items():
+        detail['pages'][mode] = [write(offsets[i:i+200]) for i in range(0, len(offsets), 200)]
+    return write(detail)
+
 try:
     lines, top = int(lines), int(top)
     if not 1 <= lines <= 200000 or not 1 <= top <= 200:
@@ -5970,22 +6122,23 @@ try:
         if end is None or moment > end:
             end, end_label = moment, label
     addresses = sorted(counts, key=lambda ip: (-counts[ip], ipaddress.ip_address(ip).version, int(ipaddress.ip_address(ip))))[:top]
-    urls = {ip: collections.Counter() for ip in addresses}
-    agents = {ip: collections.Counter() for ip in addresses}
+    records = {ip: [] for ip in addresses}
+    line_count = len(selected)
     for line in selected:
         record = parse(line)
-        if record is None or record[0] not in urls:
+        if record is None or record[0] not in records:
             continue
         address, label, moment, status, request, agent = record
-        parts = text(request).split(' ', 2)
-        target = parts[1] if len(parts) >= 2 else text(request)
-        urls[address][clean(target)] += 1
-        agents[address][clean(text(agent))] += 1
-    rows = [{'ip': ip, 'requests': counts[ip], 'share': round(100.0 * counts[ip] / parsed, 2),
-             'errors4': errors4[ip], 'errors5': errors5[ip],
-             'urls': urls[ip].most_common(5), 'agents': agents[ip].most_common(5)} for ip in addresses]
+        records[address].append((moment, status, request, agent))
+    del selected
+    rows = []
+    with open(output + '.requests', 'wb') as history:
+        for ip in addresses:
+            rows.append({'ip': ip, 'requests': counts[ip], 'share': round(100.0 * counts[ip] / parsed, 2),
+                         'errors4': errors4[ip], 'errors5': errors5[ip],
+                         'detail': save_requests(history, records.pop(ip))})
     result = {'site': site, 'log': path, 'requested_lines': lines, 'top': top,
-              'lines': len(selected), 'parsed': parsed, 'skipped': invalid, 'excluded': excluded,
+              'lines': line_count, 'parsed': parsed, 'skipped': invalid, 'excluded': excluded,
               'whitelist': whitelist,
               'unique': len(counts), 'period_start': start_label, 'period_end': end_label,
               'byte_limited': position > 0 and received >= byte_limit and newline_count < lines + 2, 'rows': rows}
@@ -6208,53 +6361,274 @@ PY
 }
 
 rish_fw_access_details() {
+  local source="$1" owners="$2" address="$3" mode="$4" page="$5" index="$6" columns="$7" height="$8"
   local -a messages=(
-    "requests=${MSG[common.requests]}" "errors=${MSG[common.errors]}"
-    "organization=${MSG[firewall.lookup.organization]}" "name=${MSG[firewall.lookup.name]}"
-    "country=${MSG[firewall.lookup.country]}" "prefix=${MSG[firewall.lookup.prefix]}"
-    "no_data=${MSG[common.no_data]}" "source=${MSG[common.source]}"
+    "requests=${MSG[common.requests]}" "errors=${MSG[common.errors]}" "source=${MSG[common.source]}"
     "partial=${MSG[firewall.access.partial]}" "special=${MSG[firewall.lookup.special]}"
-    "unavailable=${MSG[firewall.access.unavailable]}" "urls=${MSG[firewall.access.urls]}"
-    "agents=${MSG[firewall.access.agents]}"
+    "unavailable=${MSG[firewall.access.unavailable]}" "agents=${MSG[firewall.access.agents]}"
+    "success=${MSG[firewall.access.success]}" "redirects=${MSG[firewall.access.redirects]}"
+    "other3xx=${MSG[firewall.access.other3xx]}" "info=${MSG[firewall.access.info]}"
+    "shown=${MSG[firewall.access.shown]}"
+    "method=${MSG[firewall.access.method]}" "hits=${MSG[firewall.access.hits]}"
+    "last=${MSG[firewall.access.last]}" "time=${MSG[firewall.access.time]}"
+    "failed=${MSG[firewall.access.read_failed]}"
   )
-  python3 - "$1" "$2" "$3" "$RISH_FW_GREEN" "$RISH_FW_YELLOW" "$RISH_FW_RESET" "${messages[@]}" <<'PY'
-import json, sys
-source, ownership, address, green, yellow, reset, *messages = sys.argv[1:]
+  python3 - "$source" "$owners" "$address" "$mode" "$page" "$index" "$columns" "$height" \
+    "$RISH_FW_GREEN" "$RISH_FW_YELLOW" "$RISH_FW_RED" "$RISH_FW_RESET" "${messages[@]}" <<'PY'
+import json, sys, unicodedata
+(source, owners, address, mode, page, index, columns, height,
+ green, yellow, red, reset, *messages) = sys.argv[1:]
 msg = dict(item.split('=', 1) for item in messages)
-with open(source, encoding='utf-8') as handle:
-    stats = json.load(handle)
-with open(ownership, encoding='utf-8') as handle:
-    owners = json.load(handle)
-row = next(row for row in stats['rows'] if row['ip'] == address)
-item = owners.get(address, {})
-def value(text, available=True):
-    return '%s%s%s' % (green if available else yellow, text, reset)
-def field(label, text, available=True):
-    print('%s: %s' % (label, value(text, available)))
-field('IP', address)
-print('%s: %s (%s)' % (msg['requests'], value(row['requests']), value('%.2f%%' % row['share'])))
-print('%s: 4xx=%s · 5xx=%s' % (msg['errors'], value(row['errors4']), value(row['errors5'])))
-for key in ('organization', 'name', 'country', 'asn', 'prefix'):
-    field('ASN' if key == 'asn' else msg[key], item.get(key) or msg['no_data'], bool(item.get(key)))
-status = item.get('status')
+columns, height = int(columns), int(height)
+def value(text, color=green):
+    return '%s%s%s' % (color, text, reset)
+def clip(text, width):
+    # В таблицах и vertical_menu один символ должен занимать одну колонку.
+    # В полном запросе выводим URL и User-Agent без этих преобразований.
+    text = ''.join(ascii(c)[1:-1] if unicodedata.east_asian_width(c) in 'WF' or
+                   unicodedata.category(c) in ('Mn', 'Me') else c for c in text[:width+1])
+    return text if len(text) <= width else text[:max(0, width-1)] + '…'
+def code(status):
+    color = red if status >= 500 else yellow if status >= 400 else green if 200 <= status < 300 else ''
+    return value(status, color) if color else str(status)
+def read_at(offset):
+    history.seek(offset)
+    return json.loads(history.readline())
+
+try:
+    with open(source, encoding='utf-8') as handle:
+        row = next(item for item in json.load(handle)['rows'] if item['ip'] == address)
+    with open(source + '.requests', 'rb') as history:
+        detail = read_at(row['detail'])
+        if mode != 'card':
+            pages = detail['pages'][mode]
+            offsets = read_at(pages[int(page)])
+            if int(index) >= 0:
+                stamp, status, method, url, agent = read_at(offsets[int(index)])
+                print('IP: %s    %s    HTTP %s    %s' % (value(address), stamp, code(status), method))
+                print('\nURL\n%s\n\nUser-Agent\n%s\n' % (url, agent))
+                sys.exit(0)
+            events = [read_at(offset) for offset in offsets]
+    if mode == 'card':
+        with open(owners, encoding='utf-8') as handle:
+            owner = json.load(handle).get(address, {})
+except (OSError, ValueError, KeyError, IndexError, StopIteration) as error:
+    sys.exit(msg['failed'] % error)
+
+start, end = detail['start'], detail['end']
+same_day = start[:10] == end[:10]
+def clock(stamp):
+    return stamp[11:] if same_day else stamp
+errors = row['errors4'] + row['errors5']
+method_width = max(8, len(msg['method']))
+if mode != 'card':
+    print('%d %d' % (errors if mode == 'all_errors' else row['requests'], len(pages)))
+    time_width = 8 if same_day else 19
+    def line(stamp, status, method, target):
+        return clip('%-*s │ %4s │ %-*s │ %s' % (time_width, stamp, status, method_width,
+                                                 clip(method, method_width), target), columns - 9)
+    print(line(msg['time'], 'HTTP', msg['method'], 'URL'))
+    for stamp, status, method, target, agent in events:
+        print(line(clock(stamp), status, method, target))
+    sys.exit(0)
+
+# Первая строка служебная. По ней меню решает, нужен ли пункт «Все ошибки».
+print(errors)
+period = start if start == end else start + '–' + clock(end)
+print('IP: %s    %s' % (value(address), period))
+print('%s: %s (%.2f%%)    %s: %s (%.1f%%)    4xx=%s · 5xx=%s' % (
+    msg['requests'], value(row['requests']), row['share'], msg['errors'],
+    value(errors, yellow if errors else green), 100.0 * errors / row['requests'],
+    value(row['errors4'], yellow if row['errors4'] else green),
+    value(row['errors5'], red if row['errors5'] else green)))
+names = ' · '.join(owner[k] for k in ('organization', 'name') if owner.get(k))
+routing = ' · '.join(owner[k] for k in ('asn', 'country', 'prefix') if owner.get(k))
+network = [part for part in (names, routing) if part]
+if len(network) == 2 and len(names) + len(routing) + 3 < columns:
+    network = [' · '.join(network)]
+for part in network:
+    print(value(clip(part, columns-1)))
+status = owner.get('status')
 if status in ('ok', 'partial'):
-    print('%s: %s / %s%s' % (msg['source'], value('RIPEstat'), value('RIPE Database'),
-        ' (%s)' % value(msg['partial'], False) if status == 'partial' else ''))
+    print('%s: RIPEstat / RIPE Database%s' % (msg['source'],
+          ' (%s)' % value(msg['partial'], yellow) if status == 'partial' else ''))
 elif status == 'special':
     print(msg['special'])
 else:
-    print(msg['unavailable'])
-for key in ('urls', 'agents'):
-    print('\n%s:' % msg[key])
-    for text, count in row[key]:
-        print('  %s × %s' % (value(count), value(text)))
+    print(clip(msg['unavailable'], columns-1))
+
+groups = detail['groups']
+order = [key for key in ('errors', 'success', 'redirects', 'other3xx', 'info') if key in groups]
+# height уже учитывает место под меню. Для каждой группы оставляем хотя бы одну строку.
+space = height - 3 - len(network)
+agent_count = min(len(detail['agents']), max(1, min(5, space - 7 * len(order) - 1)))
+print(msg['agents'] + ':')
+for agent, count in detail['agents'][:agent_count]:
+    prefix = '  %d × ' % count
+    print(prefix + clip(agent, columns-1-len(prefix)))
+space -= 1 + agent_count
+compact = space < 5 * len(order)
+visible = dict.fromkeys(order, 1)
+remaining = space - (2 * len(order) + 1 if compact else 5 * len(order))
+# Две дополнительные строки ошибок на каждую строку других групп.
+priority = (['errors'] if errors else []) + order
+while remaining > 0:
+    before = remaining
+    for key in priority:
+        if remaining and visible[key] < len(groups[key][2]):
+            visible[key] += 1
+            remaining -= 1
+    if remaining == before:
+        break
+
+last_width = max(len(msg['last']), 8 if same_day else 19)
+def line(status, method, hits, stamp, url):
+    fields = ' │ %-*s │ %6s │ %-*s │ ' % (method_width, clip(method, method_width), hits, last_width, stamp)
+    http = ' ' + code(status) if isinstance(status, int) else status
+    return http + fields + clip(url, max(1, columns-5-len(fields)))
+header = line('HTTP', msg['method'], msg['hits'], msg['last'], 'URL')
+for key in order:
+    total, distinct, rows = groups[key]
+    title = '%s: %s' % (msg[key], value(total, yellow if key == 'errors' else green))
+    if visible[key] < distinct:
+        title += '  ·  ' + msg['shown'] % (visible[key], distinct)
+    if not compact:
+        print()
+    print(title)
+    if not compact or key == order[0]:
+        print(header)
+    if not compact:
+        print(''.join('┼' if c == '│' else '─' for c in header).ljust(columns-1, '─'))
+    for status, method, target, count, stamp in rows[:visible[key]]:
+        print(line(status, method, count, clock(stamp), target))
 PY
 }
 
+rish_fw_access_requests() {
+  local work="$1" address="$2" mode="$3" title="$4"
+  local columns height result total pages count page=0 choice selected=0
+  local -a rows labels actions
+  while true; do
+    columns=$(tput cols 2>/dev/null) || columns=80
+    height=$(tput lines 2>/dev/null) || height=24
+    clear
+    result=$(rish_fw_access_details "$work/stats.json" "$work/owners.json" "$address" "$mode" \
+      "$page" -1 "$columns" "$height") || { rish_fw_pause nomouse; return 1; }
+    mapfile -t rows <<<"$result"
+    IFS=' ' read -r total pages <<<"${rows[0]}"
+    labels=("${rows[@]:2}")
+    count=${#labels[@]}
+    actions=()
+    if ((page > 0)); then labels+=("${MSG[common.previous_page]}"); actions+=(prev); fi
+    if ((page + 1 < pages)); then labels+=("${MSG[common.next_page]}"); actions+=(next); fi
+    labels+=("${MSG[common.back]}"); actions+=(back)
+    printf '%s  %s%s%s    %s: %s' "$title" "$RISH_FW_GREEN" "$address" "$RISH_FW_RESET" "${MSG[common.entries]}" "$total"
+    if ((pages > 1)); then printf -- " · ${MSG[common.page_of]}" "$((page+1))" "$pages"; fi
+    printf '\n%s\n\n      %s\n' "${MSG[firewall.access.open_request]}" "${rows[1]}"
+    choice=0
+    vertical_menu current 2 "$((height > 7 ? height-7 : 1))" 25 "default=$selected" "${labels[@]}" || choice=$?
+    if ((choice < count)); then
+      selected=$choice
+      clear
+      rish_fw_access_details "$work/stats.json" "$work/owners.json" "$address" "$mode" \
+        "$page" "$choice" "$columns" "$height"
+      rish_fw_pause nomouse || true
+    else
+      case "${actions[choice-count]:-back}" in
+        prev) page=$((page-1)); selected=0 ;;
+        next) page=$((page+1)); selected=0 ;;
+        *) return 0 ;;
+      esac
+    fi
+  done
+}
+
+rish_fw_access_card() {
+  local work="$1" address="$2" target_var="$3" prefix label columns height result choice selected=0
+  local -a labels actions
+  printf -v "$target_var" '%s' ""
+  prefix=$(rish_fw_access_prefix "$work/owners.json" "$address") || prefix=""
+  while true; do
+    columns=$(tput cols 2>/dev/null) || columns=80
+    height=$(tput lines 2>/dev/null) || height=24
+    clear
+    result=$(rish_fw_access_details "$work/stats.json" "$work/owners.json" "$address" card \
+      0 -1 "$columns" "$((height-8))") || { rish_fw_pause nomouse; return 1; }
+    printf '%s\n' "${result#*$'\n'}"
+    labels=(); actions=()
+    if [[ "${result%%$'\n'*}" != 0 ]]; then
+      labels+=("${MSG[firewall.access.all_errors]}"); actions+=(all_errors)
+    fi
+    labels+=("${MSG[firewall.access.timeline]}"); actions+=(timeline)
+    printf -v label -- "${MSG[firewall.lookup.block_address]}" "$address"
+    labels+=("$label"); actions+=(address)
+    if [[ -n "$prefix" ]]; then
+      printf -v label -- "${MSG[firewall.lookup.block_network]}" "$prefix"
+      labels+=("$label"); actions+=(network)
+    fi
+    labels+=("${MSG[common.back]}"); actions+=(back)
+    choice=0
+    vertical_menu current 2 0 25 nomouse "default=$selected" "${labels[@]}" || choice=$?
+    case "${actions[choice]:-back}" in
+      all_errors|timeline)
+        selected=$choice
+        rish_fw_access_requests "$work" "$address" "${actions[choice]}" "${labels[choice]}" || return 1 ;;
+      address) printf -v "$target_var" '%s' "$address"; return 0 ;;
+      network) printf -v "$target_var" '%s' "$prefix"; return 0 ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+rish_fw_access_refresh() (
+  local work="$1" cache="$1/cache.json" bans_pid block_result status=0
+  # Кеш принадлежит RISH, общим для сайтов остаётся только справочник IP.
+  if [[ -n "${RISH_FW_STATE_DIR:-}" ]] &&
+      rish_fw_secure_path "$RISH_FW_STATE_DIR/ip-owners.json" 2>/dev/null &&
+      [[ ! -e "$RISH_FW_STATE_DIR/ip-owners.json" || -f "$RISH_FW_STATE_DIR/ip-owners.json" ]] &&
+      { [[ -d "$RISH_FW_STATE_DIR" ]] || install -d -m 700 -- "$RISH_FW_STATE_DIR"; }; then
+    cache="$RISH_FW_STATE_DIR/ip-owners.json"
+  fi
+
+  rm -f -- "$work/bans.json" "$work/block-status" || return 1
+  # Отдельная группа только для проверки блокировок. Вложенные оболочки
+  # и firewall-cmd остаются в ней, а запросы RIPE выполняются вне группы.
+  set -m
+  {
+    set +m
+    if TMPDIR="$work" rish_fw_collect_blocks "$work/blocks" "" "$work/bans.json"; then
+      printf 'true' >"$work/block-status"
+    else
+      printf 'false' >"$work/block-status"
+      exit 1
+    fi
+  } </dev/null 2>"$work/block-errors" &
+  bans_pid=$!
+  set +m
+  trap 'exit 130' INT TERM HUP
+  trap 'trap "" INT TERM HUP
+        kill -TERM -- "-$bans_pid" 2>/dev/null || true
+        wait "$bans_pid" 2>/dev/null || true' EXIT
+  rish_fw_ip_lookups "$work/stats.json" "$work/owners.json" "$cache" "$work/block-status" || status=$?
+  if ((status >= 128)); then return "$status"; fi
+  if wait "$bans_pid"; then
+    block_result="${RISH_FW_GREEN}${MSG[common.done]}${RISH_FW_RESET}"
+  else
+    rm -f -- "$work/bans.json"
+    block_result="${RISH_FW_YELLOW}${MSG[common.check_failed]}${RISH_FW_RESET}"
+  fi
+  trap - EXIT INT TERM HUP
+  # При попадании в кеш проверка блокировок часто заканчивается последней.
+  if [[ -t 1 && "$status" == 0 ]]; then
+    printf -- "\033[1A\r\033[K${MSG[firewall.access.block_progress]}\n" "$block_result"
+  fi
+  if [[ -s "$work/block-errors" ]]; then cat "$work/block-errors" >&2; fi
+  if ((status != 0)); then printf '{}\n' >"$work/owners.json"; fi
+)
+
 rish_fw_access_menu() (
   local work lines=20000 top=20 refresh=1 bans_refresh=1 columns height choice count new_lines new_top exported export_dir=/root
-  local address prefix detail_choice result label prompt
-  local -a detail_labels=() detail_targets=()
+  local address target result prompt
   [[ -n "$RISH_FW_SITE_NAME" && -n "$RISH_FW_SITE_LOG" ]] || return 1
   work=$(mktemp -d) || { rish_fw_error "${MSG[common.temp_dir_failed]}"; rish_fw_pause; return 1; }
   trap 'rm -rf -- "$work"' EXIT
@@ -6267,14 +6641,13 @@ rish_fw_access_menu() (
     if [[ "$refresh" == 1 ]]; then
       clear
       rish_fw_field "${MSG[firewall.access.title]}" "$RISH_FW_SITE_NAME"
-      printf -- "${MSG[firewall.access.reading]}\n" \
-        "${RISH_FW_GREEN}${lines}${RISH_FW_RESET}" "${RISH_FW_GREEN}${top}${RISH_FW_RESET}"
+      printf -- "${MSG[firewall.access.reading]}\n" "${RISH_FW_GREEN}${lines}${RISH_FW_RESET}"
       RISH_FW_WHITELIST_SOURCE="${work}/whitelist-current" rish_fw_access_stats "$RISH_FW_SITE_LOG" "$RISH_FW_SITE_NAME" "$lines" "$top" "${work}/stats.json" || { rish_fw_pause; return 1; }
       cp -- "${work}/whitelist-current" "${work}/whitelist-used" || return 1
-      rish_fw_ip_lookups "${work}/stats.json" "${work}/owners.json" "${work}/cache.json" || printf '{}\n' >"${work}/owners.json"
-      refresh=0; bans_refresh=1
-    fi
-    if [[ "$bans_refresh" == 1 ]]; then
+      if [[ -t 1 ]]; then printf '\033[1A\r\033[K'; fi
+      rish_fw_access_refresh "$work" || return $?
+      refresh=0; bans_refresh=0
+    elif [[ "$bans_refresh" == 1 ]]; then
       # Never keep a previous positive/negative result after a failed refresh.
       rm -f -- "${work}/bans.json"
       if ! rish_fw_collect_blocks "${work}/blocks" "" "${work}/bans.json"; then
@@ -6309,21 +6682,10 @@ rish_fw_access_menu() (
     fi
     if ((choice < count)); then
       address="${RISH_FW_ACCESS_IPS[$choice]}"
-      clear
-      rish_fw_access_details "${work}/stats.json" "${work}/owners.json" "$address"
-      printf -v label -- "${MSG[firewall.lookup.block_address]}" "$address"
-      detail_labels=("${MSG[common.back]}" "$label")
-      detail_targets=("" "$address")
-      prefix=$(rish_fw_access_prefix "${work}/owners.json" "$address") || prefix=""
-      if [[ -n "$prefix" ]]; then
-        printf -v label -- "${MSG[firewall.lookup.block_network]}" "$prefix"
-        detail_labels+=("$label"); detail_targets+=("$prefix")
-      fi
-      detail_choice=0
-      vertical_menu current 2 0 25 nomouse default=0 "${detail_labels[@]}" || detail_choice=$?
-      if ((detail_choice > 0 && detail_choice < ${#detail_targets[@]})); then
+      rish_fw_access_card "$work" "$address" target || continue
+      if [[ -n "$target" ]]; then
         result=0
-        rish_fw_block_menu "${detail_targets[$detail_choice]}" || result=$?
+        rish_fw_block_menu "$target" || result=$?
         bans_refresh=1
         if [[ "$result" != 2 ]]; then rish_fw_pause nomouse; fi
       fi
