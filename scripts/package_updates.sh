@@ -176,7 +176,27 @@ ReadServicesNeedingRestart() {
 }
 
 RestartPendingService() {
-  local service_name="$1"
+  local service_name="$1" fpm_binary
+
+  # Список needs-restarting общий для всех обновлений, в том числе после неудачного configtest.
+  case "$service_name" in
+    httpd.service)
+      if ! CheckApacheConfig; then
+        PrintMessage apache.restart.config_error
+        return 1
+      fi
+      ;;
+    php[0-9][0-9]-php-fpm.service|php-fpm.service)
+      fpm_binary=/usr/sbin/php-fpm
+      if [[ "$service_name" != php-fpm.service ]]; then
+        fpm_binary="/opt/remi/${service_name%-php-fpm.service}/root/usr/sbin/php-fpm"
+      fi
+      if ! "$fpm_binary" -t; then
+        PrintMessage common.fpm.invalid "${RED}${service_name}${WHITE}"
+        return 1
+      fi
+      ;;
+  esac
 
   PrintMessage packages.services.restarting "${YELLOW}${service_name}${WHITE}"
   if ! systemctl try-restart -- "$service_name"; then
@@ -311,7 +331,11 @@ ReportRebootRequired() {
       PrintMessage packages.reboot.no "$GREEN" "$WHITE"
       ;;
     required)
-      PrintMessage packages.reboot.yes "$YELLOW" "$WHITE" "${YELLOW}reboot${WHITE}"
+      if bash "${RISH_HOME}/rish_check.sh" --check-boot; then
+        PrintMessage packages.reboot.yes "$YELLOW" "$WHITE" "${YELLOW}reboot${WHITE}"
+      else
+        PrintMessage packages.reboot.unknown "$unknown"
+      fi
       ;;
     *)
       PrintMessage packages.reboot.diagnostics "${YELLOW}needs-restarting -r$WHITE" "$status"

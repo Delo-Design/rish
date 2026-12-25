@@ -485,6 +485,69 @@ AbortInstallerStep() {
   exit 1
 }
 
+ConfigureHttpdLogrotate() (
+  local file=/etc/logrotate.d/httpd pattern='/var/www/*/logs/*log'
+  local work temporary present output
+
+  work="$(mktemp -d "${file%/*}/.rish-httpd.XXXXXXXX")" || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  temporary="$work/httpd"
+  if [[ -e "$file" ]]; then
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    cp -p -- "$file" "$temporary" || return 1
+  else
+    : >"$temporary" || return 1
+  fi
+
+  # logrotate --debug может принять даже блок без закрывающей скобки.
+  # Проверяем путь как отдельное имя журнала, игнорируя комментарии и скрипты.
+  present="$(awk -v path="$pattern" '
+    $1 == "endscript" { script = 0; next }
+    script || /^[[:space:]]*#/ { next }
+    $1 ~ /^(pre|post)rotate$|^(first|last)action$|^preremove$/ { script = 1; next }
+    {
+      sub(/#.*/, "")
+      if ($1 ~ /^["\047\/]/) {
+        for (i = 1; i <= NF; i++) {
+          name = $i
+          sub(/\{.*/, "", name)
+          gsub(/^["\047]|["\047]$/, "", name)
+          if (name == path) pending = 1
+        }
+      }
+      if (pending && /\{/) opened = 1
+      if (opened && /\}/) { found = 1; pending = opened = 0 }
+    }
+    END { if (pending) exit 1; print found + 0 }
+  ' "$temporary")" || return 1
+
+  if ! grep -Eq '^[[:space:]]*daily([[:space:]]|$)' "$temporary"; then
+    sed -i 's/^\([[:space:]]*\)missingok[[:space:]]*$/\1missingok\n\1daily/' "$temporary" || return 1
+  fi
+  if [[ "$present" == 0 ]]; then
+    cat >>"$temporary" <<'EOF' || return 1
+
+/var/www/*/logs/*log {
+ missingok
+ daily
+ maxsize 50M
+ notifempty
+ sharedscripts
+ delaycompress
+ postrotate
+  /bin/systemctl reload httpd.service > /dev/null 2>/dev/null || true
+ endscript
+}
+EOF
+  fi
+  if cmp -s -- "$temporary" "$file"; then return 0; fi
+  if ! output="$(LC_ALL=C logrotate --debug "$temporary" 2>&1)"; then
+    printf '%s\n' "$output" >&2
+    return 1
+  fi
+  mv -fT -- "$temporary" "$file"
+)
+
 ConfigureServiceRestart() {
   local name="$1" unit="$2"
   local directory="/etc/systemd/system/$unit.service.d"
@@ -1056,31 +1119,19 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
 
   STEP=3100
   if ! check_step "$STEP"; then
-    sed -i "s/^#compress/compress/" /etc/logrotate.conf
-
-    if ! grep -q "daily" /etc/logrotate.d/httpd; then
-      sed -i "s/missingok/missingok\n    daily/" /etc/logrotate.d/httpd
+    if ! sed -i "s/^#compress/compress/" /etc/logrotate.conf; then
+      Up
+      printf -- "${MSG[common.write_failed]}\n" "${RED}/etc/logrotate.conf${WHITE}" >&2
+      AbortInstallerStep
     fi
-
-    if ! grep -Fq "/var/www/*/logs/*log" /etc/logrotate.d/httpd; then
-      if ! cat >>/etc/logrotate.d/httpd <<'EOF'
-/var/www/*/logs/*log {
- missingok
- daily
- maxsize 50M
- notifempty
- sharedscripts
- delaycompress
- postrotate
-  /bin/systemctl reload httpd.service > /dev/null 2>/dev/null || true
- endscript
-}
-EOF
-      then
-        Up
-        printf -- "${MSG[common.write_failed]}\n" "${RED}/etc/logrotate.d/httpd${WHITE}" >&2
-        AbortInstallerStep
-      fi
+    if ! ConfigureHttpdLogrotate; then
+      Up
+      printf '%s %s\n' "${MSG[common.logrotate.config_failed]}" "${RED}/etc/logrotate.d/httpd${WHITE}" >&2
+      AbortInstallerStep
+    fi
+    if ! _rish_system_logrotate_debug >/dev/null; then
+      Up
+      AbortInstallerStep
     fi
     mark_step_completed "$STEP"
   fi

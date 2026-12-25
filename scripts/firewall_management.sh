@@ -4923,7 +4923,7 @@ rish_fw_lists_menu() (
     clear
     rish_fw_field "${MSG[firewall.menu.lists]}" "$RISH_FW_LIST_TOTAL"
     printf '%s\n\n' "${MSG[common.actions_hint]}"
-    printf '       %s\n' "$RISH_FW_LIST_HEADER"
+    printf '         %s\n' "$RISH_FW_LIST_HEADER"
     choice=0
     vertical_menu current_noclear 2 "$height" 32 "default=$default" "${menu_labels[@]}" \
       "${MSG[firewall.lists.create]}" "${MSG[firewall.lists.all]}" "${MSG[common.back]}" || choice=$?
@@ -5020,7 +5020,7 @@ rish_fw_blocks_table() (
     fi
     printf '\n'
     [[ -z "$search" ]] || rish_fw_field "${MSG[common.search]}" "$search" "$RISH_FW_YELLOW"
-    printf '%s\n\n    %s\n' "${MSG[common.actions_hint]}" "$RISH_FW_TABLE_HEADER"
+    printf '%s\n\n      %s\n' "${MSG[common.actions_hint]}" "$RISH_FW_TABLE_HEADER"
     labels=("${RISH_FW_TABLE_LABELS[@]}" "${MSG[common.search]}"); actions=(search)
     if [[ "$scope" == all ]]; then labels+=("${MSG[common.filter]}"); actions+=(filter); fi
     if ((page > 0)); then labels+=("${MSG[common.previous_page]}"); actions+=(prev); fi
@@ -6297,7 +6297,7 @@ rish_fw_access_menu() (
     printf -- "${MSG[firewall.access.bans]}\n" "$RISH_FW_GREEN$RISH_FW_ZONE$RISH_FW_RESET" \
       "${MSG[firewall.access.permanent]}" "${MSG[firewall.access.temporary]}" "${MSG[firewall.access.unsaved]}"
     printf -- "${MSG[firewall.access.legend]}\n" "${MSG[firewall.access.unsaved]}"
-    printf '%s\n\n    %s\n' "${MSG[firewall.access.caution]}" "$RISH_FW_ACCESS_HEADER"
+    printf '%s\n\n      %s\n' "${MSG[firewall.access.caution]}" "$RISH_FW_ACCESS_HEADER"
     choice=0
     vertical_menu current_noclear 2 "$height" 30 "default=$((count > 0 ? 0 : 3))" "${RISH_FW_ACCESS_LABELS[@]}" \
       "${MSG[firewall.access.export]}" "${MSG[firewall.access.settings]}" "${MSG[common.refresh]}" "${MSG[common.back]}" || choice=$?

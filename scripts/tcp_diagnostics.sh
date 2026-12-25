@@ -589,7 +589,7 @@ rish_tcp_main() {
         block)
           clear
           printf '\n  %s\n  %s\n\n' "${MSG[tcp.block.title]}" "${MSG[tcp.block.prompt]}"
-          printf '    %s\n' "$peer_header"
+          printf '      %s\n' "$peer_header"
           choice=0
           vertical_menu current 2 10 20 "default=${#peer_labels[@]}" "${peer_labels[@]}" "${MSG[common.exit]}" || choice=$?
           ((choice < ${#peer_addresses[@]})) || return 0

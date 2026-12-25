@@ -36,7 +36,6 @@ declare -A REFERENCED_POOLS=()
 declare -A REFERENCED_POOL_FILES=()
 declare -A PHP_FPM_RESTART_REQUIRED=()
 APACHE_RESTART_REQUIRED=0
-KERNEL_REBOOT_REQUIRED=0
 
 usage() {
   printf '%s\n' "${MSG[common.usage]}"
@@ -1421,26 +1420,12 @@ print_kernel_default_fix_hint() {
   log
   log_msg check.kernel.set_default
   log "  ${YELLOW}grubby --set-default $1${WHITE}"
-  log "  ${YELLOW}reboot${WHITE}"
-  log
-  log_msg check.kernel.verify
-  log "  ${YELLOW}uname -r${WHITE}"
 }
 
 print_kernel_saved_entry_fix_hint() {
   log
   log_msg check.kernel.set_saved
   log "  ${YELLOW}grub2-set-default '$1'${WHITE}"
-  log "  ${YELLOW}reboot${WHITE}"
-  log
-  log_msg check.kernel.verify
-  log "  ${YELLOW}uname -r${WHITE}"
-}
-
-print_kernel_selected() {
-  log
-  log_msg check.kernel.selected "$GREEN" "$WHITE"
-  log_msg common.reboot_manually "${YELLOW}reboot${WHITE}"
 }
 
 confirm_kernel_change() {
@@ -1449,41 +1434,40 @@ confirm_kernel_change() {
   log_msg common.command_to_run
   log "  $YELLOW$3$WHITE"
   log
-  log_msg common.reboot_manually "${YELLOW}reboot${WHITE}"
   vertical_menu current 2 0 13 "${MSG[common.yes]}" "${MSG[common.no]}"
 }
 
 ensure_kernel_saved_entry() {
   local latest_kernel="$1"
   local latest_kernel_path="$2"
-  local latest_kernel_id
-  local saved_entry
-  local grub_default
+  local latest_kernel_id saved_entry next_entry grub_default grub_environment kernel_info
 
-  if ! command -v grub2-editenv >/dev/null 2>&1 || ! command -v grub2-set-default >/dev/null 2>&1; then
-    print_kernel_selected
-    return 0
+  grub_default="$(awk -F= '$1 ~ /^[[:space:]]*GRUB_DEFAULT[[:space:]]*$/ {
+    sub(/[[:space:]]+#.*/, "", $2)
+    gsub(/^[[:space:]"\047]+|[[:space:]"\047]+$/, "", $2)
+    value = $2
+  } END { print value }' /etc/default/grub 2>/dev/null)" || return 1
+  grub_environment="$(grub2-editenv - list 2>/dev/null)" || return 1
+  next_entry="$(sed -n 's/^next_entry=//p' <<< "$grub_environment")"
+  if [[ "$grub_default" != saved && -z "$next_entry" ]]; then return 0; fi
+
+  kernel_info="$(grubby --info="$latest_kernel_path" 2>/dev/null)" || return 1
+  latest_kernel_id="$(awk -F= '$1 == "id" {gsub(/^"|"$/, "", $2); print $2; exit}' <<< "$kernel_info")"
+  [[ -n "$latest_kernel_id" ]] || return 1
+  # Разовая запись имеет приоритет над сохранённым выбором GRUB.
+  if [[ -n "$next_entry" && "$next_entry" != "$latest_kernel_id" ]]; then
+    log "  next_entry=$YELLOW$next_entry$WHITE"
+    return 1
   fi
+  [[ "$grub_default" == saved ]] || return 0
+  saved_entry="$(sed -n 's/^saved_entry=//p' <<< "$grub_environment")"
+  if [[ "$saved_entry" == "$latest_kernel_id" ]]; then return 0; fi
 
-  grub_default="$(awk -F= '{key=$1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)} key == "GRUB_DEFAULT" {value=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); gsub(/^"|"$/, "", value); print value; exit}' /etc/default/grub 2>/dev/null)"
-  if [[ "$grub_default" != "saved" ]]; then
-    print_kernel_selected
-    return 0
-  fi
-
-  latest_kernel_id="$(grubby --info="$latest_kernel_path" 2>/dev/null | awk -F= '$1 == "id" {gsub(/^"|"$/, "", $2); print $2; exit}')"
-  saved_entry="$(grub2-editenv list 2>/dev/null | awk -F= '$1 == "saved_entry" {print $2; exit}')"
-
-  if [[ -z "$latest_kernel_id" || "$saved_entry" == "$latest_kernel_id" ]]; then
-    print_kernel_selected
-    return 0
-  fi
-
-  if [[ "$MODE" != "fix" ]]; then
+  if [[ "$MODE" != "fix" ]] || ! command -v grub2-set-default >/dev/null 2>&1; then
     log
     log_msg check.kernel.saved_mismatch "${YELLOW}grubby$WHITE" "${YELLOW}saved_entry$WHITE"
     print_kernel_saved_entry_fix_hint "$latest_kernel_id"
-    return 0
+    return 1
   fi
 
   if [[ "$ASSUME_YES" -ne 1 ]] && ! confirm_kernel_change check.kernel.confirm_saved "$latest_kernel" "grub2-set-default '$latest_kernel_id'"; then
@@ -1492,9 +1476,10 @@ ensure_kernel_saved_entry() {
     return 1
   fi
 
-  if grub2-set-default "$latest_kernel_id"; then
+  if grub2-set-default "$latest_kernel_id" &&
+    grub_environment="$(grub2-editenv - list 2>/dev/null)" &&
+    grep -Fxq "saved_entry=$latest_kernel_id" <<< "$grub_environment"; then
     log_msg check.kernel.saved "${GREEN}saved_entry$WHITE"
-    log_msg common.reboot_manually "${YELLOW}reboot${WHITE}"
     return 0
   fi
 
@@ -1524,7 +1509,7 @@ fix_kernel_default() {
     return 1
   fi
 
-  current_default_kernel="$(grubby --default-kernel 2>/dev/null)"
+  current_default_kernel="$(grubby --default-kernel 2>/dev/null)" || return 1
   if [[ "$current_default_kernel" == "$latest_kernel_path" ]]; then
     ensure_kernel_saved_entry "$latest_kernel" "$latest_kernel_path"
     return $?
@@ -1532,7 +1517,7 @@ fix_kernel_default() {
 
   if [[ "$MODE" != "fix" ]]; then
     print_kernel_default_fix_hint "$latest_kernel_path"
-    return 0
+    return 1
   fi
 
   if [[ "$ASSUME_YES" -ne 1 ]] && ! confirm_kernel_change check.kernel.confirm_default "$latest_kernel" "grubby --set-default $latest_kernel_path"; then
@@ -1541,7 +1526,9 @@ fix_kernel_default() {
     return 1
   fi
 
-  if grubby --set-default "$latest_kernel_path"; then
+  if grubby --set-default "$latest_kernel_path" &&
+    current_default_kernel="$(grubby --default-kernel 2>/dev/null)" &&
+    [[ "$current_default_kernel" == "$latest_kernel_path" ]]; then
     ensure_kernel_saved_entry "$latest_kernel" "$latest_kernel_path"
     return $?
   fi
@@ -1551,48 +1538,85 @@ fix_kernel_default() {
   return 1
 }
 
+latest_installed_kernel() {
+  local installed
+  installed="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null)" || return 1
+  [[ -n "$installed" ]] || return 1
+  sort -V <<< "$installed" | tail -n 1
+}
+
+# 0 — перезагрузка не нужна, 1 — нужна, 2 — ответ DNF недостоверен.
+check_dnf_reboot_status() (
+  local diagnostics output status=0
+  local yes='Reboot is required to fully utilize these updates.'
+  local no='Reboot should not be necessary.'
+
+  diagnostics="$(mktemp /tmp/rish-reboot-check.XXXXXX)" || return 2
+  trap 'rm -f -- "$diagnostics"' EXIT
+  output="$(LC_ALL=C LANGUAGE=C needs-restarting -r 2>"$diagnostics")" || status=$?
+  [[ ! -s "$diagnostics" ]] || return 2
+  # При ошибках DNF тоже возвращает 1. Проверяем код вместе с текстом ответа.
+  if ((status == 0)) && grep -Fxq "$no" <<< "$output" && ! grep -Fxq "$yes" <<< "$output"; then
+    return 0
+  fi
+  if ((status == 1)) && grep -Fxq "$yes" <<< "$output" && ! grep -Fxq "$no" <<< "$output"; then
+    return 1
+  fi
+  return 2
+)
+
 check_reboot_required() {
-  local reboot_status current_kernel latest_kernel latest_kernel_path
+  local current_kernel latest_kernel latest_kernel_path
+  local result=unknown reboot_status=0
 
-  if command -v rpm >/dev/null 2>&1; then
-    printf '%s: ' "${MSG[check.kernel.running]}"
-    current_kernel="$(uname -r 2>/dev/null)"
-    latest_kernel="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null | sort -V | tail -n 1)"
-    latest_kernel_path="/boot/vmlinuz-${latest_kernel}"
+  printf '%s: ' "${MSG[check.kernel.running]}"
+  if ! current_kernel="$(uname -r 2>/dev/null)" ||
+    ! latest_kernel="$(latest_installed_kernel)" ||
+    [[ -z "$current_kernel" || -z "$latest_kernel" ]]; then
+    log "$YELLOW${MSG[common.undetermined]}$WHITE"
+    return 0
+  fi
+  latest_kernel_path="/boot/vmlinuz-${latest_kernel}"
 
-    if [[ -n "$current_kernel" && -n "$latest_kernel" ]]; then
-      if [[ "$current_kernel" == "$latest_kernel" ]]; then
-        log_msg check.kernel.current "$GREEN" "$WHITE" "$YELLOW$current_kernel$WHITE"
-      else
-        log_msg check.kernel.versions "$YELLOW$current_kernel$WHITE" "$YELLOW$latest_kernel$WHITE"
-        KERNEL_REBOOT_REQUIRED=1
-        fix_kernel_default "$latest_kernel" "$latest_kernel_path"
-      fi
+  if [[ "$current_kernel" != "$latest_kernel" ]]; then
+    log_msg check.kernel.versions "$YELLOW$current_kernel$WHITE" "$YELLOW$latest_kernel$WHITE"
+    if fix_kernel_default "$latest_kernel" "$latest_kernel_path"; then
+      log_msg check.kernel.selected "$GREEN" "$WHITE"
+      result=kernel
+    fi
+  else
+    log_msg check.kernel.current "$GREEN" "$WHITE" "$YELLOW$current_kernel$WHITE"
+    if command -v needs-restarting >/dev/null 2>&1; then
+      check_dnf_reboot_status || reboot_status=$?
+      case "$reboot_status" in
+        0) result=no ;;
+        1)
+          # Обновление пакетов само по себе не должно менять настройки загрузчика.
+          if MODE=check fix_kernel_default "$latest_kernel" "$latest_kernel_path"; then result=yes; fi
+          ;;
+        *) result=failed ;;
+      esac
     else
-      log "$YELLOW${MSG[common.undetermined]}$WHITE"
+      result=missing
     fi
   fi
 
   printf '%s: ' "${MSG[check.kernel.reboot_check]}"
-  if [[ "$KERNEL_REBOOT_REQUIRED" -eq 1 ]]; then
-    log_msg check.kernel.reboot_latest "$YELLOW" "$WHITE" "${YELLOW}reboot${WHITE}"
-    return 0
-  fi
-
-  if command -v needs-restarting >/dev/null 2>&1; then
-    needs-restarting -r >/dev/null 2>&1
-    reboot_status=$?
-    case "$reboot_status" in
-      0) log_msg check.kernel.no_reboot "$GREEN" "$WHITE" ;;
-      1)
-        log "$YELLOW${MSG[common.reboot_required]}$WHITE"
-        log_msg common.reboot_manually "${YELLOW}reboot${WHITE}"
-        ;;
-      *) log_msg check.kernel.test_failed "${YELLOW}needs-restarting -r$WHITE" ;;
-    esac
-  else
-    log_msg check.kernel.test_missing "${YELLOW}needs-restarting$WHITE"
-  fi
+  case "$result" in
+    kernel)
+      log_msg check.kernel.reboot_latest "$YELLOW" "$WHITE" "${YELLOW}reboot${WHITE}"
+      log_msg check.kernel.verify
+      log "  ${YELLOW}uname -r${WHITE}"
+      ;;
+    yes)
+      log "$YELLOW${MSG[common.reboot_required]}$WHITE"
+      log_msg common.reboot_manually "${YELLOW}reboot${WHITE}"
+      ;;
+    no) log_msg check.kernel.no_reboot "$GREEN" "$WHITE" ;;
+    missing) log_msg check.kernel.test_missing "${YELLOW}needs-restarting$WHITE" ;;
+    failed) log_msg check.kernel.test_failed "${YELLOW}needs-restarting -r$WHITE" ;;
+    *) log "$YELLOW${MSG[common.undetermined]}$WHITE" ;;
+  esac
 }
 
 collect_issues() {
@@ -1932,6 +1956,13 @@ for section in common server_management php_install certs rish_check; do
 done
 
 case "${1:-}" in
+  --check-boot)
+    # Только проверка перед рекомендацией reboot в меню обновлений.
+    [[ $# == 1 ]] || exit 2
+    latest_kernel="$(latest_installed_kernel)" && [[ -n "$latest_kernel" ]] || exit 1
+    fix_kernel_default "$latest_kernel" "/boot/vmlinuz-${latest_kernel}"
+    exit $?
+    ;;
   "")
     MODE="check"
     ;;
