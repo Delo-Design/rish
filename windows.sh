@@ -399,9 +399,10 @@ function vertical_menu {
   fi
   item_index=$((default_selected_index))
 
+  # Внутри выделения оставляем хотя бы один пробел после самого длинного пункта.
   for el in "${menu_items[@]}"; do
-    if ((${MaxWindowWidth} < ${#el})); then
-      MaxWindowWidth=${#el}
+    if ((MaxWindowWidth < ${#el} + 1)); then
+      MaxWindowWidth=$((${#el} + 1))
     fi
   done
   ((MaxWindowWidth = ${MaxWindowWidth} + 2))
@@ -410,6 +411,10 @@ function vertical_menu {
 
   if [[ ${ms[1]} == "center" ]]; then
     ((left_x = (${columns} - ${MaxWindowWidth} - 6) / 2))
+  fi
+  # Если из-за отступа рамка вышла за край на одну колонку, берём её слева.
+  if ((left_x > 1 && left_x + MaxWindowWidth + 4 == columns + 1)); then
+    left_x=$((left_x - 1))
   fi
   hotkey_x=$(((left_x > 0 ? left_x : 1) + 2))
   label_x=$((hotkey_x + 2))
