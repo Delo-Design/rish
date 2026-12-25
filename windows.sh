@@ -42,12 +42,6 @@ clear_input_buffer() {
   while IFS= read -rsn1 -t 0.01 dummy 2>/dev/null; do :; done
 }
 
-drain_input_tail() {
-  # Слить хвост неизвестной escape-последовательности, чтобы он не "протек" в UI.
-  local dummy
-  while IFS= read -rsn1 -t 0.001 dummy 2>/dev/null; do :; done
-}
-
 vertical_menu_cleanup() {
   mouse_tracking_off
   cursor_blink_on
@@ -120,85 +114,106 @@ repl() {
     printf -v out "%*s" "$count" ""
     printf "%s" "${out// /$char}"
 }
-key_input() {
-    local result_var="$1"
-    local key=""
-    local c1=""
-    local c2=""
-    local c=""
+
+# ESC уже прочитан. Только перед первым символом отличаем одиночный Esc
+# от начала последовательности. Дальше пауза в потоке не завершает ввод.
+vertical_menu_read_escape() {
+    local result_var="$1" seq c i in_paste=0
     local esc=$'\e'
-    local mouse_sequence=""
-    local mouse_button
-    local mouse_x
-    local mouse_y
-    local mouse_action
-    local mouse_wheel_ms
 
-    IFS= read -rsn1 key 2>/dev/null || true
+    while true; do
+        IFS= read -rsn1 -t 0.008 seq 2>/dev/null || return 1
+        case "$seq" in
+            "$esc") continue ;;
+            '['|O)
+                # CSI и SS3 заканчиваются байтом 0x40–0x7e. Длинный хвост
+                # дочитываем без накопления, чтобы цифры не попали в меню.
+                while true; do
+                    IFS= read -rsN1 c 2>/dev/null || return 1
+                    [[ "$c" == "$esc" ]] && continue 2
+                    if ((${#seq} < 32)); then seq+="$c"; fi
+                    [[ "$c" == [@-~] ]] && break
+                done
+                ;;
+        esac
 
-    if [[ "$key" == "$esc" ]]; then
-        # Одиночный ESC: продолжения нет.
-        if ! IFS= read -rsn1 -t 0.008 c1 2>/dev/null; then
-            printf -v "$result_var" "%s" "esc"
-            return
+        # Внутри bracketed paste могут быть свои ESC-команды, например цвета.
+        # До маркера конца вставки не передаём меню ни команды, ни текст.
+        if [[ "$seq" == '[200~' ]]; then in_paste=1; fi
+        if ((in_paste)) && [[ "$seq" != '[201~' ]]; then
+            while true; do
+                IFS= read -rsN1 c 2>/dev/null || return 1
+                [[ "$c" == "$esc" ]] && continue 2
+            done
         fi
 
-        # Поддерживаем стрелки вверх/вниз и SGR-события мыши.
-        if [[ "$c1" == "[" || "$c1" == "O" ]]; then
-            if IFS= read -rsn1 -t 0.008 c2 2>/dev/null; then
-                case "$c2" in
-                    A) printf -v "$result_var" "%s" "up"; return ;;
-                    B) printf -v "$result_var" "%s" "down"; return ;;
-                    "<")
-                        while IFS= read -rsn1 -t 0.008 c 2>/dev/null; do
-                            if [[ "$c" == "M" || "$c" == "m" ]]; then
-                                mouse_action="$c"
-                                break
-                            fi
-                            mouse_sequence+="$c"
-                            ((${#mouse_sequence} < 32)) || break
-                        done
-                        IFS=';' read -r mouse_button mouse_x mouse_y <<< "$mouse_sequence"
-                        if [[ "$mouse_button" =~ ^[0-9]+$ && "$mouse_x" =~ ^[0-9]+$ && "$mouse_y" =~ ^[0-9]+$ ]]; then
-                            if ((mouse_button & 64)); then
-                                mouse_wheel_ms=$(get_time_ms)
-                                if ((mouse_wheel_ms > 0 &&
-                                     mouse_wheel_ms - VERTICAL_MENU_LAST_WHEEL_MS < 30)); then
-                                    printf -v "$result_var" "%s" "other:mouse_wheel_ignored"
-                                    return
-                                fi
-                                VERTICAL_MENU_LAST_WHEEL_MS=$mouse_wheel_ms
-                                case $((mouse_button & 3)) in
-                                    0) printf -v "$result_var" "%s" "up"; return ;;
-                                    1) printf -v "$result_var" "%s" "down"; return ;;
-                                esac
-                            fi
-                            if [[ "$mouse_action" == "m" ]] && (( (mouse_button & 3) == 0 )); then
-                                printf -v "$result_var" "%s" "mouse_click:${mouse_x}:${mouse_y}"
-                                return
-                            fi
-                            printf -v "$result_var" "%s" "other:mouse_ignored"
-                            return
-                        fi
-                        ;;
-                esac
-            fi
-        fi
-
-        # Неизвестный ESC-ввод: сливаем хвост, чтобы избежать артефактов.
-        drain_input_tail
-        printf -v "$result_var" "%s" "other:${esc}${c1}${c2}"
-        return
-    fi
-
-    if [[ -z "$key" ]]; then
-        printf -v "$result_var" "%s" "enter"
-    else
-        printf -v "$result_var" "%s" "other:$key"
-    fi
+        case "$seq" in
+            '[M')
+                # Старый формат мыши X10 содержит ещё три символа после M.
+                for ((i = 0; i < 3; i++)); do
+                    IFS= read -rsN1 c 2>/dev/null || return 1
+                    [[ "$c" == "$esc" ]] && continue 2
+                done
+                ;;
+            ']'|P|X|'^'|'_')
+                # Строковые команды терминала.
+                # Следующий ESC начинает маркер конца или новую команду.
+                while true; do
+                    IFS= read -rsN1 c 2>/dev/null || return 1
+                    [[ "$c" == "$esc" ]] && continue 2
+                    [[ "$seq" == ']' && "$c" == $'\a' ]] && break
+                done
+                ;;
+        esac
+        printf -v "$result_var" '%s' "$seq"
+        return 0
+    done
 }
 
+key_input() {
+    local result_var="$1" key sequence
+    local mouse_pattern='^\[<([0-9]{1,3});([1-9][0-9]{0,4});([1-9][0-9]{0,4})([Mm])$'
+    local mouse_button mouse_x mouse_y mouse_action mouse_wheel_ms
 
+    if ! IFS= read -rsn1 key 2>/dev/null; then
+        printf -v "$result_var" '%s' "esc"
+    elif [[ -z "$key" ]]; then
+        printf -v "$result_var" '%s' "enter"
+    elif [[ "$key" != $'\e' ]]; then
+        printf -v "$result_var" '%s' "other:$key"
+    elif ! vertical_menu_read_escape sequence; then
+        printf -v "$result_var" '%s' "esc"
+    else
+        case "$sequence" in
+            '[A'|OA) printf -v "$result_var" '%s' "up"; return ;;
+            '[B'|OB) printf -v "$result_var" '%s' "down"; return ;;
+        esac
+
+        # Только полное SGR-событие с тремя числовыми параметрами.
+        printf -v "$result_var" '%s' "other:ignored"
+        [[ "$sequence" =~ $mouse_pattern ]] || return 0
+        # Убираем флаги Shift, Alt и Ctrl при определении кнопки.
+        mouse_button=$((10#${BASH_REMATCH[1]} & ~(4 | 8 | 16)))
+        mouse_x=${BASH_REMATCH[2]}
+        mouse_y=${BASH_REMATCH[3]}
+        mouse_action=${BASH_REMATCH[4]}
+
+        if ((mouse_button == 64 || mouse_button == 65)) && [ "$mouse_action" = M ]; then
+            mouse_wheel_ms=$(get_time_ms)
+            if ((mouse_wheel_ms > 0 &&
+                 mouse_wheel_ms - VERTICAL_MENU_LAST_WHEEL_MS < 30)); then
+                return 0
+            fi
+            VERTICAL_MENU_LAST_WHEEL_MS=$mouse_wheel_ms
+            case "$mouse_button" in
+                64) printf -v "$result_var" '%s' "up" ;;
+                65) printf -v "$result_var" '%s' "down" ;;
+            esac
+        elif ((mouse_button == 0)) && [ "$mouse_action" = m ]; then
+            printf -v "$result_var" '%s' "mouse_click:${mouse_x}:${mouse_y}"
+        fi
+    fi
+}
 
 function refresh_window {
 # формат вызова
@@ -256,23 +271,31 @@ print_vertical_menu_right_border() {
   fi
 }
 
-print_vertical_menu_selected_row() {
-  local top_y="$1"
-  local left_x="$2"
-  local selected="$3"
-  local height="$4"
-  local MaxWindowWidth="$5"
-  local shift_y="$6"
-  local menu_item="$7"
-  local item_count="$8"
+# При смене выделения не затрагиваем столбец подсказок и рамку.
+print_vertical_menu_label() {
+  local y="$1" x="$2" width="$3" label="$4" highlight="$5"
 
-  cursor_to $(($top_y + $selected + 1)) $(($left_x))
-  printf "│ "
-  print_selected_on
-  printf ' %s' "$menu_item"
-  repl " " $(($MaxWindowWidth - ${#menu_item}))
-  print_selected_off
-  print_vertical_menu_right_border "$selected" "$height" "$shift_y" "$item_count"
+  cursor_to "$y" "$x"
+  if ((highlight)); then print_selected_on; fi
+  printf ' %s' "$label"
+  repl " " "$((width - ${#label}))"
+  if ((highlight)); then print_selected_off; fi
+}
+
+print_vertical_menu_hotkeys() {
+  local top_y="$1" x="$2" height="$3" shift_y="$4" hotkeys="$5" show="$6"
+  local row key
+
+  for ((row = 0; row < height && shift_y + row < ${#hotkeys}; row++)); do
+    key="${hotkeys:shift_y+row:1}"
+    [[ "$key" != " " ]] || continue
+    cursor_to "$((top_y + row + 1))" "$x"
+    if ((show)); then
+      printf '\033[33m%s\033[39m' "$key"
+    else
+      printf " "
+    fi
+  done
 }
 
 function vertical_menu {
@@ -290,6 +313,7 @@ function vertical_menu {
   # этот пункт меню будет выбранным при выводе меню
   # если среди аргументов встречается слово nomouse, то меню не включает mouse tracking
   # это оставляет колесо мыши для прокрутки терминального scrollback
+  # Клавиши 1–9, a–z сразу выбирают пункт. В меню от трёх пунктов 0 выбирает последний.
   # vertical_menu y x height width  "default=2" "First Item" "Second Item" "Third Item"
   local MaxWindowWidth
   local left_x
@@ -316,6 +340,11 @@ function vertical_menu {
   local previous_hup_trap
   local selected
   local previous_selected
+  local previous_shift_y=-1
+  local item_index item_count
+  local hotkeys="123456789abcdefghijklmnopqrstuvwxyz"
+  local hotkey_x label_x key key_prefix
+  local activate=0
   local mouse_tracking_enabled=1
   local previous_mouse_tracking_enabled=$VERTICAL_MENU_MOUSE_TRACKING_ENABLED
   size=$(stty size)
@@ -337,8 +366,16 @@ function vertical_menu {
 
   ms=("${new_menu_items[@]:0:4}")
   menu_items=("${new_menu_items[@]:4}")
-  if ((${#menu_items[@]} == 0)); then
+  item_count=${#menu_items[@]}
+  if ((item_count == 0)); then
     return 255
+  fi
+  # Позиция клавиши в строке совпадает с индексом пункта. После z оставляем
+  # пробелы до последнего пункта. Индексы выше 254 нельзя вернуть через $? (255 — Esc).
+  if ((item_count >= 3 && item_count <= 255)); then
+    printf -v hotkeys '%-*s0' "$((item_count - 1))" "${hotkeys:0:item_count-1}"
+  else
+    hotkeys="${hotkeys:0:item_count}"
   fi
   left_x=${ms[1]}
   top_y=${ms[0]}
@@ -346,15 +383,9 @@ function vertical_menu {
   clear_input_buffer
   current_y=$(get_cursor_row)
 
-  if ((${ms[2]} == 0)); then
-    height=${#menu_items[@]}
-  else
-    # если требуемая высота больше чем количество пунктов меню, уменьшаем ее
-    if ((${ms[2]} > ${#menu_items[@]})); then
-      height=${#menu_items[@]}
-    else
-      height=${ms[2]}
-    fi
+  height=${ms[2]}
+  if ((height == 0 || height > item_count)); then
+    height=$item_count
   fi
 
   max_visible_height=$((lines - 2))
@@ -365,16 +396,10 @@ function vertical_menu {
     height=$max_visible_height
   fi
 
-  if [[ ! "$default_selected_index" =~ ^[0-9]+$ ]] || ((default_selected_index >= ${#menu_items[@]})); then
+  if [[ ! "$default_selected_index" =~ ^[0-9]+$ ]] || ((default_selected_index >= item_count)); then
     default_selected_index=0
   fi
-  if ((default_selected_index >= height)); then
-    shift_y=$((default_selected_index - height + 1))
-    selected=$((height - 1))
-  else
-    selected=${default_selected_index}
-  fi
-  previous_selected=${selected}
+  item_index=$((default_selected_index))
 
   #find the width of the window
   for el in "${menu_items[@]}"; do
@@ -387,6 +412,8 @@ function vertical_menu {
   if [[ ${ms[1]} == "center" ]]; then
     ((left_x = (${columns} - ${MaxWindowWidth} - 6) / 2))
   fi
+  hotkey_x=$(((left_x > 0 ? left_x : 1) + 1))
+  label_x=$((hotkey_x + 1))
   if [[ ${ms[0]} == "center" ]]; then
     ((top_y = (${lines} - ${height} - 2) / 2))
   fi
@@ -424,7 +451,6 @@ function vertical_menu {
     mouse_tracking_on
   fi
   cursor_blink_off
-  refresh_window ${top_y} ${left_x} ${height} ${MaxWindowWidth} ${shift_y} "${menu_items[@]}"
 
   # Сохраняем геометрию окна для последующего позиционирования
   VERTICAL_MENU_LAST_WIDTH=${MaxWindowWidth}
@@ -435,14 +461,28 @@ function vertical_menu {
   VERTICAL_MENU_LAST_RIGHT_X=$((left_x + VERTICAL_MENU_LAST_OUTER_WIDTH - 1))
 
   while true; do
-    # print options by overwriting the last lines
+    # item_index — номер во всём списке, selected — строка в видимой части.
+    if ((item_index < shift_y)); then
+      shift_y=$item_index
+    elif ((item_index >= shift_y + height)); then
+      shift_y=$((item_index - height + 1))
+    fi
+    selected=$((item_index - shift_y))
 
-    cursor_to $(($top_y + $previous_selected + 1)) $(($left_x))
-    print_option "│  ${menu_items[$previous_selected + ${shift_y}]}"
-    repl " " $(($MaxWindowWidth - ${#menu_items[$previous_selected + ${shift_y}]} - 1))
-    print_vertical_menu_right_border "$previous_selected" "$height" "$shift_y" "${#menu_items[@]}"
+    if ((shift_y != previous_shift_y)); then
+      refresh_window "$top_y" "$left_x" "$height" "$MaxWindowWidth" "$shift_y" "${menu_items[@]}"
+      print_vertical_menu_hotkeys "$top_y" "$hotkey_x" "$height" "$shift_y" "$hotkeys" 1
+    elif ((previous_selected != selected)); then
+      print_vertical_menu_label "$((top_y + previous_selected + 1))" "$label_x" "$MaxWindowWidth" "${menu_items[shift_y + previous_selected]}" 0
+    fi
+    print_vertical_menu_label "$((top_y + selected + 1))" "$label_x" "$MaxWindowWidth" "${menu_items[item_index]}" 1
 
-    print_vertical_menu_selected_row "$top_y" "$left_x" "$selected" "$height" "$MaxWindowWidth" "$shift_y" "${menu_items[$selected + $shift_y]}" "${#menu_items[@]}"
+    if ((activate)); then
+      if [[ $ReturnKey == mouse_click:* ]]; then sleep 0.08; fi
+      break
+    fi
+    previous_selected=$selected
+    previous_shift_y=$shift_y
 
     # user key control
     key_input ReturnKey
@@ -450,31 +490,18 @@ function vertical_menu {
     enter) break ;;
     esc)
       selected=255
+      item_index=255
       break
       ;;
-    up)
-      previous_selected=${selected}
-      ((selected--))
-      if [[ ${selected} -lt 0 ]]; then
-        if ((${shift_y} > 0)); then
-          ((shift_y--))
-          refresh_window ${top_y} ${left_x} ${height} ${MaxWindowWidth} ${shift_y} "${menu_items[@]}"
-          cursor_blink_off
-        fi
-        selected=0
-      fi
-      ;;
-    down)
-      previous_selected=${selected}
-      ((selected++))
-      if [[ ${selected} -ge ${height} ]]; then
-        if (((${shift_y} + ${selected}) < ${#menu_items[@]})); then
-          ((shift_y++))
-          refresh_window ${top_y} ${left_x} ${height} ${MaxWindowWidth} ${shift_y} "${menu_items[@]}"
-          cursor_blink_off
-        fi
-        selected=${previous_selected}
-      fi
+    up) item_index=$(((item_index + item_count - 1) % item_count)) ;;
+    down) item_index=$(((item_index + 1) % item_count)) ;;
+    other:[0-9a-z])
+      key=${ReturnKey#other:}
+      # Длина строки до нажатой клавиши равна индексу пункта.
+      key_prefix=${hotkeys%%"$key"*}
+      ((${#key_prefix} < ${#hotkeys})) || continue
+      item_index=${#key_prefix}
+      activate=1
       ;;
     mouse_click:*)
       local mouse_x
@@ -482,19 +509,17 @@ function vertical_menu {
       IFS=':' read -r _ mouse_x mouse_y <<< "$ReturnKey"
       if ((mouse_x >= left_x && mouse_x <= left_x + MaxWindowWidth + 4 &&
            mouse_y >= top_y + 1 && mouse_y <= top_y + height)); then
-        cursor_to $(($top_y + $selected + 1)) $(($left_x))
-        print_option "│  ${menu_items[$selected + ${shift_y}]}"
-        repl " " $(($MaxWindowWidth - ${#menu_items[$selected + ${shift_y}]} - 1))
-        print_vertical_menu_right_border "$selected" "$height" "$shift_y" "${#menu_items[@]}"
-        selected=$((mouse_y - top_y - 1))
-        print_vertical_menu_selected_row "$top_y" "$left_x" "$selected" "$height" "$MaxWindowWidth" "$shift_y" "${menu_items[$selected + $shift_y]}" "${#menu_items[@]}"
-        sleep 0.08
-        break
+        item_index=$((shift_y + mouse_y - top_y - 1))
+        activate=1
       fi
       ;;
     esac
   done
 
+  # В оставленном на экране меню сохраняем выделение, но убираем подсказки.
+  if [[ ${ms[0]} != "current" ]]; then
+    print_vertical_menu_hotkeys "$top_y" "$hotkey_x" "$height" "$shift_y" "$hotkeys" 0
+  fi
   VERTICAL_MENU_LAST_VISIBLE_SELECTED=${selected}
 
   if ((is_current_mode == 1)); then
@@ -514,8 +539,5 @@ function vertical_menu {
   else
     cursor_to ${current_y} 1
   fi
-  if ((selected != 255)); then
-    ((selected += ${shift_y}))
-  fi
-  return ${selected}
+  return "$item_index"
 }
