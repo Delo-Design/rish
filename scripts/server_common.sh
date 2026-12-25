@@ -2,6 +2,8 @@
 
 # Shared server, package installation and split-screen UI helpers. Sourcing only defines functions.
 # shellcheck disable=SC2154
+# Форматы printf берём из каталогов MSG с проверяемыми подстановками %s.
+# shellcheck disable=SC2059
 
 rish_refresh_mc_menu_server_ip() {
   # U+2007 (figure space) occupies the shortcut column without a visible mark.
@@ -35,7 +37,8 @@ rish_refresh_mc_menu_server_ip() {
 }
 
 rish_show_mc_menu_server_ip() {
-  local RISH_HOME RISH_LANG=ru server_ip refresh_failed=0
+  local RISH_HOME RISH_LANG server_ip refresh_failed=0
+  RISH_LANG=ru
   RISH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
   if [[ -f "$RISH_HOME/rish_config.sh" ]]; then
     source "$RISH_HOME/rish_config.sh" || return 1
@@ -81,8 +84,8 @@ Up() {
     downY=$( get_cursor_row )
     whereCursorIs="up"
     # ограничить скрол верхней части экрана
-    echo -e ${ESC}"[1;${rim}r"
-    cursor_to ${upperY} 1
+    echo -e "${ESC}[1;${rim}r"
+    cursor_to "$upperY" 1
   fi
 }
 
@@ -90,17 +93,17 @@ Down() {
   if [[ ${whereCursorIs} == "up" ]]
   then
     upperY=$( get_cursor_row )
-    echo -e ${ESC}"[$(( ${rim}+2));${lines}r"
+    echo -e "${ESC}[$((rim + 2));${lines}r"
     # Ограничить скрол нижней частью экрана
-    cursor_to ${downY} 1
+    cursor_to "$downY" 1
     whereCursorIs="down"
   fi
 }
 
 RemoveRim() {
-  echo -e ${ESC}"[;r"
-  cursor_to $(( ${rim} +1 )) 1
-  echo -en ${ESC}"[0J"
+  echo -e "${ESC}[;r"
+  cursor_to $((rim + 1)) 1
+  echo -en "${ESC}[0J"
 }
 
 rish_draw_split_screen() {

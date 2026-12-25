@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Форматы printf берём из каталогов MSG с проверяемыми подстановками %s.
+# shellcheck disable=SC2059
 #set -euo pipefail
 #IFS=$'\n\t'
 
@@ -185,6 +187,7 @@ source php_helpers.sh
 rish_load_messages mariadb || exit 1
 rish_load_messages mariadb_install || exit 1
 source scripts/mariadb_install.sh
+# shellcheck source=/dev/null
 source create_hotlist.sh
 rish_load_messages swap || exit 1
 source scripts/create_swapfile.sh
@@ -1059,18 +1062,25 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
       sed -i "s/missingok/missingok\n    daily/" /etc/logrotate.d/httpd
     fi
 
-    if ! grep -q "/var/www/*/logs/*log" /etc/logrotate.d/httpd; then
-      echo "/var/www/*/logs/*log {" >>/etc/logrotate.d/httpd
-      echo " missingok" >>/etc/logrotate.d/httpd
-      echo " daily" >>/etc/logrotate.d/httpd
-      echo " maxsize 50M" >>/etc/logrotate.d/httpd
-      echo " notifempty" >>/etc/logrotate.d/httpd
-      echo " sharedscripts" >>/etc/logrotate.d/httpd
-      echo " delaycompress" >>/etc/logrotate.d/httpd
-      echo " postrotate" >>/etc/logrotate.d/httpd
-      echo "  /bin/systemctl reload httpd.service > /dev/null 2>/dev/null || true" >>/etc/logrotate.d/httpd
-      echo " endscript" >>/etc/logrotate.d/httpd
-      echo "}" >>/etc/logrotate.d/httpd
+    if ! grep -Fq "/var/www/*/logs/*log" /etc/logrotate.d/httpd; then
+      if ! cat >>/etc/logrotate.d/httpd <<'EOF'
+/var/www/*/logs/*log {
+ missingok
+ daily
+ maxsize 50M
+ notifempty
+ sharedscripts
+ delaycompress
+ postrotate
+  /bin/systemctl reload httpd.service > /dev/null 2>/dev/null || true
+ endscript
+}
+EOF
+      then
+        Up
+        printf -- "${MSG[common.write_failed]}\n" "${RED}/etc/logrotate.d/httpd${WHITE}" >&2
+        AbortInstallerStep
+      fi
     fi
     mark_step_completed "$STEP"
   fi
@@ -1511,7 +1521,7 @@ if ! grep -q "MYSQLPASS" ~/.bashrc; then
     echo
     if ! grep -q "MYSQLPASS" ~/.bashrc; then
       # Устанавливаем признак выполненной настройки сервера
-      echo "export MYSQLPASS="${SCRIPTVERSION} >>~/.bashrc
+      echo "export MYSQLPASS=${SCRIPTVERSION}" >>~/.bashrc
       export MYSQLPASS=${SCRIPTVERSION}
     fi
     vertical_menu current 2 0 5 "${MSG[common.press_enter]}"
