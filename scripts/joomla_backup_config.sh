@@ -56,10 +56,33 @@ backup_root_managed_path() {
     done
 }
 
+# Старые подключения, а также подключения без подходящих списков, следуют
+# за основным списком. Повреждение привязки не должно менять назначение.
+backup_joomla_saved_list() {
+    local path="/var/www/$1/backups/$2/.work/backup-list"
+    local -a lines
+    [[ -e "$path" || -L "$path" ]] || return 0
+    [[ -f "$path" && ! -L "$path" && "$(stat -c '%u:%g:%a' -- "$path")" == 0:0:600 ]] &&
+        backup_root_managed_path "$path" && mapfile -t lines < "$path" &&
+        ((${#lines[@]} == 1)) && [[ "${lines[0]}" == /* && "${lines[0]}" != *[[:cntrl:]]* ]] ||
+        return 1
+    printf '%s\n' "${lines[0]}"
+}
+
+backup_joomla_bound_list() {
+    local home="$1" user="$2" site="$3" selected
+    selected="$(backup_joomla_saved_list "$user" "$site")" || return 1
+    selected="${selected:-$backupall2}"
+    [[ "$selected" == "$backupall2" ||
+       ( "${selected%/*}" == "$home" && "${selected##*/}" == backup_list* ) ]] || return 1
+    printf '%s\n' "$selected"
+}
+
 backup_joomla_site_records() {
     local list_path site_user="${1:-}" site_name="${2:-}" site_db="${3:-}"
-    if [[ ! -f "$backupall2" || -L "$backupall2" ]] ||
-       ! list_path="$(realpath -e -- "$backupall2")" || ! backup_root_managed_path "$list_path"; then
+    local list_file="$4"
+    if [[ "$list_file" != /* || "$list_file" == *[[:cntrl:]]* || ! -f "$list_file" || -L "$list_file" ]] ||
+       ! list_path="$(realpath -e -- "$list_file")" || ! backup_root_managed_path "$list_path"; then
         printf '%s\n' "${MSG[common.backup_list_owner]}" >&2
         return 1
     fi
@@ -193,45 +216,68 @@ backup_joomla_storage_valid() {
 
 # Для меню и подключения сверяем список с настройками сайта без запроса к MariaDB.
 # При выполнении задания передаётся уже проверенная БД. Выход — user;site;db;путь.
+# В режиме --choices возвращаем подключение и путь списка через табуляцию.
 backup_joomla_cloud_sites() (
     local RISH_HOME="$1" backupall2="" server="" rclone_remote="" rows available
-    local user site db remote policy expected
+    local user site db remote policy expected list_file selected choices=0
+    local -a lists
     shift
+    if [[ "${1:-}" == --choices ]]; then
+        choices=1
+        shift
+    fi
     if (($# == 3)) && ! valid_backup_database_name "$3"; then
         return 0
     fi
     backup_joomla_read_config "$RISH_HOME" || return 1
-    [[ -f "$backupall2" ]] || return 0
-    rows="$(backup_joomla_site_records "$@")" || return 1
-    [[ -n "$rows" ]] || return 0
+    if ((choices || $# == 0)); then
+        collect_backup_lists "$RISH_HOME" "$backupall2" lists
+    else
+        selected="$(backup_joomla_bound_list "$RISH_HOME" "$1" "$2")" || return 1
+        [[ -f "$selected" ]] || return 0
+        lists=("$selected")
+    fi
+    ((${#lists[@]})) || return 0
     rish_load_messages archive || return 1
     # shellcheck source=scripts/backup_crypto.sh
     source "$RISH_HOME/scripts/backup_crypto.sh" || return 1
     command -v rclone >/dev/null 2>&1 || return 0
     available="$(timeout -k 2s 5s rclone listremotes </dev/null 2>/dev/null)" || return 2
-    while IFS=';' read -r user site _ db remote policy _; do
-        backup_joomla_site_name_valid "$user" "$site" && valid_backup_database_name "$db" || continue
-        backup_parse_archive_policy "$policy" && [[ "$BACKUP_ARCHIVE_MODE" != disabled ]] || continue
-        remote="$(backup_crypto_trim "$remote")"
-        remote="${remote:-$rclone_remote}"
-        backup_joomla_storage_valid "$remote" && grep -Fxq -- "$remote:" <<< "$available" || continue
-        if (($# < 3)); then
-            expected="$(current_backup_site_database "$user" "$site" --name-only 2>/dev/null)" || continue
-            [[ "$db" == "$expected" ]] || continue
-        fi
-        printf '%s;%s;%s;%s\n' "$user" "$site" "$db" "$remote:$server/$user"
-    done <<< "$rows"
+    for list_file in "${lists[@]}"; do
+        rows="$(backup_joomla_site_records "${1:-}" "${2:-}" "${3:-}" "$list_file")" || continue
+        while IFS=';' read -r user site _ db remote policy _; do
+            backup_joomla_site_name_valid "$user" "$site" && valid_backup_database_name "$db" || continue
+            backup_parse_archive_policy "$policy" && [[ "$BACKUP_ARCHIVE_MODE" != disabled ]] || continue
+            remote="$(backup_crypto_trim "$remote")"
+            remote="${remote:-$rclone_remote}"
+            [[ "$remote" != *[[:cntrl:]]* ]] &&
+                backup_joomla_storage_valid "$remote" && grep -Fxq -- "$remote:" <<< "$available" || continue
+            if (($# == 0)); then
+                selected="$(backup_joomla_bound_list "$RISH_HOME" "$user" "$site")" || continue
+                [[ "$selected" == "$list_file" ]] || continue
+            fi
+            if (($# < 3)); then
+                expected="$(current_backup_site_database "$user" "$site" --name-only 2>/dev/null)" || continue
+                [[ "$db" == "$expected" ]] || continue
+            fi
+            if ((choices)); then
+                printf '%s\t%s\n' "$remote" "$list_file"
+            else
+                printf '%s;%s;%s;%s\n' "$user" "$site" "$db" "$remote:$server/$user"
+            fi
+        done <<< "$rows"
+    done
     return 0
 )
 
 backup_joomla_cloud_index() {
     local -n index_ref="$1"
-    local user site db rows
+    local user site path rows
     index_ref=()
     rows="$(backup_joomla_cloud_sites "$2")" || return $?
     [[ -n "$rows" ]] || return 0
-    while IFS=';' read -r user site db _; do
+    while IFS=';' read -r user site _ path; do
         # shellcheck disable=SC2034
-        index_ref["$user/$site"]="$db"
+        index_ref["$user/$site"]="${path%%:*}"
     done <<< "$rows"
 }

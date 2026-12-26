@@ -8,6 +8,66 @@ BACKUP_ARCHIVE_POLICY_ERROR=""
 BACKUP_AGE_RECIPIENTS=()
 BACKUP_AGE_ARGS=()
 
+# Постраничный выбор списка или набора ключей в backup2.sh и archive.sh.
+choose_backup_menu_item() {
+  local result_var="$1"
+  shift
+  local offset=0 page_size=250 page_count choice has_done=0 previous_index next_index
+  local columns i keep
+  local -a page menu_options=(nomouse)
+
+  if [[ "${1:-}" == --done ]]; then
+    has_done=1
+    menu_options=("default=0")
+    shift
+  fi
+
+  columns="$(tput cols 2>/dev/null)" || columns=80
+  [[ "$columns" =~ ^[0-9]+$ ]] && ((columns > 12)) || columns=80
+  keep=$(((columns - 9) / 2))
+  while true; do
+    # vertical_menu возвращает индекс через код выхода. Код 255 означает Esc.
+    page=("${@:offset+1:page_size}")
+    page_count=${#page[@]}
+    # У списков часто совпадает начало имени. Сохраняем также конец и подключение.
+    for i in "${!page[@]}"; do
+      if ((${#page[i]} > columns - 8)); then
+        page[i]="${page[i]:0:keep}…${page[i]: -keep}"
+      fi
+    done
+    if ((has_done)); then
+      page=("${MSG[common.done]}" "${page[@]}")
+    fi
+    previous_index=-1
+    next_index=-1
+    if ((offset > 0)); then
+      previous_index=${#page[@]}
+      page+=("${MSG[common.previous_page]}")
+    fi
+    if ((offset + page_count < $#)); then
+      next_index=${#page[@]}
+      page+=("${MSG[common.next_page]}")
+    fi
+    ((has_done)) || page+=("${MSG[common.cancel]}")
+    vertical_menu "current" 2 12 5 "${menu_options[@]}" "${page[@]}"
+    choice=$?
+    if ((has_done && choice == 0)); then
+      return 1
+    fi
+    if ((choice < page_count + has_done)); then
+      printf -v "$result_var" '%d' "$((offset + choice - has_done))"
+      return 0
+    fi
+    if ((choice == previous_index)); then
+      offset=$((offset - page_size))
+    elif ((choice == next_index)); then
+      offset=$((offset + page_size))
+    else
+      return 1
+    fi
+  done
+}
+
 backup_crypto_trim() {
   local value="$1"
 

@@ -26,6 +26,7 @@ BACKUP_MC_NAME=""
 BACKUP_MC_DIRECTORY=""
 BACKUP_REMOTE_MENU_MODE=""
 declare -a backup_lists=()
+declare -A selected_backup_records=()
 case "${1:-}" in
     --restore-stream) BACKUP_REMOTE_MENU_MODE=stream ;;
     --download-backup) BACKUP_REMOTE_MENU_MODE=download ;;
@@ -275,7 +276,7 @@ fi
 
 
 selected_backup_record() {
-    local current_directory="${BACKUP_MC_DIRECTORY%/}"
+    local list_file="$1" current_directory="${BACKUP_MC_DIRECTORY%/}"
     local selected_user line row_user row_target row_type row_policy
     local matched_record=""
 
@@ -285,7 +286,7 @@ selected_backup_record() {
         ""|.|..|*/*) return 1 ;;
     esac
     [[ -d "$current_directory/$BACKUP_MC_NAME" ]] || return 1
-    [[ -f "$backupall2" && -r "$backupall2" ]] || return 1
+    [[ -f "$list_file" && -r "$list_file" ]] || return 1
 
     while IFS= read -r line || [[ -n "$line" ]]; do
         IFS=';' read -r row_user row_target _ <<< "$line"
@@ -293,7 +294,7 @@ selected_backup_record() {
         # Не выбираем произвольную запись при совпадении пользователя и имени.
         [[ -z "$matched_record" ]] || return 1
         matched_record="$line"
-    done < "$backupall2"
+    done < "$list_file"
     [[ -n "$matched_record" ]] || return 1
 
     IFS=';' read -r _ _ row_type _ _ row_policy _ <<< "$matched_record"
@@ -306,8 +307,21 @@ selected_backup_record() {
     printf '%s\n' "$matched_record"
 }
 
+collect_selected_backup_records() {
+    local list_file record
+    selected_backup_records=()
+    [[ -n "$BACKUP_MC_NAME" ]] || return 1
+
+    for list_file in "${backup_lists[@]}"; do
+        if record="$(selected_backup_record "$list_file")"; then
+            selected_backup_records["$list_file"]="$record"
+        fi
+    done
+    ((${#selected_backup_records[@]} > 0))
+}
+
 backup_single_record() (
-    local selected_record="$1" backup_scope="$2" temp_list
+    local selected_record="$1" backup_scope="$2" remote_override="${3:-}" temp_list
 
     if ! temp_list="$(mktemp)"; then
         printf '%s\n' "${MSG[backup.run.single_create_failed]}"
@@ -322,22 +336,33 @@ backup_single_record() (
     fi
 
     # Исходный список сохраняется; общий механизм получает ровно одну запись.
-    backup_from_list "$backup_scope" "$temp_list"
+    backup_from_list "$backup_scope" "$temp_list" "$remote_override"
 )
 
 backup_selected_object() {
-    local selected_record
+    local selected_list selected_record selected_remote=""
 
-    if ! selected_record="$(selected_backup_record)"; then
+    select_backup_list selected_list selected_backup_records || return 1
+    # За время выбора могли измениться подключение или настройки архивации.
+    if ! selected_record="$(selected_backup_record "$selected_list")" ||
+       [[ "$selected_record" != "${selected_backup_records[$selected_list]}" ]]; then
         printf -- "${MSG[backup.run.selection_unavailable]}\n" "$YELLOW$BACKUP_MC_NAME$WHITE"
         return 1
     fi
-    backupall selected "$selected_record"
+    printf -- "${MSG[backup.list_found]}\n" "$GREEN$selected_list$WHITE"
+    # При выборе списка или запуске из дополнительного не подменяем хранилище.
+    # Для единственного основного списка сохраняем прежний порядок поиска подключения.
+    if ((${#selected_backup_records[@]} > 1)) || [[ "$selected_list" != "$backupall2" ]]; then
+        IFS=';' read -r _ _ _ _ selected_remote _ <<< "$selected_record"
+        selected_remote="$(backup_crypto_trim "$selected_remote")"
+        selected_remote="${selected_remote:-$rclone_remote}"
+    fi
+    backupall selected "$selected_record" "$selected_remote"
 }
 
 backup_admin_site() {
     local destination="$1" site_user="$2" site_name="$3" site_db="${4:-}"
-    local site_uid selected_record row_policy
+    local site_uid selected_list selected_record row_policy
 
     if ! site_uid="$(id -u -- "$site_user")" || [[ "$site_uid" == 0 ]]; then
         printf '%s\n' "${MSG[joomla_backup.user_required]}" >&2
@@ -359,7 +384,11 @@ backup_admin_site() {
         backup_local_export "$site_user" "$site_name" "$site_db"
         return $?
     fi
-    selected_record="$(backup_joomla_site_records "$site_user" "$site_name" "$site_db")" || return 1
+    if ! selected_list="$(backup_joomla_bound_list "$SCRIPT_DIR" "$site_user" "$site_name")"; then
+        printf '%s\n' "${MSG[joomla_backup.list_invalid]}" >&2
+        return 1
+    fi
+    selected_record="$(backup_joomla_site_records "$site_user" "$site_name" "$site_db" "$selected_list")" || return 1
     if [[ -z "$selected_record" ]]; then
         printf -- "${MSG[common.backup_list_entry]}\n" "$site_name" "$site_db" >&2
         return 1
@@ -409,7 +438,7 @@ backup_joomla_menu_rows() {
         elif [[ -n "${cloud[$key]:-}" ]]; then
             state=cloud
         fi
-        printf '%s;%s;%s\n' "$user" "$site" "$state"
+        printf '%s;%s;%s;%s\n' "$user" "$site" "$state" "${cloud[$key]:-}"
     done
     for key in "${jobs[@]}"; do
         [[ -n "${connected[$key]:-}" ]] || continue
@@ -417,25 +446,62 @@ backup_joomla_menu_rows() {
     done
 }
 
+backup_joomla_choose_list() {
+    local -n selection_ref="$1"
+    local rows remote path label current_list="" list_choice=0
+    local -a labels=() paths=() remotes=()
+    selection_ref=()
+    if [[ "$4" == set-list ]]; then
+        current_list="$(backup_joomla_bound_list "$SCRIPT_DIR" "$2" "$3")" || current_list=""
+    fi
+    rows="$(backup_joomla_cloud_sites "$SCRIPT_DIR" --choices "$2" "$3")" || rows=""
+    while IFS=$'\t' read -r remote path; do
+        [[ -n "$path" ]] || continue
+        paths+=("$path")
+        remotes+=("$remote")
+        label="$path"
+        if [[ "${path%/*}" == "$SCRIPT_DIR" ]]; then
+            label="${path##*/}"
+        fi
+        label+=" ($remote)"
+        [[ "$path" != "$current_list" ]] || label+=" — ${MSG[joomla_backup.current_list]}"
+        labels+=("$label")
+    done <<< "$rows"
+    if ((${#paths[@]} == 0)); then
+        if [[ "$4" == set-list ]]; then
+            printf '%s\n' "${MSG[joomla_backup.no_lists]}"
+            vertical_menu current 2 0 5 "${MSG[common.back]}"
+            return 1
+        fi
+        return 0
+    fi
+    if ((${#paths[@]} > 1)) || [[ "$4" == set-list ]]; then
+        printf -- "${MSG[joomla_backup.choose_list]}\n" "$GREEN$3$WHITE"
+        choose_backup_menu_item list_choice "${labels[@]}" || return 1
+    fi
+    # shellcheck disable=SC2034
+    selection_ref=("${paths[list_choice]}" "${remotes[list_choice]}")
+}
+
 backup_joomla_setup_menu() (
-    local site_user site_name state marker label
+    local site_user site_name state marker label remote action
     local site_width=0 user_width=0 index
     local page_size=250 page_start page_end default_index=0
     local previous_index next_index choice status=0
     local terminal_size terminal_lines terminal_columns list_height
     local menu_y menu_x menu_height menu_width menu_right_x selected_row action_y action_x
-    local action_label action_width
-    local -a records=() page_labels=()
+    local action_label action_width back_index
+    local -a records=() page_labels=() actions=() selection=()
 
     RISH_HOME="$SCRIPT_DIR" rish_load_messages joomla_backup || return 1
     # Ширина колонок одинакова на всех страницах списка.
-    while IFS=';' read -r site_user site_name state; do
+    while IFS=';' read -r site_user site_name state remote; do
         if [[ "${BACKUP_MC_DIRECTORY%/}" == "/var/www/$site_user/www" && "$BACKUP_MC_NAME" == "$site_name" ]]; then
             default_index=${#records[@]}
         fi
         ((${#site_name} > site_width)) && site_width=${#site_name}
         ((${#site_user} > user_width)) && user_width=${#site_user}
-        records+=("$site_user;$site_name;$state")
+        records+=("$site_user;$site_name;$state;$remote")
     done < <(backup_joomla_menu_rows)
 
     if ((${#records[@]} == 0)); then
@@ -452,7 +518,7 @@ backup_joomla_setup_menu() (
         ((page_end <= ${#records[@]})) || page_end=${#records[@]}
         page_labels=()
         for ((index = page_start; index < page_end; index++)); do
-            IFS=';' read -r site_user site_name state <<< "${records[index]}"
+            IFS=';' read -r site_user site_name state remote <<< "${records[index]}"
             case "$state" in
                 off) marker='[-]' ;;
                 local|cloud) marker='[+]' ;;
@@ -461,6 +527,7 @@ backup_joomla_setup_menu() (
             printf -v label '%s %-*s  (%s)' "$marker" "$site_width" "$site_name" "$site_user"
             if [[ "$state" != off ]]; then
                 printf -v label '%s%*s — %s' "$label" "$((user_width - ${#site_user}))" "" "${MSG[backup.joomla.$state]}"
+                [[ "$state" != cloud ]] || label+=" ($remote)"
             fi
             page_labels+=("$label")
         done
@@ -499,14 +566,21 @@ backup_joomla_setup_menu() (
         fi
 
         default_index=$((page_start + choice))
-        IFS=';' read -r site_user site_name state <<< "${records[default_index]}"
+        IFS=';' read -r site_user site_name state remote <<< "${records[default_index]}"
         if [[ "$state" == off ]]; then
-            action_label="${MSG[common.enable]}"
+            actions=("${MSG[common.enable]}")
         else
-            action_label="${MSG[common.disable]}"
+            actions=("${MSG[common.disable]}")
+            if [[ "$state" == local || "$state" == cloud ]]; then
+                actions+=("${MSG[joomla_backup.change_list]}")
+            fi
         fi
-        action_width=${#action_label}
-        ((action_width < ${#MSG[common.back]})) && action_width=${#MSG[common.back]}
+        back_index=${#actions[@]}
+        actions+=("${MSG[common.back]}")
+        action_width=0
+        for action_label in "${actions[@]}"; do
+            ((action_width < ${#action_label})) && action_width=${#action_label}
+        done
         menu_x=$VERTICAL_MENU_LAST_X
         menu_height=$VERTICAL_MENU_LAST_HEIGHT
         menu_width=$VERTICAL_MENU_LAST_OUTER_WIDTH
@@ -517,14 +591,14 @@ backup_joomla_setup_menu() (
         # vertical_menu добавляет семь столбцов к ширине текста.
         if ((action_x + action_width + 6 <= terminal_columns)); then
             action_y=$((selected_row - 1))
-            ((action_y > terminal_lines - 3)) && action_y=$((terminal_lines - 3))
+            ((action_y > terminal_lines - ${#actions[@]} - 1)) && action_y=$((terminal_lines - ${#actions[@]} - 1))
             ((action_y < 1)) && action_y=1
             draw_backup_action_connector "$menu_right_x" "$action_x" "$selected_row"
         else
             action_x=$menu_x
             action_y=$((menu_y + menu_height))
         fi
-        vertical_menu "$action_y" "$action_x" 0 "$action_width" nomouse "default=1" "$action_label" "${MSG[common.back]}"
+        vertical_menu "$action_y" "$action_x" 0 "$action_width" nomouse "default=$back_index" "${actions[@]}"
         choice=$?
 
         # Подменю снизу может прокрутить терминал вместе со списком.
@@ -535,9 +609,9 @@ backup_joomla_setup_menu() (
         fi
         clear_menu_rect "$menu_y" "$menu_x" "$menu_height" "$menu_width"
         cursor_to "$menu_y" 1
-        ((choice == 0)) || continue
+        ((choice < back_index)) || continue
 
-        if [[ "$state" != off ]]; then
+        if [[ "$state" != off && "$choice" == 0 ]]; then
             if /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" disable "$site_user" "$site_name"; then
                 printf -- "${MSG[backup.joomla.disabled]}\n" "$GREEN$site_name$WHITE"
             else
@@ -547,13 +621,23 @@ backup_joomla_setup_menu() (
             return "$status"
         fi
 
-        printf -- "${MSG[backup.joomla.enabling]}\n" "$GREEN$site_name$WHITE"
+        action=enable
+        [[ "$state" == off ]] || action=set-list
+        backup_joomla_choose_list selection "$site_user" "$site_name" "$action" || continue
+        if [[ "$action" == enable ]]; then
+            printf -- "${MSG[backup.joomla.enabling]}\n" "$GREEN$site_name$WHITE"
+        fi
 
         if ! backup_joomla_check_site "$site_user" "$site_name"; then
             printf '%s\n' "${MSG[backup.joomla.changed]}" >&2
             status=1
-        elif /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" enable "$site_user" "$site_name"; then
+        elif /bin/bash "$SCRIPT_DIR/scripts/joomla_backup.sh" "$action" "$site_user" "$site_name" "${selection[@]}"; then
             printf -- "${MSG[backup.joomla.enabled]}\n" "$GREEN$site_name$WHITE"
+            if ((${#selection[@]})); then
+                printf -- "${MSG[joomla_backup.selected_list]}\n" "${selection[0]}" "$GREEN${selection[1]}$WHITE"
+            else
+                printf '%s\n' "${MSG[backup.joomla.local]}"
+            fi
         else
             status=$?
         fi
@@ -564,10 +648,9 @@ backup_joomla_setup_menu() (
     done
 )
 
-addable_current_backup_site() {
+current_backup_site() {
     local current_directory="${BACKUP_MC_DIRECTORY%/}"
-    local list_file="${1:-$backupall2}"
-    local site_user site_name site_path row_user row_target _row_rest
+    local site_user site_name site_path
 
     [[ "$current_directory" =~ ^/var/www/([^/]+)/www(/([^/]+)(/.*)?)?$ ]] || return 1
     site_user="${BASH_REMATCH[1]}"
@@ -588,16 +671,33 @@ addable_current_backup_site() {
         }
         END { exit !found }
     ' "/etc/httpd/conf.d/${site_name}.conf" || return 1
-
-    if [[ -e "$list_file" || -L "$list_file" ]]; then
-        [[ -f "$list_file" && -r "$list_file" && ! -L "$list_file" ]] || return 1
-        while IFS=';' read -r row_user row_target _row_rest || [[ -n "$row_user" ]]; do
-            if [[ "$row_user" == "$site_user" && "$row_target" == "$site_name" ]]; then
-                return 1
-            fi
-        done < "$list_file"
-    fi
     printf '%s;%s\n' "$site_user" "$site_name"
+}
+
+backup_site_absent_from_list() {
+    local list_file="$1" site_record="$2" row_user row_target _row_rest
+    [[ -f "$list_file" && -r "$list_file" && ! -L "$list_file" ]] || return 1
+    while IFS=';' read -r row_user row_target _row_rest || [[ -n "$row_user" ]]; do
+        [[ "$row_user;$row_target" != "$site_record" ]] || return 1
+    done < "$list_file" || return 1
+    return 0
+}
+
+declare -A addable_backup_sites=()
+collect_addable_backup_sites() {
+    local list_file
+    addable_backup_sites=()
+    current_site_record="$(current_backup_site)" || return 1
+    if ((${#backup_lists[@]} == 0)); then
+        ((local_remote_ready)) && [[ ! -e "$backupall2" && ! -L "$backupall2" ]]
+        return $?
+    fi
+    for list_file in "${backup_lists[@]}"; do
+        if backup_site_absent_from_list "$list_file" "$current_site_record"; then
+            addable_backup_sites["$list_file"]=""
+        fi
+    done
+    ((${#addable_backup_sites[@]} > 0))
 }
 
 new_site_backup_list_ready() {
@@ -617,23 +717,37 @@ add_current_backup_site() (
         return 1
     fi
     if (( $# > 0 )); then
-        if ! new_site_backup_list_ready "$list_file" || ! is_remote_configured "$remote" ||
+        if ! new_site_backup_list_ready "$list_file" ||
            ! list_remotes="$(backup_list_remote_summary "$list_file" names)"; then
             printf '%s\n' "${MSG[backup.site.check_list]}" >&2
+            return 1
+        fi
+        # Только из F2 можно дополнить уже существующий список без доступа к rclone.
+        if (( $# == 2 && !local_has_remote )); then
+            [[ -n "$remote" && "$remote" == "${list_remotes:-$rclone_remote}" ]] || {
+                printf '%s\n' "${MSG[backup.site.remote_changed]}" >&2
+                return 1
+            }
+        elif ! is_remote_configured "$remote"; then
+            printf -- "${MSG[backup.site.remote_missing]}\n" "$YELLOW$remote$WHITE" >&2
             return 1
         fi
         if [[ -n "$list_remotes" ]] && ! grep -Fxq -- "$remote" <<< "$list_remotes"; then
             printf '%s\n' "${MSG[backup.site.remote_changed]}" >&2
             return 1
         fi
+    elif [[ -e "$list_file" || -L "$list_file" ]] || ! is_remote_configured "$remote"; then
+        printf '%s\n' "${MSG[backup.site.check_list]}" >&2
+        return 1
     fi
-    if ! site_record="$(addable_current_backup_site "$list_file")"; then
+    if ! site_record="$(current_backup_site)" ||
+       { (( $# > 0 )) && ! backup_site_absent_from_list "$list_file" "$site_record"; }; then
         printf -- "${MSG[backup.site.check_site]}\n" "$YELLOW$list_file$WHITE" >&2
         return 1
     fi
     IFS=';' read -r site_user site_name <<< "$site_record"
     db="$(current_backup_site_database "$site_user" "$site_name")" || return 1
-    if [[ $# -gt 0 && "$db" != "$expected_db" && ( -z "$future_db" || "$db" != "$future_db" ) ]]; then
+    if [[ $# -ge 3 && "$db" != "$expected_db" && ( -z "$future_db" || "$db" != "$future_db" ) ]]; then
         printf '%s\n' "${MSG[backup.site.db_changed]}" >&2
         return 1
     fi
@@ -646,7 +760,7 @@ add_current_backup_site() (
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    if [[ $# -gt 0 || -f "$list_file" ]]; then
+    if (( $# > 0 )); then
         cp -p -- "$list_file" "$tmp_list" || return 1
         if [[ -s "$tmp_list" && -n "$(tail -c 1 -- "$tmp_list")" ]]; then
             printf '\n' >> "$tmp_list" || return 1
@@ -655,7 +769,11 @@ add_current_backup_site() (
         printf '%s\n' "$BACKUP_LIST_HEADER" > "$tmp_list" || return 1
     fi
     printf '%s;%s;site;%s;%s;yes;\n' "$site_user" "$site_name" "$db" "$remote" >> "$tmp_list" || return 1
-    mv -fT -- "$tmp_list" "$list_file" || return 1
+    if (( $# > 0 )); then
+        mv -fT -- "$tmp_list" "$list_file" || return 1
+    else
+        install_new_backup_list "$tmp_list" "$list_file" || return 1
+    fi
     trap - EXIT
 
     if [[ -n "$future_db" ]]; then
@@ -667,6 +785,17 @@ add_current_backup_site() (
         printf -- "${MSG[backup.site.update_hint]}\n" "${MSG[backup.menu.update_list]}"
     fi
 )
+
+add_current_site_from_menu() {
+    local selected_list selected_remote
+    if ((${#backup_lists[@]} == 0)); then
+        site_added_message="$(add_current_backup_site)"
+    else
+        select_backup_list selected_list addable_backup_sites || return 1
+        select_new_site_backup_remote selected_remote "$selected_list" menu || return 1
+        site_added_message="$(add_current_backup_site "$selected_list" "$selected_remote")"
+    fi
+}
 
 print_backup_objects_border() {
     local edge="$1" divider="$2" end="$3" width
@@ -700,24 +829,42 @@ print_backup_objects_cell() {
 }
 
 show_enabled_backup_objects() (
+    local list_file="${1:-$backupall2}"
     local object_user object_name object_type object_db _remote archive_flag excludes encryption object_color
     local type_label object_status object_short_status has_encrypted=0
     local database_label database_color database_status database_short_status database_state=unchecked database_names database
-    local terminal_columns column_count row_size row_offset cell_index column table_width=1 excess pass minimum reduction
+    local terminal_columns row_offset column table_width=1 excess pass minimum reduction
     local -a titles=("${MSG[backup.table.object]}" "${MSG[common.user_label]}" "${MSG[common.type]}"
                      "${MSG[common.database_label]}" "${MSG[backup.table.encryption]}" "${MSG[backup.table.exclusions]}")
     local -a widths=() row=() values=() colors=() statuses=() short_statuses=() shrink_order=(5 3 0 1 4 2)
     local -a compact=(6 4 4 5 3 3)
+    local -a all_rows=() object_rows=() cron_rows=() object_widths=() cron_widths=() cron_users=()
+    local sites_only=1 object_width=1 cron_width=1 gap=2 title="${MSG[backup.table.title]}"
     local -A databases=()
-    [[ -f "$backupall2" && -r "$backupall2" ]] || return 0
+    [[ -f "$list_file" && -r "$list_file" ]] || return 0
 
     terminal_columns="$(tput cols 2>/dev/null)" || terminal_columns=80
     [[ "$terminal_columns" =~ ^[1-9][0-9]*$ ]] || terminal_columns=80
-    row_size=${#titles[@]}
-    column_count=$((row_size - 1))
-    for column in "${!titles[@]}"; do
+    for column in 0 1 2 3 4; do
         widths[column]=${#titles[column]}
     done
+    object_widths=("${widths[@]}")
+    object_widths[0]=0
+    cron_widths=([1]=${widths[1]} [4]=${widths[4]})
+
+    # Индексы ширин задают видимые столбцы. Исключения показываем, когда они есть.
+    measure_objects_row() {
+        local -n measured_widths="$1"
+        local column
+        if [[ -n "${row[5]}" && -z "${measured_widths[5]+x}" ]]; then
+            measured_widths[5]=${#titles[5]}
+        fi
+        for column in "${!measured_widths[@]}"; do
+            if ((${#row[column]} > measured_widths[column])); then
+                measured_widths[column]=${#row[column]}
+            fi
+        done
+    }
 
     while IFS=';' read -r object_user object_name object_type object_db _remote archive_flag excludes || [[ -n "$object_user" ]]; do
         [[ -n "$object_user" && -n "$object_name" && "$object_user" != \#* ]] || continue
@@ -772,11 +919,9 @@ show_enabled_backup_objects() (
         fi
 
         excludes="${excludes//$'\r'/}"
-        excludes="${excludes//$'\t'/ }"
-        if [[ -n "$excludes" ]]; then
-            column_count=$row_size
-        fi
         row=("$object_name" "$object_user" "$type_label" "$database_label" "$encryption" "$excludes")
+        # Управляющие символы в именах не должны сдвигать рамки таблиц.
+        row=("${row[@]//[[:cntrl:]]/ }")
         row_offset=${#values[@]}
         values+=("${row[@]}")
         colors+=("$object_color" "" "" "$database_color" "" "")
@@ -784,17 +929,25 @@ show_enabled_backup_objects() (
         short_statuses+=("$object_short_status" "" "" "$database_short_status" "" "")
         row[0]+="${object_status:+ ($object_status)}"
         row[3]+="${database_status:+ ($database_status)}"
-        for column in "${!row[@]}"; do
-            # В узком окне оставляем начало имени, многоточие и короткий статус в скобках.
-            cell_index=$((row_offset + column))
-            if [[ -n "${short_statuses[cell_index]}" ]]; then
-                compact[column]=$((${#short_statuses[cell_index]} + 6))
+        # В узком окне оставляем начало имени, многоточие и короткий статус в скобках.
+        [[ -z "$object_short_status" ]] || compact[0]=$((${#object_short_status} + 6))
+        [[ -z "$database_short_status" ]] || compact[3]=$((${#database_short_status} + 6))
+        all_rows+=("$row_offset")
+        measure_objects_row widths
+        if [[ "$object_type" == cron ]]; then
+            cron_rows+=("$row_offset")
+            # При совпадении с именем папки RISH создаёт cron-1, cron-2 и т. д.
+            if [[ "$object_name" != cron ]]; then
+                row[1]+=" (${row[0]})"
+                cron_users[row_offset]="${row[1]}"
             fi
-            if ((${#row[column]} > widths[column])); then
-                widths[column]=${#row[column]}
-            fi
-        done
-    done < "$backupall2"
+            measure_objects_row cron_widths
+        else
+            object_rows+=("$row_offset")
+            [[ "$object_type" == site ]] || sites_only=0
+            measure_objects_row object_widths
+        fi
+    done < "$list_file"
 
     if ((${#values[@]} == 0)); then
         printf '\n%s\n' "${MSG[backup.table.empty]}"
@@ -803,15 +956,78 @@ show_enabled_backup_objects() (
     if ((has_encrypted)) && ! backup_crypto_available; then
         printf -- "${MSG[backup.age_missing]}\n" "${LRED}age${WHITE}"
     fi
-    printf '\n%s\n' "${MSG[backup.table.title]}"
-    for ((column = 0; column < column_count; column++)); do
+
+    print_objects_table() {
+        local -n rows_ref="$1" widths_ref="$2"
+        local column row_offset cell_index
+        print_backup_objects_border '┌' '┬' '┐' "${widths_ref[@]}"
+        printf '│'
+        for column in "${!widths_ref[@]}"; do
+            print_backup_objects_cell "${titles[column]}" "${widths_ref[column]}"
+        done
+        printf '\n'
+        print_backup_objects_border '├' '┼' '┤' "${widths_ref[@]}"
+        for row_offset in "${rows_ref[@]}"; do
+            printf '│'
+            for column in "${!widths_ref[@]}"; do
+                cell_index=$((row_offset + column))
+                print_backup_objects_cell "${values[cell_index]}" "${widths_ref[column]}" "${colors[cell_index]}" \
+                    "${statuses[cell_index]}" "${short_statuses[cell_index]}"
+            done
+            printf '\n'
+        done
+        print_backup_objects_border '└' '┴' '┘' "${widths_ref[@]}"
+    }
+
+    # Разделяем только если обе таблицы помещаются без сокращения данных.
+    if ((${#object_rows[@]} && ${#cron_rows[@]})); then
+        local object_title="${titles[0]}" width line padding
+        local -a left=() right=()
+        if ((sites_only)); then
+            object_title="${MSG[common.site_label]}"
+            unset 'object_widths[2]'
+        fi
+        if ((object_widths[0] < ${#object_title})); then
+            object_widths[0]=${#object_title}
+        fi
+        for width in "${object_widths[@]}"; do
+            object_width=$((object_width + width + 3))
+        done
+        for width in "${cron_widths[@]}"; do
+            cron_width=$((cron_width + width + 3))
+        done
+        if ((object_width < ${#title})); then
+            gap=$((gap + ${#title} - object_width))
+        fi
+        if ((object_width + gap + cron_width <= terminal_columns)); then
+            titles[0]="$object_title"
+            for row_offset in "${!cron_users[@]}"; do
+                values[row_offset+1]="${cron_users[row_offset]}"
+            done
+            mapfile -t left < <(print_objects_table object_rows object_widths)
+            mapfile -t right < <(print_objects_table cron_rows cron_widths)
+            printf '\n%s%*sCRON\n' "$title" "$((object_width + gap - ${#title}))" ""
+            printf -v padding '%*s' "$object_width" ""
+            for ((line = 0; line < ${#left[@]} || line < ${#right[@]}; line++)); do
+                printf '%s' "${left[line]:-$padding}"
+                if ((line < ${#right[@]})); then
+                    printf '%*s%s' "$gap" "" "${right[line]}"
+                fi
+                printf '\n'
+            done
+            return 0
+        fi
+    fi
+
+    printf '\n%s\n' "$title"
+    for column in "${!widths[@]}"; do
         table_width=$((table_width + widths[column] + 3))
     done
     excess=$((table_width - terminal_columns))
     # Сначала сохраняем заголовки, затем сокращаем их. В очень узком окне помещаем рамку.
     for ((pass = 0; pass < 3 && excess > 0; pass++)); do
         for column in "${shrink_order[@]}"; do
-            ((column < column_count)) || continue
+            [[ -n "${widths[column]+x}" ]] || continue
             ((excess > 0)) || break
             minimum=1
             if ((pass < 2)); then
@@ -828,23 +1044,7 @@ show_enabled_backup_objects() (
         done
     done
 
-    print_backup_objects_border '┌' '┬' '┐' "${widths[@]:0:column_count}"
-    printf '│'
-    for ((column = 0; column < column_count; column++)); do
-        print_backup_objects_cell "${titles[column]}" "${widths[column]}"
-    done
-    printf '\n'
-    print_backup_objects_border '├' '┼' '┤' "${widths[@]:0:column_count}"
-    for ((row_offset = 0; row_offset < ${#values[@]}; row_offset += row_size)); do
-        printf '│'
-        for ((column = 0; column < column_count; column++)); do
-            cell_index=$((row_offset + column))
-            print_backup_objects_cell "${values[cell_index]}" "${widths[column]}" "${colors[cell_index]}" \
-                "${statuses[cell_index]}" "${short_statuses[cell_index]}"
-        done
-        printf '\n'
-    done
-    print_backup_objects_border '└' '┴' '┘' "${widths[@]:0:column_count}"
+    print_objects_table all_rows widths
 )
 
 # Создание и обновление вызывают эту функцию только для подготовленного временного списка.
@@ -1021,7 +1221,7 @@ backupall() (
             fi
             return "$site_status"
             ;;
-        selected) backup_single_record "$2" selected ;;
+        selected) backup_single_record "$2" selected "${3:-}" ;;
         *) backup_from_list "$@" ;;
     esac
 )
@@ -1255,6 +1455,7 @@ backup_from_list() {
                 if ((${#ready[@]} == 0)); then
                     backup_error_detail "$RISH_BACKUP_LOW_SPACE" "${spool%/*}" "$FILE" \
                         "$((available / 1048576))" "$(((RISH_BACKUP_RESERVE + RISH_BACKUP_PART_SIZE + 1048575) / 1048576))"
+                    : > "$spool/low-space"
                     return 1
                 fi
             fi
@@ -1389,13 +1590,17 @@ backup_from_list() {
             backup_clear_stage
             backup_error_detail "${MSG[backup.run.low_space]}" "$DIR_BACKUP" "$TARGET" \
                 "$((available / 1048576))" "$(((reserve_bytes + part_size + 1048575) / 1048576))"
+            [[ "$backup_scope" != admin ]] || return 26
             return 1
         fi
         snapshot_remote="${REMOTE}:${server}/${USER}/${DATE_DIR}"
         if [[ "$backup_scope" == admin ]] || ((publish_site_origin)); then
-            existing_parts="$(rclone lsf --files-only --max-depth 1 --include "${name}.*" \
-                --contimeout 30s --timeout 2m --retries 3 --low-level-retries 3 \
-                "$snapshot_remote/" </dev/null 2>/dev/null)" || listing_status=$?
+            existing_parts="$(
+                [[ "$backup_scope" == admin ]] || exec 2>/dev/null
+                rclone lsf --files-only --max-depth 1 --include "${name}.*" \
+                    --contimeout 30s --timeout 2m --retries 3 --low-level-retries 3 \
+                    "$snapshot_remote/" </dev/null
+            )" || listing_status=$?
             if ((listing_status != 0 && listing_status != 3)); then
                 backup_error_detail "${MSG[backup.run.name_check_failed]}" "$name"
                 return 23
@@ -1466,6 +1671,7 @@ backup_from_list() {
                 if ! create_database_parts "$DB" "${name}.sql.gz${age_suffix}-part-"; then
                     if [[ "$backup_scope" == admin ]]; then
                         [[ ! -e "$spool/storage-error" ]] || return 23
+                        [[ ! -e "$spool/low-space" ]] || return 26
                         return 20
                     fi
                     return 1
@@ -1491,6 +1697,7 @@ backup_from_list() {
                     [[ "$backup_scope" == admin ]] || return 1
                     backup_error_detail "${MSG[archive.tar_failed]}" "$TARGET" "$archive_file_status"
                     [[ ! -e "$spool/storage-error" ]] || return 23
+                    [[ ! -e "$spool/low-space" ]] || return 26
                     ((archive_file_status != 1)) || return 22
                     return 21
                 fi
@@ -1961,6 +2168,11 @@ backup_from_list() {
     return "$overall_status"
 }
 
+# У mv -n пропуск занятого имени тоже может вернуть 0. Проверяем, что файл перемещён.
+install_new_backup_list() {
+    mv -nT -- "$1" "$2" && [[ ! -e "$1" ]]
+}
+
 # Файл готовим рядом с целевым, чтобы заменить его одним переименованием.
 save_backup_list() {
     local prepared="$1" target="$2"
@@ -1970,32 +2182,11 @@ save_backup_list() {
     mv -fT -- "$prepared" "$target"
 }
 
-createlist() (
-    local list_target="$backupall2" tmp_list file name type db owner description database
+write_backup_list_objects() {
+    local tmp_list="$1" list_remote="$2" file name type db owner description database
     local maxlen=0 number=0
     local -a folders=()
 
-    printf '\n%s\n\n' "${MSG[backup.list.creating]}"
-    if [[ -e "$backupall2" || -L "$backupall2" ]]; then
-        if [[ ! -f "$backupall2" ]] || ! list_target="$(realpath -e -- "$backupall2")"; then
-            printf -- "${MSG[common.file_unavailable]}\n" "$LRED$backupall2$WHITE" >&2
-            return 1
-        fi
-        printf -- "${MSG[common.file_exists]}\n" "$YELLOW$backupall2$WHITE"
-        printf '%s\n\n' "${MSG[backup.list.overwrite_warning]}"
-        if ! vertical_menu current 1 0 5 default=1 "${MSG[backup.list.recreate]}" "${MSG[common.cancel]}"; then
-            printf '%s\n' "${MSG[common.action_cancelled]}"
-            return 1
-        fi
-    fi
-
-    if ! tmp_list="$(mktemp -- "$(dirname -- "$list_target")/.${list_target##*/}.rish-tmp.XXXXXX")"; then
-        printf '%s\n' "${MSG[common.temp_file_failed]}" >&2
-        return 1
-    fi
-    trap 'rm -f -- "$tmp_list"; printf "%s\n" "${MSG[backup.list.unchanged]}" >&2' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
     printf '%s\n' "$BACKUP_LIST_HEADER" > "$tmp_list" || return 1
 
     # directory содержит настраиваемый glob, например /var/www/*/www.
@@ -2004,6 +2195,10 @@ createlist() (
     for file in $directory/*; do
         name="${file##*/}"
         [[ -d "$file" && "$name" != 000-default ]] || continue
+        if [[ "$name" == *';'* || "$name" == *[$'\r\n']* ]]; then
+            printf -- "${MSG[backup.list.invalid_folder]}\n" "$YELLOW$file$WHITE" >&2
+            return 1
+        fi
         folders+=("$file")
         if ((${#name} > maxlen)); then
             maxlen=${#name}
@@ -2023,19 +2218,110 @@ createlist() (
         fi
         number=$((number + 1))
         printf '%3d. %s%*s  %s\n' "$number" "$GREEN$name$WHITE" "$((maxlen - ${#name}))" "" "$description"
-        printf '%s;%s;%s;%s;%s;yes;\n' "$owner" "$name" "$type" "$db" "$rclone_remote" >> "$tmp_list" || return 1
+        printf '%s;%s;%s;%s;%s;yes;\n' "$owner" "$name" "$type" "$db" "$list_remote" >> "$tmp_list" || return 1
     done
-    if ! add_cron_backup_objects "$tmp_list"; then
+    if ! add_cron_backup_objects "$tmp_list" "$list_remote"; then
         printf '%s\n' "${MSG[backup.list.cron_failed]}" >&2
         return 1
     fi
-    if ! save_backup_list "$tmp_list" "$list_target"; then
-        printf -- "${MSG[backup.list.save_failed]}\n" "$LRED$backupall2$WHITE" >&2
+}
+
+createlist() (
+    local list_file="${1:-$backupall2}" list_remote="${2-$rclone_remote}" mode="${3:-main}" copy_source="${4:-}"
+    local list_target="$list_file" tmp_list replace=0
+
+    printf '\n%s\n\n' "${MSG[backup.list.creating]}"
+    if [[ -e "$list_file" || -L "$list_file" ]]; then
+        printf -- "${MSG[common.file_exists]}\n" "$YELLOW$list_file$WHITE"
+        [[ "$mode" == main || "$mode" == recreate ]] || return 1
+        if [[ ! -f "$list_file" ]] || ! list_target="$(realpath -e -- "$list_file")"; then
+            printf -- "${MSG[common.file_unavailable]}\n" "$LRED$list_file$WHITE" >&2
+            return 1
+        fi
+        printf '%s\n\n' "${MSG[backup.list.overwrite_warning]}"
+        if ! vertical_menu current 1 0 5 default=1 "${MSG[backup.list.recreate]}" "${MSG[common.cancel]}"; then
+            printf '%s\n' "${MSG[common.action_cancelled]}"
+            return 1
+        fi
+        replace=1
+    elif [[ "$mode" == recreate ]]; then
+        printf -- "${MSG[common.file_unavailable]}\n" "$LRED$list_file$WHITE" >&2
         return 1
     fi
+
+    if ! tmp_list="$(mktemp -- "$(dirname -- "$list_target")/.${list_target##*/}.rish-tmp.XXXXXX")"; then
+        printf '%s\n' "${MSG[common.temp_file_failed]}" >&2
+        return 1
+    fi
+    trap 'rm -f -- "$tmp_list"; printf "%s\n" "${MSG[backup.list.unchanged]}" >&2' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [[ "$mode" == copy && -z "$list_remote" ]]; then
+        # В пустом списке сохраняем заголовок, комментарии и пробелы как есть.
+        cat -- "$copy_source" > "$tmp_list" || return 1
+    elif [[ "$mode" == copy ]]; then
+        if ! backup_list_remote_data "$copy_source" "$list_remote" update > "$tmp_list"; then
+            printf -- "${MSG[backup.list.invalid]}\n" "$YELLOW$copy_source$WHITE" >&2
+            return 1
+        fi
+    else
+        write_backup_list_objects "$tmp_list" "$list_remote" || return 1
+    fi
+    if ((replace)); then
+        save_backup_list "$tmp_list" "$list_target"
+    else
+        install_new_backup_list "$tmp_list" "$list_target"
+    fi || {
+        printf -- "${MSG[backup.list.save_failed]}\n" "$LRED$list_file$WHITE" >&2
+        return 1
+    }
     trap - EXIT
-    printf -- "${MSG[backup.list.created]}\n\n" "$GREEN$backupall2$WHITE"
+    printf -- "${MSG[backup.list.created]}\n\n" "$GREEN$list_file$WHITE"
 )
+
+create_backup_list_from_menu() {
+    local list_action target_list list_remote="" suffix mode copy_source=""
+
+    if ((${#backup_lists[@]} == 0)); then
+        createlist
+        return $?
+    fi
+    choose_backup_menu_item list_action "${MSG[backup.list.new]}" "${MSG[backup.list.copy]}" \
+        "${MSG[backup.list.rebuild]}" || return 1
+    case "$list_action" in
+        0) mode=new ;;
+        1)
+            mode=copy
+            select_backup_list copy_source || return 1
+            if [[ -L "$copy_source" ]]; then
+                copy_source="$(realpath -e -- "$copy_source")" || return 1
+            fi
+            ;;
+        2) mode=recreate; select_backup_list target_list || return 1 ;;
+        *) return 1 ;;
+    esac
+    if [[ "$mode" != recreate ]]; then
+        printf '%s\nbackup_list_' "${MSG[backup.list.suffix]}"
+        IFS= read -r -e suffix || return 1
+        [[ -n "$suffix" ]] || return 1
+        if [[ "$suffix" == */* || "$suffix" == *[[:cntrl:]]* || "$suffix" != *[![:space:]]* ]]; then
+            printf '%s\n' "${MSG[backup.list.invalid_suffix]}" >&2
+            return 1
+        fi
+        target_list="$SCRIPT_DIR/backup_list_$suffix"
+        if [[ -e "$target_list" || -L "$target_list" ]]; then
+            printf -- "${MSG[common.file_exists]}\n" "$YELLOW$target_list$WHITE" >&2
+            return 1
+        fi
+    fi
+    if [[ "$mode" != copy ]] || grep -Evq '^[[:space:]]*(#|$)' -- "$copy_source"; then
+        select_backup_remote list_remote assign "$target_list" || return 1
+    elif (( $? != 1 )); then
+        printf -- "${MSG[backup.list.invalid]}\n" "$YELLOW$copy_source$WHITE" >&2
+        return 1
+    fi
+    createlist "$target_list" "$list_remote" "$mode" "$copy_source"
+}
 
 updatelist() (
     local list_file="$1"
@@ -2061,7 +2347,6 @@ updatelist() (
         remote_color="$YELLOW"
     fi
     printf -- "${MSG[backup.list.current_remotes]}\n\n" "$remote_color$remote_summary$WHITE"
-    printf '%s\n' "${MSG[backup.list.choose_new_remote]}"
     select_backup_remote new_objects_remote update || return 1
 
     if ! tmp_list="$(mktemp -- "${list_target%/*}/.${list_target##*/}.rish-tmp.XXXXXX")"; then
@@ -2276,13 +2561,52 @@ configcnf() {
     bash "$SCRIPT_DIR/scripts/ydisk_oauth_device_login.sh" ydisk
 }
 
+show_backup_remote_read() (
+    local folder="$1" file listed=0 error result="$YELLOW${MSG[common.check_failed]}$WHITE"
+    local -a options=(--retries 1 --low-level-retries 1)
+    set -o pipefail
+
+    # После первого непустого файла head закрывает канал, и rclone может получить SIGPIPE.
+    file="$(timeout -k 1s 5s rclone lsf -R --files-only --min-size 1B "${options[@]}" \
+        -- "$folder" </dev/null 2>/dev/null | head -n 1)" || listed=$?
+    if ((listed == 0)) && [[ -z "$file" ]]; then
+        result="${MSG[backup.remote.read_empty]}"
+    elif ((listed == 0 || listed == 141)) && [[ -n "$file" && "$file" != /* && "$file" != */ &&
+        "/$file/" != */../* && "/$file/" != */./* ]]; then
+        # Считаем байты в потоке, чтобы корректно обработать и NUL, и перевод строки.
+        if error="$({ timeout -k 1s 5s rclone cat --count 1 --max-depth 1 "${options[@]}" \
+                -- "${folder%/}/$file" </dev/null | wc -c | grep -Ex '[[:space:]]*1' >/dev/null; } 2>&1)"; then
+            result="$GREEN${MSG[common.available]}$WHITE"
+        elif [[ "$error" == *'403 Forbidden'* ]]; then
+            result="$YELLOW${MSG[backup.remote.read_denied]}$WHITE"
+        fi
+    fi
+    printf '\n%s — %s\n' "${MSG[backup.remote.read]}" "$result"
+)
+
 remote_info() {
-    local selected_remote="$rclone_remote" available
+    local selected_remote available remote label remote_choice=0
+    local -a remotes labels=()
     local remote_features about_supported about_output
     local folder_output folder_status connection_output
 
-    printf '\n%s\n' "${MSG[backup.remote.info]}"
-    printf -- "${MSG[backup.remote_ready]}\n" "$GREEN$selected_remote$WHITE"
+    mapfile -t remotes <<< "$1"
+    remotes=("${remotes[@]%:}")
+    if ((${#remotes[@]} > 1)); then
+        for remote in "${remotes[@]}"; do
+            label="$remote"
+            case "$remote" in
+                default=*|nomouse|--done) label="'$remote'" ;;
+            esac
+            [[ "$remote" != "$rclone_remote" ]] || label+=" (${MSG[backup.remote.default]})"
+            labels+=("$label")
+        done
+        printf '%s\n' "${MSG[backup.remote.choose]}"
+        choose_backup_menu_item remote_choice "${labels[@]}" || return 0
+    fi
+    selected_remote="${remotes[remote_choice]}"
+
+    printf '\n%s — %s\n' "${MSG[backup.remote.info]}" "$GREEN$selected_remote$WHITE"
     printf -- "${MSG[backup.remote_folder]}\n\n" "$GREEN$server$WHITE"
 
     if ! available="$(rclone listremotes 2>/dev/null)"; then
@@ -2292,7 +2616,7 @@ remote_info() {
         printf '%s\n\n' "${MSG[backup.no_remotes]}"
         return 1
     elif ! is_remote_configured "$selected_remote" "$available"; then
-        printf -- "${MSG[backup.remote_missing]}\n\n" "$YELLOW$selected_remote$WHITE" >&2
+        printf -- "${MSG[backup.site.remote_missing]}\n\n" "$YELLOW$selected_remote$WHITE" >&2
         return 1
     fi
 
@@ -2326,6 +2650,7 @@ remote_info() {
         if ! rclone size "${selected_remote}:${server}"; then
             printf -- "${MSG[common.size_failed]}\n" "$YELLOW$server$WHITE" >&2
         fi
+        show_backup_remote_read "${selected_remote}:${server}"
     else
         folder_status=$?
         if [[ "$folder_status" -eq 3 ]]; then
@@ -2486,8 +2811,8 @@ select_default_remote() {
         rclone_remote="$selected_remote"
         printf -- "${MSG[backup.remote.changed]}\n" "$GREEN$rclone_remote$WHITE"
         printf '%s\n' "${MSG[backup.remote.inherited]}"
-        if ((${#backup_lists[@]} > 0)); then
-            offer_backup_list_remote_update "$backupall2" "$rclone_remote"
+        if ((${#backup_lists[@]} > 1)); then
+            show_overview=1
         fi
     done
 }
@@ -2567,6 +2892,10 @@ backup_crypto_row() {
     available=$((columns - 12 - ${#status}))
     if ((target_width + details_width > available)); then
         details_width=${#details}
+        if ((details_width > available - 8 && available > 12)); then
+            details_width=$((available - 8))
+            details="(…${details:2-details_width}"
+        fi
         target_width=$((available - details_width))
         ((target_width < 8)) && target_width=8
         if ((${#target} > target_width)); then
@@ -2730,7 +3059,7 @@ backup_crypto_apply_policy_scope() {
     local scope="$1"
     local user="$2"
     local new_policy="$3"
-    local change_report counts changed_count replaced_count title warning changed_object type_label
+    local change_report counts changed_count replaced_count title warning changed_object type_label list_label
     local -a change_lines=() changed_objects=()
 
     change_report="$(backup_list_describe_archive_policy_scope_changes "$scope" "$user" "$new_policy")" || change_report=""
@@ -2759,6 +3088,8 @@ backup_crypto_apply_policy_scope() {
         else
             title="${MSG[backup.crypto.replace_server]}"
         fi
+        printf -v list_label -- "${MSG[backup.list_found]}" "$YELLOW$backupall2$WHITE"
+        title+=$'\n'"$list_label"
         printf -v warning -- "${MSG[backup.crypto.replaced]}\n${MSG[backup.crypto.total]}" \
             "$YELLOW$replaced_count$WHITE" "$YELLOW$changed_count$WHITE"
         if [[ "$scope" == server ]]; then
@@ -3175,49 +3506,57 @@ BACKUP_COPIED_SOURCE=""
 backup_crypto_choose_policy_from_site() {
     local current_user="$1"
     local current_target="$2"
-    local user target type db _remote policy _exclude normalized_policy details key_label label
+    local list_file list_label user target type db _remote policy _exclude normalized_policy details key_label label
     local choice index set_number next_set_number=1
     local target_width=0 details_width=0 terminal_columns
-    local -a labels=() source_users=() source_targets=() source_details=()
+    local -a labels=() source_names=() source_targets=() source_details=()
     local -a source_policies=() source_key_labels=()
     local -A set_number_by_policy=()
 
     BACKUP_COPIED_POLICY=""
     BACKUP_COPIED_SOURCE=""
 
-    while IFS=';' read -r user target type db _remote policy _exclude || [[ -n "$user" ]]; do
-        [[ -n "$user" && -n "$target" && "$user" != \#* ]] || continue
-        type="$(backup_crypto_trim "$type")"
-        [[ "${type,,}" == site ]] || continue
-        [[ "$user" == "$current_user" && "$target" == "$current_target" ]] && continue
-        backup_parse_archive_policy "$policy" || continue
-        [[ "$BACKUP_ARCHIVE_MODE" == crypto ]] || continue
+    for list_file in "${backup_lists[@]}"; do
+        list_label="${list_file#"$SCRIPT_DIR"/}"
+        while IFS=';' read -r user target type db _remote policy _exclude || [[ -n "$user" ]]; do
+            [[ -n "$user" && -n "$target" && "$user" != \#* ]] || continue
+            type="$(backup_crypto_trim "$type")"
+            [[ "${type,,}" == site ]] || continue
+            [[ "$list_file" == "$backupall2" && "$user" == "$current_user" && "$target" == "$current_target" ]] && continue
+            backup_parse_archive_policy "$policy" || continue
+            [[ "$BACKUP_ARCHIVE_MODE" == crypto ]] || continue
 
-        normalized_policy="$(backup_crypto_policy_value "${BACKUP_AGE_RECIPIENTS[@]}")"
-        if [[ -z "${set_number_by_policy[$normalized_policy]+x}" ]]; then
-            if backup_validate_age_recipients; then
-                set_number_by_policy["$normalized_policy"]="$next_set_number"
-                next_set_number=$((next_set_number + 1))
-            else
-                set_number_by_policy["$normalized_policy"]=0
+            normalized_policy="$(backup_crypto_policy_value "${BACKUP_AGE_RECIPIENTS[@]}")"
+            if [[ -z "${set_number_by_policy[$normalized_policy]+x}" ]]; then
+                if backup_validate_age_recipients; then
+                    set_number_by_policy["$normalized_policy"]="$next_set_number"
+                    next_set_number=$((next_set_number + 1))
+                else
+                    set_number_by_policy["$normalized_policy"]=0
+                fi
             fi
-        fi
-        set_number="${set_number_by_policy[$normalized_policy]}"
-        ((set_number > 0)) || continue
-        if ((${#BACKUP_AGE_RECIPIENTS[@]} == 1)); then
-            printf -v key_label -- "${MSG[backup.crypto.one_set]}" "$set_number"
-        else
-            printf -v key_label -- "${MSG[backup.crypto.two_set]}" "$set_number"
-        fi
-        details="($user, ${MSG[common.site_label]})"
-        source_users+=("$user")
-        source_targets+=("$target")
-        source_details+=("$details")
-        source_policies+=("$normalized_policy")
-        source_key_labels+=("$key_label")
-        ((${#target} > target_width)) && target_width=${#target}
-        ((${#details} > details_width)) && details_width=${#details}
-    done < "$backupall2"
+            set_number="${set_number_by_policy[$normalized_policy]}"
+            ((set_number > 0)) || continue
+            if ((${#BACKUP_AGE_RECIPIENTS[@]} == 1)); then
+                printf -v key_label -- "${MSG[backup.crypto.one_set]}" "$set_number"
+            else
+                printf -v key_label -- "${MSG[backup.crypto.two_set]}" "$set_number"
+            fi
+            if ((${#backup_lists[@]} > 1)); then
+                details="($user, $list_label)"
+                source_names+=("$target $details")
+            else
+                details="($user, ${MSG[common.site_label]})"
+                source_names+=("$target ($user)")
+            fi
+            source_targets+=("$target")
+            source_details+=("$details")
+            source_policies+=("$normalized_policy")
+            source_key_labels+=("$key_label")
+            ((${#target} > target_width)) && target_width=${#target}
+            ((${#details} > details_width)) && details_width=${#details}
+        done < "$list_file"
+    done
 
     clear
     printf '%s\n\n' "${MSG[backup.crypto.copy]}"
@@ -3237,7 +3576,7 @@ backup_crypto_choose_policy_from_site() {
     printf '%s\n' "${MSG[backup.crypto.choose_site]}"
     backup_crypto_select choice 0 current 54 "${labels[@]}" || return 1
     BACKUP_COPIED_POLICY="${source_policies[$choice]}"
-    BACKUP_COPIED_SOURCE="${source_targets[$choice]} (${source_users[$choice]})"
+    BACKUP_COPIED_SOURCE="${source_names[$choice]}"
     return 0
 }
 
@@ -3451,7 +3790,7 @@ backup_crypto_object_actions() {
 }
 
 backup_crypto_management_menu() {
-    local default_index=0
+    local default_index=0 selected_list
     local choice line_no user target type type_label db _remote policy _exclude mode label details
     local target_width details_width index terminal_columns
     local menu_right_x action_x selected_row
@@ -3464,6 +3803,10 @@ backup_crypto_management_menu() {
         backup_crypto_wait
         return 1
     fi
+
+    select_backup_list selected_list || return 1
+    # Все операции записи используют выбранный список только до выхода из этого меню.
+    local backupall2="$selected_list"
 
     while true; do
         labels=()
@@ -4117,55 +4460,6 @@ restore_backup_menu() {
     done
 }
 
-choose_backup_menu_item() {
-    local result_var="$1"
-    shift
-    local offset=0 page_size=250 page_count choice has_done=0 previous_index next_index
-    local -a page menu_options=(nomouse)
-
-    if [[ "${1:-}" == --done ]]; then
-        has_done=1
-        menu_options=("default=0")
-        shift
-    fi
-
-    while true; do
-        # vertical_menu возвращает индекс через код выхода. Код 255 означает Esc.
-        page=("${@:offset+1:page_size}")
-        page_count=${#page[@]}
-        if ((has_done)); then
-            page=("${MSG[common.done]}" "${page[@]}")
-        fi
-        previous_index=-1
-        next_index=-1
-        if ((offset > 0)); then
-            previous_index=${#page[@]}
-            page+=("${MSG[common.previous_page]}")
-        fi
-        if ((offset + page_count < $#)); then
-            next_index=${#page[@]}
-            page+=("${MSG[common.next_page]}")
-        fi
-        ((has_done)) || page+=("${MSG[common.cancel]}")
-        vertical_menu "current" 2 12 5 "${menu_options[@]}" "${page[@]}"
-        choice=$?
-        if ((has_done && choice == 0)); then
-            return 1
-        fi
-        if ((choice < page_count + has_done)); then
-            printf -v "$result_var" '%d' "$((offset + choice - has_done))"
-            return 0
-        fi
-        if ((choice == previous_index)); then
-            offset=$((offset - page_size))
-        elif ((choice == next_index)); then
-            offset=$((offset + page_size))
-        else
-            return 1
-        fi
-    done
-}
-
 backup_list_remote_summary() {
     local list_file="$1" format="${2:-summary}"
 
@@ -4217,11 +4511,21 @@ backup_list_remote_summary() {
 select_backup_list() {
     local -n selected_list_ref="$1"
     local list_file list_name first_list_name remote_summary list_choice=0
-    local -a list_menu=()
+    local -a list_menu=() list_paths=()
 
-    if ((${#backup_lists[@]} > 1)); then
-        first_list_name="${backup_lists[0]##*/}"
+    if [[ -n "${2:-}" ]]; then
+        local -n records_ref="$2"
+        # Сохраняем порядок списков, в том числе основной список на первом месте.
         for list_file in "${backup_lists[@]}"; do
+            [[ -n "${records_ref[$list_file]+x}" ]] && list_paths+=("$list_file")
+        done
+    else
+        list_paths=("${backup_lists[@]}")
+    fi
+
+    if ((${#list_paths[@]} > 1)); then
+        first_list_name="${list_paths[0]##*/}"
+        for list_file in "${list_paths[@]}"; do
             list_name="${list_file##*/}"
             # Основной список может иметь то же имя в другом каталоге.
             if [[ "$list_name" == "$first_list_name" ]] && ((${#list_menu[@]} > 0)); then
@@ -4230,7 +4534,11 @@ select_backup_list() {
             case "$list_name" in
                 default=*|nomouse) list_name="'$list_name'" ;;
             esac
-            if ! remote_summary="$(backup_list_remote_summary "$list_file" 2>/dev/null)"; then
+            if [[ -n "${2:-}" && -n "${records_ref[$list_file]:-}" ]]; then
+                # У других объектов в этом же списке могут быть свои подключения.
+                remote_summary="$(backup_list_remote_summary /dev/stdin <<< "${records_ref[$list_file]}")" ||
+                    remote_summary="${MSG[backup.list.remotes_unavailable]}"
+            elif ! remote_summary="$(backup_list_remote_summary "$list_file" 2>/dev/null)"; then
                 remote_summary="${MSG[backup.list.remotes_unavailable]}"
             fi
             list_menu+=("$list_name ($remote_summary)")
@@ -4238,7 +4546,7 @@ select_backup_list() {
         printf '%s\n' "${MSG[backup.list.choose_list]}"
         choose_backup_menu_item list_choice "${list_menu[@]}" || return 1
     fi
-    selected_list_ref="${backup_lists[list_choice]:-}"
+    selected_list_ref="${list_paths[list_choice]:-}"
     if [[ ! -f "$selected_list_ref" || ! -r "$selected_list_ref" ]]; then
         printf -- "${MSG[common.file_unavailable]}\n" "$LRED${selected_list_ref:-$backupall2}$WHITE" >&2
         return 1
@@ -4247,7 +4555,7 @@ select_backup_list() {
 
 select_backup_remote() {
     local result_var="$1"
-    local mode="$2" allowed_remotes="${3:-}" remotes_output remote remote_label remote_choice=0
+    local mode="$2" remotes_output remote remote_label remote_choice=0
     local -a remotes=() remote_menu=()
 
     if ! remotes_output="$(rclone listremotes 2>/dev/null)"; then
@@ -4266,7 +4574,7 @@ select_backup_remote() {
         fi
         while IFS= read -r remote; do
             remote="${remote%:}"
-            if [[ -n "$allowed_remotes" ]] && ! grep -Fxq -- "$remote" <<< "$allowed_remotes"; then
+            if [[ "$mode" == site && -n "${3:-}" ]] && ! grep -Fxq -- "$remote" <<< "$3"; then
                 continue
             fi
             remotes+=("$remote")
@@ -4278,7 +4586,16 @@ select_backup_remote() {
         printf '%s\n' "${MSG[backup.list.no_matching_remotes]}" >&2
         return 1
     fi
-    choose_backup_menu_item remote_choice "${remote_menu[@]}" || return 1
+    # При отсутствии подключений по-прежнему спрашиваем, записывать ли значение по умолчанию.
+    if ((${#remote_menu[@]} > 1)) || [[ -z "$remotes_output" ]]; then
+        case "$mode" in
+            assign) printf -- "${MSG[backup.list.choose_all]}\n" "$YELLOW${3##*/}$WHITE" ;;
+            update) printf '%s\n' "${MSG[backup.list.choose_new_remote]}" ;;
+            site) printf '%s\n' "${MSG[backup.site.choose_remote]}" ;;
+            archive) printf '%s\n' "${MSG[backup.list.choose_upload]}" ;;
+        esac
+        choose_backup_menu_item remote_choice "${remote_menu[@]}" || return 1
+    fi
     printf -v "$result_var" '%s' "${remotes[remote_choice]}"
 }
 
@@ -4289,13 +4606,17 @@ select_new_site_backup_remote() {
         printf '%s\n' "${MSG[backup.site.check_list]}" >&2
         return 1
     fi
+    if [[ "${3:-}" == menu && "$local_has_remote" == 0 && "$list_remotes" != *$'\n'* &&
+          -n "${list_remotes:-$rclone_remote}" ]]; then
+        printf -v "$result_var" '%s' "${list_remotes:-$rclone_remote}"
+        return 0
+    fi
     if ! command -v rclone >/dev/null 2>&1; then
         printf -- "${MSG[common.command_missing]}\n" rclone >&2
         return 1
     fi
     if [[ -z "$list_remotes" || "$list_remotes" == *$'\n'* ]]; then
-        printf '%s\n' "${MSG[backup.site.choose_remote]}"
-        select_backup_remote "$result_var" assign "$list_remotes"
+        select_backup_remote "$result_var" site "$list_remotes"
         return $?
     fi
     if ! available="$(rclone listremotes 2>/dev/null)"; then
@@ -4431,7 +4752,7 @@ offer_new_site_backup() {
         printf '%s\n' "${MSG[backup.site.setup]}"
     elif ! new_site_backup_list_ready "$list_file"; then
         printf '%s\n' "${MSG[backup.site.check_list]}"
-    elif ! site_record="$(addable_current_backup_site "$list_file")"; then
+    elif ! site_record="$(current_backup_site)" || ! backup_site_absent_from_list "$list_file" "$site_record"; then
         printf -- "${MSG[backup.site.check_site]}\n" "$YELLOW$list_file$WHITE"
     else
         IFS=';' read -r site_user site_name <<< "$site_record"
@@ -4466,7 +4787,6 @@ backup_all_from_menu() {
 
     select_backup_list selected_list || return 1
     printf -- "${MSG[backup.list_found]}\n" "$YELLOW$selected_list$WHITE"
-    printf '%s\n' "${MSG[backup.list.choose_upload]}"
     select_backup_remote backup_remote archive || return 1
     backupall all "$selected_list" "$backup_remote"
 }
@@ -4475,8 +4795,7 @@ assign_backup_list_remote_from_menu() {
     local selected_list selected_remote=""
 
     select_backup_list selected_list || return 1
-    printf -- "${MSG[backup.list.choose_all]}\n" "$YELLOW${selected_list##*/}$WHITE"
-    select_backup_remote selected_remote assign || return 1
+    select_backup_remote selected_remote assign "$selected_list" || return 1
     offer_backup_list_remote_update "$selected_list" "$selected_remote"
 }
 
@@ -4494,8 +4813,95 @@ if [[ -n "$BACKUP_REMOTE_MENU_MODE" ]]; then
     exit $?
 fi
 
+show_backup_list_summary() (
+    local -n schedules="$1"
+    local fallback="$2" list_file name user target remote policy objects encrypted connections job
+    local column offset terminal_columns width=16 excess reduction has_encrypted=0
+    local -a titles=("${MSG[backup.summary.list]}" "${MSG[backup.summary.remote]}" "${MSG[backup.summary.objects]}" "${MSG[backup.summary.encryption]}" CRON)
+    local -a values=("${titles[@]}") widths=() row=()
+    local -A seen=() modes=()
+
+    for list_file in "${backup_lists[@]}"; do
+        objects=0
+        encrypted=0
+        connections=""
+        seen=()
+        while IFS=';' read -r user target _ _ remote policy _ || [[ -n "$user" ]]; do
+            [[ -n "$user" && -n "$target" && "$user" != \#* ]] || continue
+            if [[ -z "${modes[policy:$policy]:-}" ]]; then
+                backup_parse_archive_policy "$policy" || :
+                modes["policy:$policy"]="$BACKUP_ARCHIVE_MODE"
+            fi
+            [[ "${modes[policy:$policy]}" == plain || "${modes[policy:$policy]}" == crypto ]] || continue
+            ((++objects))
+            if [[ "${modes[policy:$policy]}" == crypto ]]; then
+                ((++encrypted))
+                has_encrypted=1
+            fi
+            remote="${remote#"${remote%%[![:space:]]*}"}"
+            remote="${remote%"${remote##*[![:space:]]}"}"
+            remote="${remote:-${rclone_remote:-—}}"
+            if [[ -z "${seen[$remote]:-}" ]]; then
+                connections+="${connections:+, }$remote"
+                seen[$remote]=1
+            fi
+        done < "$list_file"
+        name="${list_file##*/}"
+        if [[ "$list_file" == "$backupall2" && "$list_file" != "$SCRIPT_DIR/$name" ]]; then
+            name+=" (${MSG[backup.list.main]})"
+        fi
+        row=("$name" "${connections:-—}" "$objects" "$encrypted")
+        while IFS= read -r job; do
+            values+=("${row[@]}" "$job")
+            row=("" "" "" "")
+        done <<< "${schedules[$list_file]:-$fallback}"
+    done
+    if ((has_encrypted)) && ! backup_crypto_available; then
+        printf -- "${MSG[backup.age_missing]}\n" "${LRED}age${WHITE}"
+    fi
+
+    # По одной строке на задание. При нехватке места переносим длинные значения.
+    for offset in "${!values[@]}"; do
+        column=$((offset % 5))
+        if ((${#values[offset]} > ${widths[column]:-0})); then
+            widths[column]=${#values[offset]}
+        fi
+    done
+    terminal_columns="$(tput cols 2>/dev/null)" || terminal_columns=80
+    [[ "$terminal_columns" =~ ^[1-9][0-9]*$ ]] || terminal_columns=80
+    for column in "${!widths[@]}"; do
+        width=$((width + widths[column]))
+    done
+    excess=$((width - terminal_columns))
+    for column in 1 0 4; do
+        ((excess > 0)) || break
+        reduction=$((widths[column] - ${#titles[column]}))
+        ((reduction <= excess)) || reduction=$excess
+        widths[column]=$((widths[column] - reduction))
+        excess=$((excess - reduction))
+    done
+    print_backup_objects_border '┌' '┬' '┐' "${widths[@]}"
+    for ((offset = 0; offset < ${#values[@]}; offset += 5)); do
+        row=("${values[@]:offset:5}")
+        while [[ -n "${row[0]}${row[1]}${row[4]}" ]]; do
+            printf '│'
+            for column in "${!widths[@]}"; do
+                print_backup_objects_cell "${row[column]:0:widths[column]}" "${widths[column]}"
+                row[column]="${row[column]:widths[column]}"
+            done
+            printf '\n'
+        done
+        if ((offset == 0)); then
+            print_backup_objects_border '├' '┼' '┤' "${widths[@]}"
+        fi
+    done
+    print_backup_objects_border '└' '┴' '┘' "${widths[@]}"
+)
+
 show_backup_overview() {
-    local cron_command="/root/rish/backup2.sh auto"
+    local cron_command="$SCRIPT_DIR/backup2.sh auto" cron job expression list_file quoted_list fallback="—"
+    local list_count=${#backup_lists[@]}
+    local -A schedules_by_list=()
 
     if ((local_remote_ready)); then
         printf -- "${MSG[backup.remote_ready]}\n" "$GREEN$rclone_remote$WHITE"
@@ -4508,37 +4914,92 @@ show_backup_overview() {
     printf -- "${MSG[backup.keep_last]}\n" keeplast "$GREEN$keeplast$WHITE"
     printf -- "${MSG[backup.keep_monthly]}\n" keepmonthly "$GREEN$keepmonthly$WHITE"
 
-    if ((local_has_list)); then
-        printf -- "${MSG[backup.list_found]}\n" "$GREEN$backupall2$WHITE"
-    elif ((${#backup_lists[@]} > 0)); then
-        printf -- "${MSG[backup.list_unavailable]}\n" "$YELLOW$backupall2$WHITE"
-        printf -- "${MSG[backup.other_lists]}\n" "$YELLOW$SCRIPT_DIR$WHITE"
-    else
+    if ((list_count == 0)); then
         printf -- "${MSG[common.file_missing]}\n" "$YELLOW$backupall2$WHITE"
         printf '\n%s\n' "${MSG[backup.setup]}"
         printf -- "${MSG[backup.setup_remote]}\n\n" "${MSG[backup.menu.select_remote]}"
         printf -- "${MSG[backup.setup_list]}\n" "${MSG[backup.menu.create_list]}"
+    elif ((!local_has_list)); then
+        printf -- "${MSG[backup.list_unavailable]}\n" "$YELLOW$backupall2$WHITE"
     fi
 
     echo
-    if ((!local_has_list && ${#backup_lists[@]} > 0)); then
+    if cron="$(backup_cron_jobs "$SCRIPT_DIR/backup2.sh")"; then
+        while IFS= read -r job; do
+            [[ -n "$job" ]] || continue
+            expression="${job%%$'\t'*}"
+            list_file="${job##*$'\t'}"
+            list_file="${list_file:-$backupall2}"
+            schedules_by_list[$list_file]+="${schedules_by_list[$list_file]:+$'\n'}$expression"
+        done <<< "$cron"
+    else
+        printf '%s\n' "${MSG[backup.cron_error]}"
+        fallback="?"
+    fi
+    if ((list_count > 0)); then
+        show_backup_list_summary schedules_by_list "$fallback"
+        echo
+    elif [[ -n "${schedules_by_list[$backupall2]:-}" ]]; then
+        while IFS= read -r expression; do
+            printf -- "${MSG[backup.cron_found]}\n" "$GREEN$expression$WHITE"
+        done <<< "${schedules_by_list[$backupall2]}"
+        echo
+    fi
+
+    list_file="${backup_lists[0]:-$backupall2}"
+    if ((list_count > 1)) || [[ "$fallback" == "?" || -n "${schedules_by_list[$list_file]:-}" ]]; then
+        return 0
+    fi
+    if [[ "$list_file" != "$backupall2" ]]; then
         printf '%s\n' "${MSG[backup.cron_list]}"
-        printf '  %s %q\n' "$cron_command" "${backup_lists[0]}"
-    elif crontab -l 2>/dev/null | grep -E '^[^#]*[[:space:]]/root/rish/backup2\.sh[[:space:]]+(--no-dereference[[:space:]]+)?auto([[:space:]]|$)' >/dev/null; then
-        printf -- "${MSG[backup.cron_found]}\n" "$GREEN$cron_command$WHITE"
+        printf -v quoted_list '%q' "$list_file"
+        printf '  %s %s\n' "$cron_command" "${quoted_list//%/\\%}"
     else
         if [[ -z "$suggested_cron_time" ]]; then
             printf -v suggested_cron_time '%02d %s' "$(shuf -i 0-59 -n 1)" "$(shuf -i 1-5 -n 1)"
         fi
-        if ((${#backup_lists[@]} == 0)); then
+        if ((list_count == 0)); then
             printf '3. '
         fi
         printf '%s\n' "${MSG[backup.cron_setup]}"
         printf '  %s * * * %s >/dev/null 2>&1\n' "$suggested_cron_time" "$cron_command"
     fi
-    show_enabled_backup_objects
     echo
 }
+
+backup_journal_menu() (
+    local rows columns line output
+    local -a filter
+    set -o pipefail
+
+    while true; do
+        vertical_menu current 2 0 5 nomouse default=2 "${MSG[backup.journal.alerts]}" \
+            "${MSG[backup.journal.joomla]}" "${MSG[common.back]}"
+        case $? in
+            0) filter=(-t rish-backup) ;;
+            # Без явного шаблона journalctl считает отсутствие экземпляров службы ошибкой.
+            1) filter=(-u 'rish-joomla-backup@.service' -u 'rish-joomla-backup@*.service') ;;
+            *) return 0 ;;
+        esac
+
+        # Три пункта, две строки рамки и отступ между журналом и меню.
+        read -r rows columns <<< "$(stty size 2>/dev/null)"
+        [[ "$rows" =~ ^[1-9][0-9]*$ ]] || rows=24
+        [[ "$columns" =~ ^[1-9][0-9]*$ ]] || columns=80
+        rows=$((rows > 6 ? rows - 6 : 1))
+
+        # Одна запись может занимать несколько строк, в том числе из-за ширины окна.
+        if ! output="$(journalctl --quiet --no-pager --no-hostname -n "$rows" "${filter[@]}" |
+            while IFS= read -r -n "$columns" line || [[ -n "$line" ]]; do
+                [[ -z "$line" ]] || printf '%s\n' "${line//[[:cntrl:]]/ }"
+            done | tail -n "$rows")"; then
+            output="${MSG[backup.journal.failed]}"
+        elif [[ -z "$output" ]]; then
+            output="${MSG[backup.journal.empty]}"
+        fi
+        printf '\n%s\n\n' "$output"
+    done
+)
 
 append_backup_remote_menu_item() {
     menu_items+=("${MSG[backup.menu.select_remote]}")
@@ -4548,6 +5009,7 @@ append_backup_remote_menu_item() {
 show_overview=1
 suggested_cron_time=""
 site_added_message=""
+current_site_record=""
 while true; do
     local_has_list=0
     local_remote_ready=0
@@ -4587,12 +5049,12 @@ while true; do
         fi
     fi
     # Добавление текущего сайта тоже может создать первый список.
-    if ((${#backup_lists[@]} > 0 || local_remote_ready)) && current_site_record="$(addable_current_backup_site)"; then
+    if ((${#backup_lists[@]} > 0 || local_remote_ready)) && collect_addable_backup_sites; then
         printf -v menu_label -- "${MSG[backup.menu.add_current_site]}" "${current_site_record#*;}"
         menu_items+=("$menu_label")
         menu_actions+=("add_current_site")
     fi
-    if ((local_has_remote)) && selected_backup_record >/dev/null; then
+    if ((local_has_remote)) && collect_selected_backup_records; then
         printf -v menu_label -- "${MSG[backup.menu.backup_selected]}" "$BACKUP_MC_NAME"
         menu_items+=("$menu_label")
         menu_actions+=("backup_selected")
@@ -4605,13 +5067,15 @@ while true; do
         menu_items+=("${MSG[archive.download]}" "${MSG[archive.restore_remote]}")
         menu_actions+=("restore" "restore_stream")
     fi
-    if ((local_has_list)) && backup_crypto_available; then
+    if ((${#backup_lists[@]} > 0)) && backup_crypto_available; then
         menu_items+=("${MSG[backup.menu.crypto]}")
         menu_actions+=("crypto")
     fi
     menu_items+=("${MSG[backup.menu.joomla_backup]}")
     menu_actions+=("joomla_backup")
     if ((${#backup_lists[@]} > 0)); then
+        menu_items+=("${MSG[backup.menu.show_list]}")
+        menu_actions+=("show_list")
         menu_items+=("${MSG[backup.menu.update_list]}")
         menu_actions+=("update_list")
         if ((local_has_remote)); then
@@ -4622,13 +5086,12 @@ while true; do
         menu_actions+=("create_list")
         append_backup_remote_menu_item
     fi
-    if ((local_remote_ready)); then
-        printf -v menu_label -- "${MSG[backup.menu.remote_info]}" "$rclone_remote"
-        menu_items+=("$menu_label")
+    if ((local_has_remote)); then
+        menu_items+=("${MSG[backup.menu.remote_info]}")
         menu_actions+=("remote_info")
     fi
-    menu_items+=("${MSG[backup.menu.edit_config]}" "${MSG[common.exit]}")
-    menu_actions+=("edit_config" "exit")
+    menu_items+=("${MSG[backup.menu.edit_config]}" "${MSG[backup.menu.journal]}" "${MSG[common.exit]}")
+    menu_actions+=("edit_config" "journal" "exit")
 
     # Оставляем место для рамки vertical_menu и отступа слева.
     menu_columns=$(tput cols 2>/dev/null) || menu_columns=80
@@ -4649,7 +5112,7 @@ while true; do
     case "${menu_actions[$choice]}" in
         add_current_site)
             # Подтверждение выводим под обновлённой таблицей. Ошибки остаются в stderr.
-            if site_added_message=$(add_current_backup_site); then
+            if add_current_site_from_menu; then
                 clear
                 show_overview=1
             fi
@@ -4658,17 +5121,25 @@ while true; do
         backup_all) backup_all_from_menu ;;
         restore) restore_backup_menu ;;
         restore_stream) restore_backup_menu stream ;;
-        crypto) backup_crypto_management_menu ;;
+        crypto) backup_crypto_management_menu && show_overview=1 ;;
         joomla_backup) backup_joomla_setup_menu ;;
+        show_list)
+            selected_backup_list=""
+            if select_backup_list selected_backup_list; then
+                printf -- "${MSG[backup.list_found]}\n" "$GREEN$selected_backup_list$WHITE"
+                show_enabled_backup_objects "$selected_backup_list"
+            fi
+            ;;
         update_list)
             selected_backup_list=""
-            select_backup_list selected_backup_list && updatelist "$selected_backup_list"
+            select_backup_list selected_backup_list && updatelist "$selected_backup_list" && show_overview=1
             ;;
-        assign_list_remote) assign_backup_list_remote_from_menu ;;
-        create_list) createlist ;;
+        assign_list_remote) assign_backup_list_remote_from_menu && show_overview=1 ;;
+        create_list) create_backup_list_from_menu && show_overview=1 ;;
         select_remote) select_default_remote ;;
-        remote_info) remote_info ;;
+        remote_info) remote_info "$backup_remotes" ;;
         edit_config) edit_backup_config ;;
+        journal) backup_journal_menu ;;
         exit) break ;;
     esac
 done

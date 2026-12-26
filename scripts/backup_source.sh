@@ -23,7 +23,11 @@ backup_free_bytes() {
 # после каждого этапа экспорта или скачивания в каталог сайта.
 backup_export_blocks() {
     local available reserve="$BACKUP_EXPORT_RESERVE_BYTES"
-    if ! available="$(backup_free_bytes "$1")" || ((available < reserve + 1024)); then
+    if ! available="$(backup_free_bytes "$1")"; then
+        printf -- "${MSG[common.parts.space_failed]}\n" "$1" >&2
+        return 1
+    fi
+    if ((available < reserve + 1024)); then
         printf -- "${MSG[joomla_backup.reserve]}\n" "$((reserve / 1024 / 1024))" >&2
         return 1
     fi
@@ -119,4 +123,61 @@ collect_backup_lists() {
         [[ "$list_file" -ef "$main_list" ]] && continue
         lists_ref+=("$list_file")
     done
+}
+
+# Расписание, CRON_TZ и путь к списку через табуляцию. Пустой путь означает основной список.
+backup_cron_jobs() {
+    local cron
+    if ! cron="$(LC_ALL=C crontab -l -u root 2>&1)"; then
+        [[ "$cron" == "no crontab for root" ]] && return 0
+        return 1
+    fi
+    awk -v script="$1" '
+        # Читаем аргументы без исполнения команд из crontab.
+        function argument(    token, quote, c) {
+            sub(/^[[:space:]]+/, "", rest)
+            if (rest ~ /^(#|[0-9]*[<>]|[&|;])/) return ""
+            while (length(rest)) {
+                c = substr(rest, 1, 1)
+                if (!quote && c ~ /[[:space:]<>&|;]/) break
+                rest = substr(rest, 2)
+                if (!quote && (c == "\"" || c == "\047")) quote = c
+                else if (c == quote) quote = ""
+                else if (c == "\\" && quote != "\047") {
+                    token = token substr(rest, 1, 1)
+                    rest = substr(rest, 2)
+                } else token = token c
+            }
+            return quote ? "-" : token
+        }
+        /^[[:space:]]*($|#)/ { next }
+        /^[[:space:]]*CRON_TZ[[:space:]]*=/ {
+            rest = $0
+            sub(/^[^=]*=/, "", rest)
+            zone = argument()
+            if (zone !~ /^[[:alnum:]_.+\/-]+$/) zone = ""
+            next
+        }
+        /^[[:space:]]*[[:alpha:]_][[:alnum:]_]*[[:space:]]*=/ { next }
+        {
+            if ($1 ~ /^@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)$/) fields = 1
+            else if (NF >= 6) fields = 5
+            else next
+            rest = $0
+            expression = ""
+            for (i = 1; i <= fields; i++) {
+                expression = expression (i > 1 ? " " : "") $i
+                sub(/^[[:space:]]*[^[:space:]]+/, "", rest)
+            }
+            command = argument()
+            if (command ~ /^(\/(usr\/)?bin\/)?(ba)?sh$/) {
+                command = argument()
+                if (command == "--") command = argument()
+            }
+            if (command != script) next
+            mode = argument()
+            if (mode == "--no-dereference") mode = argument()
+            if (mode == "auto") print expression "\t" zone "\t" argument()
+        }
+    ' <<< "$cron"
 }

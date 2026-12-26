@@ -25,11 +25,12 @@ cloud_list_remote() {
         --include "/$prefix${SITE_NAME}_*.tar.gz*.rish-origin.txt" --include "/$prefix${SITE_NAME}.tar.gz*.rish-origin.txt" \
         "$@" -- "$path/" </dev/null) > "$output" || result=$?
     # Пока для пользователя нет ни одной копии, самого каталога может ещё не быть.
-    if ((result == 3)); then
-        : > "$output"
-    else
-        return "$result"
-    fi
+    case "$result" in
+        0) return 0 ;;
+        3) : > "$output" ;;
+        124) return 124 ;;
+        *) return 31 ;; # Ошибка получения списка, до чтения файлов ещё не дошли.
+    esac
 }
 
 cloud_manifests() {
@@ -48,7 +49,7 @@ cloud_snapshot_id() {
 }
 
 # Копии без отметки проверяются по спискам частей. Если отметка есть, она должна совпасть.
-# 2 означает несоответствие отметки; 1 — ошибку проверки.
+# 2 означает несоответствие отметки, 124 — тайм-аут, 1 — прочую ошибку проверки.
 cloud_verify_origin() {
     local seconds="$1" path="$2" scratch="$3" listing="$4" tar_name="$5" sql_name="$6"
     local sidecar="$tar_name.rish-origin.txt" listed_origin size tar_count sql_count
@@ -67,11 +68,12 @@ cloud_verify_origin() {
     size="$(wc -c < "$scratch/origin.expected")" || return 1
     size="${size//[[:space:]]/}"
     [[ "$listed_origin" == "1:$size" ]] || return 2
-    if ! (ulimit -f 4 && timeout -k 2s "${seconds}s" rclone cat --max-depth 1 \
+    (ulimit -f 4 && timeout -k 2s "${seconds}s" rclone cat --max-depth 1 \
         --contimeout 4s --timeout 6s --retries 1 --low-level-retries 1 \
-        -- "$path/$sidecar" </dev/null) > "$scratch/origin.actual"; then
+        -- "$path/$sidecar" </dev/null) > "$scratch/origin.actual" || {
+        [[ $? != 124 ]] || return 124
         return 1
-    fi
+    }
     if ! cmp -s -- "$scratch/origin.expected" "$scratch/origin.actual"; then
         return 2
     fi
@@ -130,7 +132,7 @@ cloud_refresh() (
     trap 'exit 1' HUP INT TERM
 
     deadline=$((SECONDS + 65))
-    cloud_list_remote 40 2 "$base" "$scratch/listing" '????.??.??/' -R || return 1
+    cloud_list_remote 40 2 "$base" "$scratch/listing" '????.??.??/' -R || return "$?"
     cloud_collect_candidates "$scratch" | sort -ru -t ';' -k1,1 -k2,2 -k3,3 > "$scratch/candidates" ||
         return 1
     : > "$scratch/rows" || return 1
@@ -138,19 +140,19 @@ cloud_refresh() (
         ((count < 10)) || break
         if ((SECONDS >= deadline)); then
             printf '%s\n' "${MSG[common.storage_timeout]}" >&2
-            return 1
+            return 124
         fi
         listing="$scratch/days/$day"
         cloud_manifests "$listing" "$scratch" "$tar_name" "$sql_name" || continue
         budget=$((deadline - SECONDS))
-        ((budget > 0)) || return 1
+        ((budget > 0)) || return 124
         ((budget <= 8)) || budget=8
         origin=0
         cloud_verify_origin "$budget" "$base/$day" "$scratch" "$listing" "$tar_name" "$sql_name" || origin=$?
         case "$origin" in
             0) ;;
             2) legacy=true; continue ;;
-            *) return 1 ;;
+            *) return "$origin" ;;
         esac
 
         snapshot="$(cloud_snapshot_id "$base/$day" "$scratch" "$timestamp")" || return 1
@@ -177,8 +179,10 @@ cloud_refresh() (
              day: .[4], timestamp: .[5], tar: .[6], sql: .[7]}
         ]}
     ' < "$scratch/rows" > "$output" &&
+        printf '%s;%s;%s;%s\n' "$SITE_USER" "$SITE_NAME" "$DATABASE" "$base" > "$scratch/target" &&
         chgrp -- "$SITE_GID" "$output" && chmod 0640 -- "$output" &&
-        mv -fT -- "$output" "$STATUS_DIR/cloud-catalog.json"
+        mv -fT -- "$output" "$STATUS_DIR/cloud-catalog.json" &&
+        mv -fT -- "$scratch/target" "$WORK_DIR/cloud-target"
 )
 
 cloud_staged_blocks() {
@@ -257,34 +261,40 @@ cloud_read_archive() (
 
 cloud_import() (
     set -o pipefail
-    local id="$1" base scratch record day timestamp tar_name sql_name archive archive_id previous lock_fd
+    local id="$1" base scratch record day timestamp tar_name sql_name archive archive_id previous="" lock_fd origin=0
     local catalog="$STATUS_DIR/cloud-catalog.json"
     [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
     [[ -f "$catalog" && ! -L "$catalog" && "$(stat -c '%u:%g:%a' -- "$catalog")" == "0:$SITE_GID:640" ]] ||
         return 1
-    cloud_storage_path base || return 1
     if ! record="$(jq -er --arg id "$id" '
         select(.schema == 2) | [.snapshots[] | select(.id == $id)] | select(length == 1) |
         .[0] | [.day, .timestamp, .tar, .sql] | select(all(.[]; type == "string" and length > 0)) | join(";")
     ' "$catalog")"; then
         printf '%s\n' "${MSG[common.storage_missing]}" >&2
-        return 1
+        return 30
     fi
     IFS=';' read -r day timestamp tar_name sql_name <<< "$record"
     [[ ! -L "$BACKUP_LOCK" && ( ! -e "$BACKUP_LOCK" || -f "$BACKUP_LOCK" ) ]] || return 1
     exec {lock_fd}>>"$BACKUP_LOCK" || return 1
     flock -w 300 -E 75 "$lock_fd" || return "$?"
+    # За время ожидания администратор мог изменить запись в выбранном списке.
+    cloud_storage_path base || return 1
     backup_cleanup_exports "$DOWNLOADS" || return 1
     scratch="$(mktemp -d -- "$DOWNLOADS/.export.XXXXXXXX")" || return 1
     trap 'rm -rf -- "$scratch"' EXIT
     trap 'exit 1' HUP INT TERM
-    if ! cloud_list_remote 12 1 "$base/$day" "$scratch/parts" '' ||
-       ! cloud_manifests "$scratch/parts" "$scratch" "$tar_name" "$sql_name" ||
-       ! cloud_verify_origin 8 "$base/$day" "$scratch" "$scratch/parts" "$tar_name" "$sql_name" ||
-       ! previous="$(cloud_snapshot_id "$base/$day" "$scratch" "$timestamp")" ||
-       [[ "$previous" != "$id" ]]; then
+    cloud_list_remote 12 1 "$base/$day" "$scratch/parts" '' || return "$?"
+    if cloud_manifests "$scratch/parts" "$scratch" "$tar_name" "$sql_name"; then
+        cloud_verify_origin 8 "$base/$day" "$scratch" "$scratch/parts" "$tar_name" "$sql_name" || origin=$?
+        case "$origin" in
+            0) previous="$(cloud_snapshot_id "$base/$day" "$scratch" "$timestamp")" || return 1 ;;
+            2) ;;
+            *) return "$origin" ;;
+        esac
+    fi
+    if [[ "$previous" != "$id" ]]; then
         printf '%s\n' "${MSG[common.storage_changed]}" >&2
-        return 1
+        return 30
     fi
 
     if [[ -f "$WORK_DIR/cloud-import.$id" && ! -L "$WORK_DIR/cloud-import.$id" ]] &&

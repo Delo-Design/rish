@@ -19,21 +19,23 @@ WHITE=$'\033[0m'
 YELLOW=$'\033[0;33m'
 
 ARCHIVE_USE_CRYPTO=0
-ARCHIVE_CRYPTO_RECIPIENTS=()
+ARCHIVE_CRYPTO_LISTS=()
+ARCHIVE_CRYPTO_POLICIES=()
 ARCHIVE_CRYPTO_ARGS=()
 
 prepare_archive_crypto_for_path() {
   local selected_path="$1"
-  local list_file="${backupall2:-$RISH_HOME/backup_list_all}"
-  local resolved_path user target row_user row_target row_policy line matched=""
+  local resolved_path user target row_user row_target row_policy line matched
+  local list_file list_label object policy invalid=0
+  local -a lists=()
+  local -A valid_policies=()
 
   ARCHIVE_USE_CRYPTO=0
-  ARCHIVE_CRYPTO_RECIPIENTS=()
+  ARCHIVE_CRYPTO_LISTS=()
+  ARCHIVE_CRYPTO_POLICIES=()
   ARCHIVE_CRYPTO_ARGS=()
 
-  [[ -f "$list_file" ]] || return 0
-
-  # Нормализуем путь, но не разрешаем симлинки: имя объекта в backup_list_all
+  # Нормализуем путь, но не разрешаем симлинки: имя объекта в списке
   # определяется по пути /var/www/<user>/www/<target>, а не по его назначению.
   resolved_path="$(realpath -ms -- "$selected_path" 2>/dev/null)" || return 0
   if [[ ! "$resolved_path" =~ ^/var/www/([^/]+)/www/([^/]+)(/|$) ]]; then
@@ -42,29 +44,71 @@ prepare_archive_crypto_for_path() {
   user="${BASH_REMATCH[1]}"
   target="${BASH_REMATCH[2]}"
 
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    IFS=';' read -r row_user row_target _ <<< "$line"
-    [[ "$row_user" == "$user" && "$row_target" == "$target" ]] || continue
-    if [[ -n "$matched" ]]; then
-      printf -- "${MSG[archive.policy_duplicate]}\n" "$YELLOW$target$WHITE" >&2
+  collect_backup_lists "$RISH_HOME" "${backupall2:-$RISH_HOME/backup_list_all}" lists
+  for list_file in "${lists[@]}"; do
+    list_label="${list_file#"$RISH_HOME"/}"
+    object="$target"
+    ((${#lists[@]} <= 1)) || object+=" ($list_label)"
+    matched=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      IFS=';' read -r row_user row_target _ <<< "$line"
+      [[ "$row_user" == "$user" && "$row_target" == "$target" ]] || continue
+      if [[ -n "$matched" ]]; then
+        printf -- "${MSG[archive.policy_duplicate]}\n" "$YELLOW$object$WHITE" >&2
+        invalid=1
+        continue 2
+      fi
+      matched="$line"
+    done < "$list_file"
+    [[ -n "$matched" ]] || continue
+
+    IFS=';' read -r _ _ _ _ _ row_policy _ <<< "$matched"
+    if ! backup_parse_archive_policy "$row_policy"; then
+      printf -- "${MSG[archive.policy_invalid]}\n" "$RED$object$WHITE" "$BACKUP_ARCHIVE_POLICY_ERROR" >&2
+      invalid=1
+      continue
+    fi
+    [[ "$BACKUP_ARCHIVE_MODE" == crypto ]] || continue
+
+    # Для шифрования порядок основного и запасного ключей не меняет набор получателей.
+    if [[ ${#BACKUP_AGE_RECIPIENTS[@]} == 2 && ${BACKUP_AGE_RECIPIENTS[0]} > ${BACKUP_AGE_RECIPIENTS[1]} ]]; then
+      policy="$(backup_crypto_policy_value "${BACKUP_AGE_RECIPIENTS[1]}" "${BACKUP_AGE_RECIPIENTS[0]}")"
+    else
+      policy="$(backup_crypto_policy_value "${BACKUP_AGE_RECIPIENTS[@]}")"
+    fi
+    if [[ -z "${valid_policies[$policy]:-}" ]] && ! backup_validate_age_recipients; then
+      printf -- "${MSG[archive.crypto_unavailable]}\n" "$RED$object$WHITE" "$BACKUP_ARCHIVE_POLICY_ERROR" >&2
+      invalid=1
+      continue
+    fi
+    valid_policies["$policy"]=1
+    ARCHIVE_CRYPTO_LISTS+=("$list_label")
+    ARCHIVE_CRYPTO_POLICIES+=("$row_policy")
+  done
+  # При одинаковых ключах выбор не нужен. При разных показываем каждый список отдельно.
+  if ((${#valid_policies[@]} == 1)); then
+    ARCHIVE_CRYPTO_LISTS=("${ARCHIVE_CRYPTO_LISTS[0]}")
+    ARCHIVE_CRYPTO_POLICIES=("${ARCHIVE_CRYPTO_POLICIES[0]}")
+  fi
+  ((invalid == 0 || ${#ARCHIVE_CRYPTO_POLICIES[@]} > 0))
+}
+
+select_archive_crypto() {
+  local selected=0 index
+  local -a labels=()
+  if ((${#ARCHIVE_CRYPTO_POLICIES[@]} > 1)); then
+    for index in "${!ARCHIVE_CRYPTO_LISTS[@]}"; do
+      labels+=("[${ARCHIVE_CRYPTO_LISTS[index]}]")
+    done
+    printf '%s\n' "${MSG[archive.crypto_choose_list]}"
+    if ! choose_backup_menu_item selected "${labels[@]}"; then
+      printf '%s\n' "${MSG[common.action_cancelled]}"
       return 1
     fi
-    matched="$line"
-  done < "$list_file"
-  [[ -n "$matched" ]] || return 0
-
-  IFS=';' read -r _ _ _ _ _ row_policy _ <<< "$matched"
-  if ! backup_parse_archive_policy "$row_policy"; then
-    printf -- "${MSG[archive.policy_invalid]}\n" "$RED$target$WHITE" "$BACKUP_ARCHIVE_POLICY_ERROR" >&2
-    return 1
   fi
-  [[ "$BACKUP_ARCHIVE_MODE" == crypto ]] || return 0
-  if ! backup_validate_age_recipients; then
-    printf -- "${MSG[archive.crypto_unavailable]}\n" "$RED$target$WHITE" "$BACKUP_ARCHIVE_POLICY_ERROR" >&2
-    return 1
-  fi
+  backup_parse_archive_policy "${ARCHIVE_CRYPTO_POLICIES[selected]}" || return 1
+  [[ "$BACKUP_ARCHIVE_MODE" == crypto ]] || return 1
   ARCHIVE_USE_CRYPTO=1
-  ARCHIVE_CRYPTO_RECIPIENTS=("${BACKUP_AGE_RECIPIENTS[@]}")
   ARCHIVE_CRYPTO_ARGS=("${BACKUP_AGE_ARGS[@]}")
 }
 
@@ -235,12 +279,15 @@ function archive() {
   if ! prepare_archive_crypto_for_path "$fullpath"; then
     printf '%s\n' "${MSG[archive.plain_only]}"
   fi
-  crypto_available="$ARCHIVE_USE_CRYPTO"
-  ARCHIVE_USE_CRYPTO=0
-
   echo
-  if [[ "$crypto_available" -eq 1 ]]; then
-    printf -- "${MSG[archive.crypto_available]}\n" "${GREEN}age$WHITE" "$YELLOW${#ARCHIVE_CRYPTO_RECIPIENTS[@]}$WHITE"
+  if ((${#ARCHIVE_CRYPTO_POLICIES[@]} > 0)); then
+    crypto_available=1
+    if ((${#ARCHIVE_CRYPTO_POLICIES[@]} == 1)); then
+      backup_parse_archive_policy "${ARCHIVE_CRYPTO_POLICIES[0]}" || return 1
+      printf -- "${MSG[archive.crypto_available]}\n" "${GREEN}age$WHITE" "$YELLOW${#BACKUP_AGE_RECIPIENTS[@]}$WHITE"
+    else
+      printf '%s\n' "${MSG[archive.crypto_multiple]}"
+    fi
     echo
   fi
 
@@ -267,7 +314,7 @@ function archive() {
 
     action="${options[$choice]%%::*}"
     if [[ "$action" == "archive_file_crypto" ]]; then
-      ARCHIVE_USE_CRYPTO=1
+      select_archive_crypto || return 1
       action="archive_file"
     fi
     [[ "$action" == "archive_file" ]] && archive_file "$fullpath"
@@ -355,7 +402,7 @@ function archive() {
     return $?
   fi
   if [[ "$action" == *_crypto ]]; then
-    ARCHIVE_USE_CRYPTO=1
+    select_archive_crypto || return 1
     action="${action%_crypto}"
   fi
 
@@ -1828,7 +1875,6 @@ function extract() {
   local restore_site_path="${2:-}"
   local decrypt_identity="${3:-}"
   local encrypted_companion="${4:-}"
-  local archive_crypto_available=0
   local filename logical_filename tar_archive=""
   filename="$(basename "$file")"
   logical_filename="$filename"
@@ -1886,15 +1932,12 @@ function extract() {
     options+=("restore_db_auto::$(printf -- "${MSG[archive.restore_db]}" "$db_guess")")
     options+=("restore_db_custom::${MSG[archive.restore_custom]}")
     if [[ "$ext" == "sql" ]]; then
-      if prepare_archive_crypto_for_path "$file"; then
-        archive_crypto_available="$ARCHIVE_USE_CRYPTO"
-      else
+      if ! prepare_archive_crypto_for_path "$file"; then
         printf '%s\n' "${MSG[archive.plain_only]}"
       fi
-      ARCHIVE_USE_CRYPTO=0
       local file_label
       printf -v file_label -- "${MSG[archive.file]}" "$filename"
-      if [[ "$archive_crypto_available" -eq 1 ]]; then
+      if ((${#ARCHIVE_CRYPTO_POLICIES[@]} > 0)); then
         options+=("archive_file_crypto::$(printf -- "${MSG[archive.encrypted]}" "$file_label")")
       fi
       options+=("archive_file::$file_label")
@@ -1930,7 +1973,7 @@ function extract() {
     restore_db_auto) restore_db_auto "$file" "$db_guess" "$decrypt_identity" ;;
     restore_db_custom) restore_db_custom "$file" "$db_guess" "$decrypt_identity" ;;
     archive_file_crypto)
-      ARCHIVE_USE_CRYPTO=1
+      select_archive_crypto || return 1
       archive_file "$file"
       ;;
     archive_file)

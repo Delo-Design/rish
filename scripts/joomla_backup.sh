@@ -146,11 +146,16 @@ stop_legacy_timer() {
     fi
 }
 
-publish_schedule() {
-    local cron state=not_configured temporary checked_at localtime server_timezone
-    if ! cron="$(crontab -l -u root 2>&1)"; then
-        [[ "$cron" == 'no crontab for root' ]] || state=unknown
-        cron=
+publish_schedule() (
+    local cron="" state=not_configured temporary checked_at localtime server_timezone
+    local backupall2="" selected="" rclone_remote server
+    if cloud_access_enabled; then
+        if ! backup_joomla_read_config "$RISH_DIR" ||
+           ! selected="$(backup_joomla_bound_list "$RISH_DIR" "$SITE_USER" "$SITE_NAME")" ||
+           ! cron="$(backup_cron_jobs "$RISH_DIR/backup2.sh")"; then
+            state=unknown
+            cron=
+        fi
     fi
 
     checked_at="$(date +%s)" || return 1
@@ -163,52 +168,20 @@ publish_schedule() {
         server_timezone=""
     fi
     temporary="$(mktemp -- "$STATUS_DIR/.schedule.XXXXXXXX")" || return 1
-    if ! (
-        set -o pipefail
-        awk '
-            function unquote(value) {
-                if (value ~ /^"[^"]*"$/ || value ~ /^\047[^\047]*\047$/)
-                    return substr(value, 2, length(value) - 2)
-                return value
-            }
-            /^[[:space:]]*($|#)/ { next }
-            /^[[:space:]]*CRON_TZ[[:space:]]*=/ {
-                zone = $0
-                sub(/^[^=]*=[[:space:]]*/, "", zone)
-                sub(/[[:space:]]*$/, "", zone)
-                zone = unquote(zone)
-                if (zone !~ /^[[:alnum:]_.+\/-]+$/) zone = ""
-                next
-            }
-            /^[[:space:]]*[[:alpha:]_][[:alnum:]_]*[[:space:]]*=/ { next }
-            {
-                if ($1 ~ /^@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)$/) {
-                    expression = $1
-                    field = 2
-                } else if (NF >= 6) {
-                    expression = $1 " " $2 " " $3 " " $4 " " $5
-                    field = 6
-                } else next
-                if (unquote($field) ~ /^(\/(usr\/)?bin\/)?(ba)?sh$/) {
-                    field++
-                    if ($field == "--") field++
-                }
-                command = $field
-                sub(/[<>].*$/, "", command)
-                if (unquote(command) == "/root/rish/backup2.sh") print expression "\t" zone
-            }
-        ' <<< "$cron" | jq -Rn --arg state "$state" --argjson checked_at "$checked_at" --arg server_timezone "$server_timezone" '
-            [inputs | split("\t") | .[0] as $expression |
+    if ! jq -Rn --arg state "$state" --argjson checked_at "$checked_at" --arg server_timezone "$server_timezone" \
+            --arg main "$backupall2" --arg selected "$selected" '
+            [inputs | split("\t") | select(length == 3) |
+                select((if .[2] == "" then $main else .[2] end) == $selected) |
+                .[0] as $expression |
                 (if .[1] == "" then $server_timezone else .[1] end) as $timezone |
                 {expression: $expression} + (if $timezone == "" then {} else {timezone: $timezone} end)] as $jobs |
             {state: (if $jobs == [] then $state else "configured" end), jobs: $jobs, checked_at: $checked_at}
-        ' > "$temporary"
-    ) || ! chgrp -- "$SITE_GID" "$temporary" || ! chmod 0640 -- "$temporary" ||
+        ' <<< "$cron" > "$temporary" || ! chgrp -- "$SITE_GID" "$temporary" || ! chmod 0640 -- "$temporary" ||
        ! mv -fT -- "$temporary" "$STATUS_DIR/schedule.json"; then
         rm -f -- "$temporary"
         return 1
     fi
-}
+)
 
 cloud_access_enabled() {
     local path="$JOB_DIR/cloud-enabled"
@@ -232,10 +205,19 @@ publish_cloud_access() {
 }
 
 refresh_cloud_access() {
-    local row enabled=0
+    local expected_remote="$1" row path enabled=0
+    shift
     if row="$(backup_joomla_cloud_sites "$RISH_DIR" "$SITE_USER" "$SITE_NAME" "$@")" &&
        [[ -n "$row" ]]; then
+        IFS=';' read -r _ _ _ path <<< "$row"
+        [[ -z "$expected_remote" || "${path%%:*}" == "$expected_remote" ]] || return 1
         enabled=1
+        # Список мог сохранить имя, но изменить подключение, каталог или БД.
+        if [[ -f "$STATUS_DIR/cloud-catalog.json" ]] &&
+           { [[ ! -f "$WORK_DIR/cloud-target" || -L "$WORK_DIR/cloud-target" ]] ||
+             [[ "$(<"$WORK_DIR/cloud-target")" != "$row" ]]; }; then
+            rm -f -- "$STATUS_DIR/cloud-catalog.json" || return 1
+        fi
     fi
     publish_cloud_access "$enabled"
 }
@@ -249,8 +231,11 @@ process_cloud_check() (
     # Пока заявка видна в inbox, Joomla скрывает прежний результат проверки.
     if valid_claim "$marker" && trusted_directory "$INBOX" "$SITE_GID" 730; then
         read_site_database || DATABASE=""
-        if ! refresh_cloud_access "$DATABASE"; then
+        if ! refresh_cloud_access "" "$DATABASE"; then
             printf '%s\n' "${MSG[joomla_backup.cloud_save]}" >&2
+            result=1
+        elif ! publish_schedule; then
+            printf '%s\n' "${MSG[joomla_backup.schedule_failed]}" >&2
             result=1
         fi
     fi
@@ -272,12 +257,30 @@ prepare_cloud_fetch_lock() {
     [[ -f "$path" && ! -L "$path" && "$(stat -c '%u:%g:%a' -- "$path")" == "0:$SITE_GID:640" ]]
 }
 
+publish_backup_list() {
+    local path="$WORK_DIR/backup-list" temporary
+    if [[ -z "$1" ]]; then
+        rm -f -- "$path"
+        return $?
+    fi
+    temporary="$(mktemp -- "$WORK_DIR/backup-list.XXXXXXXX")" || return 1
+    if ! printf '%s\n' "$1" > "$temporary" || ! chgrp -- 0 "$temporary" ||
+       ! chmod 0600 -- "$temporary" || ! mv -fT -- "$temporary" "$path"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+}
+
 rollback_activation() {
     local unit="$1" active="$2" enabled="$3" activation_started="$4" inbox_was_open="$5"
     local path_unit="rish-joomla-backup@$unit.path" previous_cloud="$6"
 
+    if [[ "$7" == 1 ]]; then
+        publish_backup_list "$8" || return 1
+    fi
     if [[ -n "$previous_cloud" ]]; then
         publish_cloud_access "$previous_cloud" || return 1
+        publish_schedule || printf '%s\n' "${MSG[joomla_backup.schedule_failed]}" >&2
     fi
 
     if ((activation_started)); then
@@ -302,8 +305,10 @@ rollback_activation() {
 }
 
 enable_site() (
-    local unit template access_lock active=0 enabled=0
+    local unit template access_lock worker_lock active=0 enabled=0
     local activation_started=0 inbox_was_open=0 previous_cloud=""
+    local action="$1" previous_list selected="${4:-}" remote="${5:-}" choices list_changed=0
+    shift
     site_paths "$1" "$2"
     check_user_directory
     backup_joomla_check_site "$SITE_USER" "$SITE_NAME" || fail "${MSG[joomla_backup.site_invalid]}"
@@ -317,34 +322,66 @@ enable_site() (
     prepare_directory "$STATUS_DIR" "$SITE_GID" 750
     prepare_directory "$DOWNLOADS" "$SITE_GID" 750
     prepare_directory "$WORK_DIR" 0 700
+    previous_list="$(backup_joomla_saved_list "$SITE_USER" "$SITE_NAME")" || fail "${MSG[joomla_backup.list_invalid]}"
+    if (($# == 4)); then
+        # Под блокировкой повторно сверяем путь, подключение и запись именно этого сайта.
+        [[ -n "$selected" && -n "$remote" && "$selected$remote" != *[[:cntrl:]]* ]] &&
+            choices="$(backup_joomla_cloud_sites "$RISH_DIR" --choices "$SITE_USER" "$SITE_NAME")" &&
+            grep -Fxq -- "$remote"$'\t'"$selected" <<< "$choices" || fail "${MSG[joomla_backup.list_invalid]}"
+    elif [[ -n "$previous_list" ]]; then
+        selected="$previous_list"
+    else
+        choices="$(backup_joomla_cloud_sites "$RISH_DIR" --choices "$SITE_USER" "$SITE_NAME")" || choices=""
+        [[ "$choices" != *$'\n'* ]] || fail "${MSG[joomla_backup.choose_list]}" "$SITE_NAME"
+        selected="${choices#*$'\t'}"
+    fi
     systemctl is-active --quiet "rish-joomla-backup@$unit.path" && active=1
-    systemctl is-enabled --quiet "rish-joomla-backup@$unit.path" && enabled=1
-    trap 'rollback_activation "$unit" "$active" "$enabled" "$activation_started" "$inbox_was_open" "$previous_cloud"' EXIT
+    if [[ "$action" == set-list ]] && { ((!active)) || ! trusted_directory "$INBOX" "$SITE_GID" 730; }; then
+        fail "${MSG[joomla_backup.job_unavailable]}"
+    fi
+    # Обработчик уже может ждать access_lock, поэтому здесь не ждём его завершения.
+    exec {worker_lock}>>"$WORK_DIR/worker.lock" || fail "${MSG[joomla_backup.lock_open]}"
+    flock -n -E 75 "$worker_lock" || fail "${MSG[joomla_backup.list_busy]}"
+    trap 'rollback_activation "$unit" "$active" "$enabled" "$activation_started" "$inbox_was_open" "$previous_cloud" "$list_changed" "$previous_list"' EXIT
     trap 'exit 1' HUP INT TERM
     if trusted_directory "$INBOX" "$SITE_GID" 730; then
         inbox_was_open=1
         chmod 0710 -- "$INBOX" || fail "${MSG[joomla_backup.inbox_pause]}"
     fi
     prepare_directory "$INBOX" "$SITE_GID" 710
-    publish_schedule || fail "${MSG[joomla_backup.schedule_failed]}"
-    prepare_cloud_fetch_lock || fail "${MSG[joomla_backup.download_lock]}"
-    for template in path service; do
-        install -o root -g root -m 0644 -- \
-            "$RISH_DIR/templates/systemd/rish-joomla-backup@.$template" \
-            "$SYSTEMD_DIR/rish-joomla-backup@.$template" || fail "${MSG[joomla_backup.install_units]}"
-    done
-    if ! stop_legacy_timer "$unit" || ! systemctl daemon-reload; then
-        fail "${MSG[joomla_backup.load_units]}"
+    if [[ "$selected" != "$previous_list" && -e "$INBOX/backup.request" ]]; then
+        fail "${MSG[joomla_backup.list_busy]}"
     fi
-    activation_started=1
-    if ! systemctl enable "rish-joomla-backup@$unit.path" ||
-       ! systemctl restart "rish-joomla-backup@$unit.path" ||
-       ! systemctl is-active --quiet "rish-joomla-backup@$unit.path"; then
-        fail "${MSG[joomla_backup.enable_failed]}"
+    prepare_cloud_fetch_lock || fail "${MSG[joomla_backup.download_lock]}"
+    if [[ "$action" == enable ]]; then
+        for template in path service; do
+            install -o root -g root -m 0644 -- \
+                "$RISH_DIR/templates/systemd/rish-joomla-backup@.$template" \
+                "$SYSTEMD_DIR/rish-joomla-backup@.$template" || fail "${MSG[joomla_backup.install_units]}"
+        done
+        if ! stop_legacy_timer "$unit" || ! systemctl daemon-reload; then
+            fail "${MSG[joomla_backup.load_units]}"
+        fi
+        systemctl is-enabled --quiet "rish-joomla-backup@$unit.path" && enabled=1
+        activation_started=1
+        if ! systemctl enable "rish-joomla-backup@$unit.path" ||
+           ! systemctl restart "rish-joomla-backup@$unit.path" ||
+           ! systemctl is-active --quiet "rish-joomla-backup@$unit.path"; then
+            fail "${MSG[joomla_backup.enable_failed]}"
+        fi
     fi
 
     if cloud_access_enabled; then previous_cloud=1; else previous_cloud=0; fi
-    refresh_cloud_access || fail "${MSG[joomla_backup.cloud_prepare]}"
+    if [[ "$selected" != "$previous_list" ]]; then
+        list_changed=1
+        publish_backup_list "$selected" || fail "${MSG[joomla_backup.cloud_save]}"
+        rm -f -- "$STATUS_DIR/cloud-catalog.json" || fail "${MSG[joomla_backup.cloud_save]}"
+    fi
+    refresh_cloud_access "$remote" || fail "${MSG[joomla_backup.cloud_prepare]}"
+    if [[ -n "$remote" ]] && ! cloud_access_enabled; then
+        fail "${MSG[joomla_backup.list_invalid]}"
+    fi
+    publish_schedule || fail "${MSG[joomla_backup.schedule_failed]}"
     chmod 0730 -- "$INBOX" || fail "${MSG[joomla_backup.enable_failed]}"
     trap - EXIT HUP INT TERM
     printf -- "${MSG[joomla_backup.job_dir]}\n" "$JOB_DIR"
@@ -468,6 +505,80 @@ report_joomla_backup_progress() {
     write_status backup running "$1"
 }
 
+# В журнал передаём весь stderr. В статус Joomla могут попасть только
+# заранее заданные сообщения, даже если хранилище вернуло HTML или URL с ключом.
+joomla_job_diagnostics() {
+    local line reason="" reserve part_space="${MSG[common.parts.no_space]%%\%s*}"
+    # shellcheck disable=SC2059
+    printf -v reserve -- "${MSG[joomla_backup.reserve]}" "$((BACKUP_EXPORT_RESERVE_BYTES / 1048576))"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        printf '%s\n' "$line" >&2
+        # После повторных попыток rclone учитываем последнюю известную причину.
+        case "$line" in
+            "$reserve"|"${MSG[common.part_space]}"|"${MSG[common.archive_db_space]}"|*"$part_space"*|*'No space left on device'*)
+                reason=26 ;;
+            *'401 Unauthorized'*) reason=27 ;;
+            *'403 Forbidden'*) reason=28 ;;
+            *'i/o timeout'*|*'context deadline exceeded'*|*'TLS handshake timeout'*|*'connection timed out'*)
+                reason=124 ;;
+            *'connection refused'*|*'no such host'*|*'network is unreachable'*|*'no route to host'*|*'503 Service Unavailable'*)
+                reason=29 ;;
+        esac
+    done
+    printf '%s' "$reason"
+}
+
+run_joomla_job() (
+    local output reason result=0
+    # В stdout при скачивании и экспорте должно остаться только имя архива.
+    exec {output}>&1
+    set -o pipefail
+    reason="$("$@" 2>&1 >&"$output" {output}>&- | joomla_job_diagnostics)" || result=$?
+    # Не подменяем успех, предупреждение и коды локальных операций ошибками сети.
+    case "$result" in
+        23)
+            # При выгрузке «No space left on device» может вернуть само хранилище.
+            [[ "$reason" != 26 ]] || return 23
+            return "${reason:-23}" ;;
+        31)
+            # Отказ в выдаче списка не означает запрет на чтение файлов.
+            [[ "$reason" != 28 ]] || return 31
+            return "${reason:-1}" ;;
+        1|20|21)
+            if [[ "$reason" == 26 || "$1" == cloud_refresh || "$1" == cloud_import ]]; then
+                return "${reason:-$result}"
+            fi ;;
+    esac
+    return "$result"
+)
+
+joomla_failure_message() {
+    local action="$1" result="$2" fallback="$3" message
+    case "$result" in
+        20) message='Не удалось подготовить дамп базы данных. Обратитесь к администратору сервера.' ;;
+        21) message='Не удалось создать архив файлов сайта. Обратитесь к администратору сервера.' ;;
+        22) message='Файлы сайта изменились во время архивации. Повторите бэкап.' ;;
+        23) message='Не удалось выгрузить или подтвердить копию в хранилище. Обратитесь к администратору сервера.' ;;
+        24) message='База данных сайта недоступна. Проверьте её настройки в RISH.' ;;
+        26) message='Недостаточно свободного места на сервере.' ;;
+        27) message='Ошибка авторизации в хранилище (401 Unauthorized).' ;;
+        28)
+            if [[ "$action" == backup ]]; then
+                message='Хранилище отказало в доступе (403 Forbidden).'
+            else
+                message='Хранилище запрещает чтение файлов (403 Forbidden).'
+            fi ;;
+        29) message='Хранилище недоступно.' ;;
+        30) message='Копия изменилась или больше недоступна. Обновите список бэкапов.' ;;
+        31) message='Хранилище запрещает получение списка файлов (403 Forbidden).' ;;
+        75) message='Система занята другим бэкапом. Повторите позже.' ;;
+        124) message='Превышено время ожидания ответа хранилища.' ;;
+        130|143) message='Задание прервано. Запустите его заново.' ;;
+        *) message="$fallback Обратитесь к администратору сервера." ;;
+    esac
+    printf '%s' "$message"
+}
+
 run_site_backup() (
     local destination="$1" attempt result
     export RISH_LANG
@@ -520,9 +631,9 @@ process_request() {
     fi
     write_status "$action" running 'Задание выполняется.' || return 1
     if [[ "$action" == backup ]]; then
-        run_site_backup storage || result=$?
+        run_joomla_job run_site_backup storage || result=$?
     else
-        archive="$(run_site_backup local)" || result=$?
+        archive="$(run_joomla_job run_site_backup local)" || result=$?
         # Код 25 выдаётся после сохранения копии, старый код 22 — до него.
         if ((result == 0 || result == 25)); then
             archive_id="${archive#"$SITE_NAME"_}"
@@ -546,18 +657,8 @@ process_request() {
     if ((result == 25)); then
         message='Резервная копия создана. Некоторые файлы изменились во время архивации. Их содержимое в копии может быть неточным.'
         write_status "$action" ready "$message" "$archive" "" "$next_at" || return 1
-    elif [[ "$result" == 75 ]]; then
-        write_status "$action" failed 'Система занята другим бэкапом. Повторите позже.' "" "" "$next_at" || return 1
     elif ((result != 0)); then
-        case "$result" in
-            20) message='Не удалось подготовить дамп базы данных. Подробности в журнале RISH.' ;;
-            21) message='Не удалось создать архив файлов сайта. Подробности в журнале RISH.' ;;
-            22) message='Файлы сайта изменились во время архивации. Повторите бэкап.' ;;
-            23) message='Не удалось выгрузить или подтвердить копию в хранилище. Подробности в журнале RISH.' ;;
-            24) message='База данных сайта недоступна. Проверьте её настройки в RISH.' ;;
-            130|143) message='Задание прервано. Запустите его заново.' ;;
-            *) message='Не удалось завершить копирование. Подробности в журнале RISH.' ;;
-        esac
+        message="$(joomla_failure_message "$action" "$result" 'Не удалось завершить копирование.')"
         write_status "$action" failed "$message" "" "" "$next_at" || return 1
     elif [[ "$action" == backup ]]; then
         write_status "$action" ready 'Копия сайта и базы сохранена в хранилище.' "" "" "$next_at" || return 1
@@ -580,7 +681,7 @@ process_delete_claim() {
         if [[ -L "$archive" || ( -e "$archive" && ( ! -f "$archive" || ! -O "$archive" ) ) ]] ||
            ! rm -f -- "$archive"; then
             printf -- "${MSG[joomla_backup.archive_remove]}\n" "$archive" >&2
-            write_status delete failed 'Не удалось удалить архив. Подробности в журнале RISH.' || return 1
+            write_status delete failed 'Не удалось удалить архив. Обратитесь к администратору сервера.' || return 1
         else
             write_status delete ready 'Архив удалён.' || return 1
         fi
@@ -660,13 +761,14 @@ process_cloud_claim() (
         return "$?"
     fi
     if [[ "$action" == cloud-list ]]; then
-        if cloud_refresh; then
+        if run_joomla_job cloud_refresh; then
             write_status "$action" ready 'Список бэкапов обновлён.' "" "" "$next_at" || return 1
         else
-            write_status "$action" failed 'Не удалось обновить список бэкапов. Подробности в журнале RISH.' "" "" "$next_at" || return 1
+            message="$(joomla_failure_message "$action" "$?" 'Не удалось обновить список бэкапов.')"
+            write_status "$action" failed "$message" "" "" "$next_at" || return 1
         fi
     else
-        archive="$(cloud_import "$snapshot_id")" || result=$?
+        archive="$(run_joomla_job cloud_import "$snapshot_id")" || result=$?
         if ((result == 0)) && [[ "$archive" == "$SITE_NAME"_*.tar.gz ]]; then
             archive_id="${archive#"$SITE_NAME"_}"
             if valid_archive_id "${archive_id%.tar.gz}"; then
@@ -675,10 +777,7 @@ process_cloud_claim() (
                 return "$?"
             fi
         fi
-        message='Не удалось скачать бэкап на сервер. Обновите список и проверьте журнал RISH.'
-        if ((result == 75)); then
-            message='Система занята другим бэкапом. Повторите позже.'
-        fi
+        message="$(joomla_failure_message "$action" "$result" 'Не удалось скачать бэкап на сервер.')"
         write_status "$action" failed "$message" "" "$snapshot_id" "$next_at" || return 1
     fi
     discard_claim "$claim"
@@ -737,10 +836,6 @@ run_site() {
         fail "${MSG[joomla_backup.different_fs]}"
     exec {worker_lock}>>"$WORK_DIR/worker.lock" || return 1
     flock -n -E 75 "$worker_lock" || return "$?"
-    if ! publish_schedule; then
-        printf '%s\n' "${MSG[joomla_backup.schedule_failed]}" >&2
-        status=1
-    fi
     process_delete_requests || status=1
     process_cloud_check || status=1
     process_request backup || status=1
@@ -751,7 +846,7 @@ run_site() {
 
 ((EUID == 0)) || fail "${MSG[common.root_required]}"
 case "${1:-}:$#" in
-    enable:3) enable_site "$2" "$3" ;;
+    enable:3|enable:5|set-list:5) enable_site "$@" ;;
     disable:3) disable_site "$2" "$3" ;;
     run:2) run_site "$2" ;;
     *)
