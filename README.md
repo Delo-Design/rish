@@ -2,6 +2,8 @@
 
 # RISH – Robust Internet Server Host 
 
+[![Version](https://img.shields.io/github/v/release/Delo-Design/rish)](https://github.com/Delo-Design/rish/releases/latest) [![GitHub downloads](https://img.shields.io/github/downloads/Delo-Design/rish/total)](https://github.com/Delo-Design/rish/releases) [![GitHub stars](https://img.shields.io/github/stars/Delo-Design/rish)](https://github.com/Delo-Design/rish/stargazers) [![License](https://img.shields.io/github/license/Delo-Design/rish)](LICENSE.txt)
+
 SSH Web-server control panel
 
 <img width="1672" height="941" alt="rish Image 28 июн  2026 г , 11_06_47" src="https://github.com/user-attachments/assets/7c101786-b3e3-4969-9c52-c6a441e0c9c6" />
